@@ -5767,39 +5767,7 @@ class PharmacyProvider extends ChangeNotifier {
       return {'success': false, 'message': 'Import failed: $e'};
     } finally {
       final db = await DbHelper.instance.database;
-      try {
-        await db.execute('DROP TRIGGER IF EXISTS ai_product_master_fts;');
-        await db.execute('DROP TRIGGER IF EXISTS au_product_master_fts;');
-        await db.execute('DROP TRIGGER IF EXISTS ad_product_master_fts;');
-
-        await db.execute('''
-          CREATE TRIGGER IF NOT EXISTS ai_product_master_fts AFTER INSERT ON product_master BEGIN
-            INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-            VALUES (new.id, new.name, IFNULL(new.generic_name, ''), IFNULL(new.barcode, ''), IFNULL(new.hsn_code, ''), IFNULL(new.rack_id, ''));
-          END;
-        ''');
-        await db.execute('''
-          CREATE TRIGGER IF NOT EXISTS au_product_master_fts AFTER UPDATE OF name, generic_name, barcode, hsn_code, rack_id ON product_master BEGIN
-            DELETE FROM product_search_fts WHERE id = old.id;
-            INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-            VALUES (new.id, new.name, IFNULL(new.generic_name, ''), IFNULL(new.barcode, ''), IFNULL(new.hsn_code, ''), IFNULL(new.rack_id, ''));
-          END;
-        ''');
-        await db.execute('''
-          CREATE TRIGGER IF NOT EXISTS ad_product_master_fts AFTER DELETE ON product_master BEGIN
-            DELETE FROM product_search_fts WHERE id = old.id;
-          END;
-        ''');
-
-        await db.execute('''
-          INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-          SELECT id, name, IFNULL(generic_name, ''), IFNULL(barcode, ''), IFNULL(hsn_code, ''), IFNULL(rack_id, '')
-          FROM product_master
-          WHERE id NOT IN (SELECT id FROM product_search_fts);
-        ''');
-      } catch (ftsErr) {
-        debugPrint("FTS trigger recreate error: $ftsErr");
-      }
+      await DbHelper.instance.ensureFtsSearch(db);
       SupabaseSyncService.instance.setBulkImportActive(false);
       SupabaseRealtimeService.instance.resumeSubscriptions();
       SupabaseSyncService.instance.resumeSync();

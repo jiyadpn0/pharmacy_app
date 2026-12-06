@@ -106,7 +106,9 @@ class UpdateCheckerService {
   }
 
   /// Queries the remote Supabase `app_versions` table for version policies and mandatory minimums.
-  static Future<RemoteVersionInfo?> fetchSupabaseVersionPolicy() async {
+  static Future<RemoteVersionInfo?> fetchSupabaseVersionPolicy({
+    @visibleForTesting http.Client? httpClient,
+  }) async {
     final config = ServerConfigService.instance;
     final url = ServerConfigService.cleanServerUrl(config.supabaseUrl);
     final key = config.supabaseAnonKey.trim();
@@ -114,11 +116,14 @@ class UpdateCheckerService {
 
     try {
       final uri = Uri.parse('$url/rest/v1/app_versions?select=*&order=created_at.desc&limit=1');
-      final res = await http.get(uri, headers: config.restHeaders).timeout(const Duration(seconds: 5));
+      final client = httpClient ?? config.httpClient;
+      final res = await client
+          .get(uri, headers: config.restHeaders)
+          .timeout(const Duration(seconds: 5));
       if (res.statusCode == 200) {
-        final List list = jsonDecode(res.body);
-        if (list.isNotEmpty) {
-          final row = list.first;
+        final decoded = jsonDecode(res.body);
+        if (decoded is List && decoded.isNotEmpty && decoded.first is Map) {
+          final row = decoded.first as Map;
           final String latestVer = (row['version'] ?? '').toString().trim();
           final String minVer = (row['min_supported_version'] ?? '1.0.0').toString().trim();
           final bool isMandatory = row['is_mandatory'] == true || compareSemver(minVer, currentVersion) > 0;
@@ -137,8 +142,13 @@ class UpdateCheckerService {
   }
 
   /// Checks GitHub Releases or Supabase for updates.
-  static Future<void> checkForUpdates(BuildContext context, {bool silent = false, String? repoPath}) async {
-    if (kDebugMode && silent) return;
+  static Future<void> checkForUpdates(
+    BuildContext context, {
+    bool silent = false,
+    String? repoPath,
+    @visibleForTesting http.Client? httpClient,
+  }) async {
+    if (kDebugMode && silent && httpClient == null) return;
 
     final prefs = await SharedPreferences.getInstance();
     String targetRepo = repoPath?.trim() ?? '';
@@ -146,71 +156,102 @@ class UpdateCheckerService {
       targetRepo = prefs.getString('github_repo_path') ?? '$_defaultRepoOwner/$_defaultRepoName';
     }
 
+    bool loadingDialogOpen = false;
+    BuildContext? loadingDialogContext;
+
+    void closeLoadingDialog() {
+      if (!loadingDialogOpen) return;
+      loadingDialogOpen = false;
+      final dialogCtx = loadingDialogContext;
+      loadingDialogContext = null;
+      if (dialogCtx != null && dialogCtx.mounted) {
+        Navigator.of(dialogCtx).pop();
+      } else if (context.mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    }
+
     if (!silent && context.mounted) {
+      loadingDialogOpen = true;
       showDialog(
         context: context,
         barrierDismissible: false,
-        builder: (ctx) => Center(
-          child: Container(
-            width: 380,
-            padding: const EdgeInsets.all(32),
-            decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(16)),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const CircularProgressIndicator(),
-                const SizedBox(height: 24),
-                SizedBox(
-                  height: 38,
-                  child: Center(
-                    child: Text(
-                      "Checking for Updates ($targetRepo)...",
-                      textAlign: TextAlign.center,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.black87),
-                    ),
-                  ),
+        builder: (ctx) {
+          loadingDialogContext = ctx;
+          final c = AppColors.of(ctx);
+          return Center(
+            child: Material(
+              color: Colors.transparent,
+              child: Container(
+                width: 380,
+                padding: const EdgeInsets.all(32),
+                decoration: BoxDecoration(
+                  color: c.cardBg,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: c.border),
                 ),
-              ],
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 24),
+                    SizedBox(
+                      height: 38,
+                      child: Center(
+                        child: Text(
+                          "Checking for Updates ($targetRepo)...",
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.primaryText),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
-          ),
-        ),
+          );
+        },
       );
     }
 
     try {
-      // 1. Check Supabase remote version control policy in parallel
+      // 1. Check Supabase remote version control policy
       RemoteVersionInfo? cloudPolicy;
       try {
-        cloudPolicy = await fetchSupabaseVersionPolicy();
+        cloudPolicy = await fetchSupabaseVersionPolicy(httpClient: httpClient);
       } catch (_) {}
 
-      final client = HttpClient();
+      final client = httpClient ?? ServerConfigService.instance.httpClient;
       final url = Uri.parse('https://api.github.com/repos/$targetRepo/releases/latest');
-      final request = await client.getUrl(url);
-      request.headers.set('User-Agent', 'PharmacyERP-Updater');
-      request.headers.set('Accept', 'application/vnd.github.v3+json');
+      final response = await client.get(
+        url,
+        headers: const {
+          'User-Agent': 'PharmacyERP-Updater',
+          'Accept': 'application/vnd.github.v3+json',
+        },
+      ).timeout(const Duration(seconds: 10));
 
-      final response = await request.close().timeout(const Duration(seconds: 10));
-
-      if (!silent && context.mounted) {
-        Navigator.pop(context); // Close checking loading dialog
-      }
+      closeLoadingDialog();
 
       if (response.statusCode == 200) {
-        final responseBody = await response.transform(utf8.decoder).join();
-        final Map<String, dynamic> releaseData = jsonDecode(responseBody);
+        final decoded = jsonDecode(response.body);
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('Unexpected GitHub release response format.');
+        }
+        final Map<String, dynamic> releaseData = decoded;
 
         final String tagName = (releaseData['tag_name'] ?? '').toString();
-        final String releaseName = releaseData['name'] ?? tagName;
-        final String htmlUrl = releaseData['html_url'] ?? '';
-        final String body = releaseData['body'] ?? 'No release notes provided.';
-        final String publishedAt = releaseData['published_at'] ?? '';
+        final String releaseName = (releaseData['name'] ?? tagName).toString();
+        final String htmlUrl = (releaseData['html_url'] ?? '').toString();
+        final String body = (releaseData['body'] ?? 'No release notes provided.').toString();
+        final String publishedAt = (releaseData['published_at'] ?? '').toString();
 
         String directZipUrl = '';
         if (releaseData['assets'] is List && (releaseData['assets'] as List).isNotEmpty) {
           for (var asset in (releaseData['assets'] as List)) {
+            if (asset is! Map) continue;
             final String downloadUrl = (asset['browser_download_url'] ?? '').toString();
             if (downloadUrl.toLowerCase().endsWith('.zip')) {
               directZipUrl = downloadUrl;
@@ -221,7 +262,7 @@ class UpdateCheckerService {
         if (directZipUrl.isEmpty && releaseData['zipball_url'] != null) {
           directZipUrl = releaseData['zipball_url'].toString();
         }
-        if (directZipUrl.isEmpty) {
+        if (directZipUrl.isEmpty && tagName.isNotEmpty) {
           directZipUrl = 'https://github.com/$targetRepo/archive/refs/tags/$tagName.zip';
         }
 
@@ -257,8 +298,16 @@ class UpdateCheckerService {
             ),
           );
         }
-      } else if (cloudPolicy != null && isVersionNewer(cloudPolicy.latestVersion, currentVersion)) {
+      } else if (cloudPolicy != null &&
+          cloudPolicy.latestVersion.isNotEmpty &&
+          isVersionNewer(cloudPolicy.latestVersion, currentVersion)) {
         // Fallback: If GitHub API had rate limiting or error, but Supabase Cloud Policy has newer version
+        AppNotificationService.instance.addNotification(
+          title: cloudPolicy.isMandatory ? "CRITICAL SOFTWARE UPDATE REQUIRED" : "Software Update Available",
+          message: "New version v${cloudPolicy.latestVersion} (${cloudPolicy.releaseName}) is available to install.",
+          type: NotificationType.security,
+          actionRoute: "server",
+        );
         if (context.mounted) {
           _showUpdateAvailableDialog(
             context: context,
@@ -280,8 +329,8 @@ class UpdateCheckerService {
           "Returned status code ${response.statusCode} for repository '$targetRepo'.",
         );
       }
-      client.close();
     } catch (e) {
+      closeLoadingDialog();
       if (!silent && context.mounted) {
         _showErrorDialog(
           context,
@@ -313,221 +362,277 @@ class UpdateCheckerService {
     showDialog(
       context: context,
       barrierDismissible: !isMandatory,
-      builder: (ctx) => PopScope(
-        canPop: !isMandatory,
-        child: AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-          title: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: isMandatory ? Colors.red.withValues(alpha: 0.1) : Colors.blue.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(
-                  isMandatory ? Icons.warning_rounded : Icons.system_update_rounded,
-                  color: isMandatory ? Colors.red.shade700 : Colors.blue,
-                ),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  isMandatory ? "Critical Update Required" : "New Update Available!",
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                    color: isMandatory ? Colors.red.shade900 : Colors.black87,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          content: SizedBox(
-            width: 520,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
+      builder: (ctx) {
+        final c = AppColors.of(ctx);
+        final Color infoBg = isMandatory
+            ? (c.isDark ? Colors.red.shade900.withValues(alpha: 0.25) : Colors.red.shade50)
+            : (c.isDark ? Colors.blue.shade900.withValues(alpha: 0.25) : Colors.blue.shade50);
+        final Color infoBorder = isMandatory
+            ? (c.isDark ? Colors.red.shade700 : Colors.red.shade200)
+            : (c.isDark ? Colors.blue.shade700 : Colors.blue.shade200);
+        final Color headlineColor = isMandatory
+            ? (c.isDark ? Colors.red.shade300 : Colors.red.shade900)
+            : c.primaryText;
+        final Color versionAccentColor = isMandatory
+            ? (c.isDark ? Colors.red.shade300 : Colors.red.shade900)
+            : (c.isDark ? Colors.blue.shade300 : Colors.blue.shade900);
+
+        return PopScope(
+          canPop: !isMandatory,
+          child: AlertDialog(
+            backgroundColor: c.surface,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            title: Row(
               children: [
-                if (isMandatory) ...[
-                  Container(
-                    margin: const EdgeInsets.only(bottom: 12),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: Colors.red.shade50,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Colors.red.shade200),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.lock_clock_rounded, color: Colors.red.shade700, size: 20),
-                        const SizedBox(width: 8),
-                        const Expanded(
-                          child: Text(
-                            "This update includes essential database and sync fixes. Updating is mandatory to prevent data conflicts between PCs.",
-                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.red),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
                 Container(
-                  padding: const EdgeInsets.all(16),
+                  padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: isMandatory ? Colors.red.shade50 : Colors.blue.shade50,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: isMandatory ? Colors.red.shade200 : Colors.blue.shade200),
+                    color: isMandatory ? Colors.red.withValues(alpha: 0.15) : Colors.blue.withValues(alpha: 0.15),
+                    borderRadius: BorderRadius.circular(8),
                   ),
-                  child: Row(
-                    children: [
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text("Current: v$currentVersion", style: const TextStyle(fontWeight: FontWeight.w600, color: Colors.blueGrey)),
-                          const SizedBox(height: 4),
-                          Text("Latest: $latestVersion", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: isMandatory ? Colors.red.shade900 : Colors.blue.shade900)),
-                        ],
-                      ),
-                      const Spacer(),
-                      if (formattedDate.isNotEmpty)
-                        Chip(
-                          avatar: const Icon(Icons.calendar_today_rounded, size: 14),
-                          label: Text(formattedDate, style: const TextStyle(fontSize: 11)),
-                        ),
-                    ],
+                  child: Icon(
+                    isMandatory ? Icons.warning_rounded : Icons.system_update_rounded,
+                    color: isMandatory ? (c.isDark ? Colors.red.shade300 : Colors.red.shade700) : Colors.blue,
                   ),
                 ),
-                const SizedBox(height: 16),
-                Text(releaseName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                const SizedBox(height: 8),
-                const Text("RELEASE NOTES:", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.grey)),
-                const SizedBox(height: 6),
-                Container(
-                  constraints: const BoxConstraints(maxHeight: 180),
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: AppColors.background,
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: AppColors.border),
-                  ),
-                  child: SingleChildScrollView(
-                    child: Text(
-                      body.isEmpty ? "No release details provided." : body,
-                      style: const TextStyle(fontSize: 12, height: 1.4),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    isMandatory ? "Critical Update Required" : "New Update Available!",
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                      color: headlineColor,
                     ),
                   ),
                 ),
               ],
             ),
-          ),
-          actions: [
-            if (!isMandatory)
-              TextButton(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text("LATER", style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold)),
-              ),
-            if (htmlUrl.isNotEmpty)
-              OutlinedButton.icon(
-                onPressed: () async {
-                  if (!isMandatory) Navigator.pop(ctx);
-                  final Uri uri = Uri.parse(htmlUrl);
-                  if (await canLaunchUrl(uri)) {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
-                  }
-                },
-                icon: const Icon(Icons.open_in_new_rounded, size: 14),
-                label: const Text("Open in Browser", style: TextStyle(fontSize: 12)),
-              ),
-            ElevatedButton.icon(
-              onPressed: () {
-                Navigator.pop(ctx);
-                performDirectInAppUpdate(context, directZipUrl, latestVersion);
-              },
-              icon: const Icon(Icons.download_rounded, size: 16),
-              label: Text(
-                isMandatory ? "UPDATE NOW (MANDATORY)" : "UPDATE DIRECTLY IN APP",
-                style: const TextStyle(fontWeight: FontWeight.bold),
-              ),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: isMandatory ? Colors.red.shade800 : Colors.blue.shade800,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  /// Performs a direct in-app update by downloading the update package,
-  /// updating local version info, and spawning a detached updater batch process.
-  static Future<void> performDirectInAppUpdate(
-    BuildContext context,
-    String zipUrl,
-    String targetVersion,
-  ) async {
-    final progressNotifier = ValueNotifier<double>(0.0);
-    final statusNotifier = ValueNotifier<String>("Connecting to update server...");
-
-    showDialog(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-        title: const Row(
-          children: [
-            Icon(Icons.system_update_rounded, color: Colors.blue, size: 28),
-            SizedBox(width: 12),
-            Text("Updating PharmaPro ERP", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-          ],
-        ),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                height: 32,
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: ValueListenableBuilder<String>(
-                    valueListenable: statusNotifier,
-                    builder: (context, statusText, _) => Text(
-                      statusText,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              ValueListenableBuilder<double>(
-                valueListenable: progressNotifier,
-                builder: (context, progress, _) => Column(
-                  children: [
-                    LinearProgressIndicator(value: progress > 0 ? progress : null, minHeight: 8, borderRadius: BorderRadius.circular(4)),
-                    const SizedBox(height: 8),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Text("${(progress * 100).toStringAsFixed(0)}%", style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey, fontSize: 11)),
+            content: SizedBox(
+              width: 520,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (isMandatory) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: infoBg,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: infoBorder),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.lock_clock_rounded,
+                            color: c.isDark ? Colors.red.shade300 : Colors.red.shade700,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              "This update includes essential database and sync fixes. Updating is mandatory to prevent data conflicts between PCs.",
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: c.isDark ? Colors.red.shade200 : Colors.red.shade800,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
+                  Container(
+                    padding: const EdgeInsets.all(16),
+                    decoration: BoxDecoration(
+                      color: infoBg,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: infoBorder),
+                    ),
+                    child: Row(
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text("Current: v$currentVersion", style: TextStyle(fontWeight: FontWeight.w600, color: c.secondaryText)),
+                            const SizedBox(height: 4),
+                            Text("Latest: $latestVersion", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: versionAccentColor)),
+                          ],
+                        ),
+                        const Spacer(),
+                        if (formattedDate.isNotEmpty)
+                          Chip(
+                            avatar: const Icon(Icons.calendar_today_rounded, size: 14),
+                            label: Text(formattedDate, style: const TextStyle(fontSize: 11)),
+                          ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(releaseName, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: c.primaryText)),
+                  const SizedBox(height: 8),
+                  Text("RELEASE NOTES:", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: c.secondaryText)),
+                  const SizedBox(height: 6),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 180),
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: c.inputBg,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: c.border),
+                    ),
+                    child: SingleChildScrollView(
+                      child: Text(
+                        body.isEmpty ? "No release details provided." : body,
+                        style: TextStyle(fontSize: 12, height: 1.4, color: c.primaryText),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              if (!isMandatory)
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: Text("LATER", style: TextStyle(color: c.secondaryText, fontWeight: FontWeight.bold)),
+                ),
+              if (htmlUrl.isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    if (!isMandatory) Navigator.pop(ctx);
+                    final Uri uri = Uri.parse(htmlUrl);
+                    if (await canLaunchUrl(uri)) {
+                      await launchUrl(uri, mode: LaunchMode.externalApplication);
+                    }
+                  },
+                  icon: const Icon(Icons.open_in_new_rounded, size: 14),
+                  label: const Text("Open in Browser", style: TextStyle(fontSize: 12)),
+                ),
+              ElevatedButton.icon(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  performDirectInAppUpdate(context, directZipUrl, latestVersion);
+                },
+                icon: const Icon(Icons.download_rounded, size: 16),
+                label: Text(
+                  isMandatory ? "UPDATE NOW (MANDATORY)" : "UPDATE DIRECTLY IN APP",
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: isMandatory ? Colors.red.shade800 : Colors.blue.shade800,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                 ),
               ),
             ],
           ),
-        ),
-      ),
+        );
+      },
+    );
+  }
+
+  /// Performs a direct in-app update by downloading the update package,
+  /// updating local version info, and spawning a detached updater process.
+  static Future<void> performDirectInAppUpdate(
+    BuildContext context,
+    String zipUrl,
+    String targetVersion, {
+    @visibleForTesting http.Client? httpClient,
+    @visibleForTesting Directory? tempDirOverride,
+  }) async {
+    final progressNotifier = ValueNotifier<double>(0.0);
+    final statusNotifier = ValueNotifier<String>("Connecting to update server...");
+
+    bool progressDialogOpen = true;
+    BuildContext? progressDialogContext;
+
+    final dialogFuture = showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) {
+        progressDialogContext = ctx;
+        final c = AppColors.of(ctx);
+        return AlertDialog(
+          backgroundColor: c.surface,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: Row(
+            children: [
+              const Icon(Icons.system_update_rounded, color: Colors.blue, size: 28),
+              const SizedBox(width: 12),
+              Text("Updating PharmaPro ERP", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: c.primaryText)),
+            ],
+          ),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  height: 32,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: ValueListenableBuilder<String>(
+                      valueListenable: statusNotifier,
+                      builder: (context, statusText, _) => Text(
+                        statusText,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.primaryText),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                ValueListenableBuilder<double>(
+                  valueListenable: progressNotifier,
+                  builder: (context, progress, _) => Column(
+                    children: [
+                      LinearProgressIndicator(value: progress > 0 ? progress : null, minHeight: 8, borderRadius: BorderRadius.circular(4)),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Text("${(progress * 100).toStringAsFixed(0)}%", style: TextStyle(fontWeight: FontWeight.bold, color: c.secondaryText, fontSize: 11)),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
 
+    unawaited(
+      dialogFuture.whenComplete(() {
+        progressNotifier.dispose();
+        statusNotifier.dispose();
+      }),
+    );
+
+    void closeProgressDialog() {
+      if (!progressDialogOpen) return;
+      progressDialogOpen = false;
+      final dCtx = progressDialogContext;
+      progressDialogContext = null;
+      if (dCtx != null && dCtx.mounted) {
+        Navigator.of(dCtx).pop();
+      } else if (context.mounted && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+      }
+    }
+
+    final http.Client client = httpClient ?? http.Client();
+    final bool shouldCloseClient = httpClient == null;
+
     try {
-      final client = http.Client();
       Uri targetUri = Uri.parse(zipUrl);
       http.StreamedResponse? response;
 
@@ -537,10 +642,12 @@ class UpdateCheckerService {
         request.headers['User-Agent'] = 'PharmacyERP-Updater';
         request.headers['Accept'] = 'application/octet-stream, application/zip, */*';
 
-        response = await client.send(request);
+        response = await client.send(request).timeout(const Duration(seconds: 30));
 
         if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.containsKey('location')) {
-          targetUri = Uri.parse(response.headers['location']!);
+          final location = response.headers['location']!;
+          await response.stream.drain<void>();
+          targetUri = targetUri.resolve(location);
           redirectCount++;
         } else {
           break;
@@ -552,7 +659,7 @@ class UpdateCheckerService {
       }
 
       final contentLength = response.contentLength ?? 0;
-      final tempDir = Directory.systemTemp;
+      final tempDir = tempDirOverride ?? Directory.systemTemp;
       final zipFile = File('${tempDir.path}${Platform.pathSeparator}PharmaPro_Update.zip');
       final extractDir = Directory('${tempDir.path}${Platform.pathSeparator}PharmaPro_Extracted');
 
@@ -563,28 +670,34 @@ class UpdateCheckerService {
 
       final sink = zipFile.openWrite();
       int downloaded = 0;
+      try {
+        await response.stream.forEach((chunk) {
+          sink.add(chunk);
+          downloaded += chunk.length;
+          if (contentLength > 0) {
+            progressNotifier.value = (downloaded / contentLength).toDouble().clamp(0.0, 0.94);
+            statusNotifier.value =
+                "Downloading update (${(downloaded / (1024 * 1024)).toStringAsFixed(1)} MB / ${(contentLength / (1024 * 1024)).toStringAsFixed(1)} MB)...";
+          } else {
+            statusNotifier.value = "Downloading update (${(downloaded / (1024 * 1024)).toStringAsFixed(1)} MB)...";
+          }
+        });
+      } finally {
+        await sink.flush();
+        await sink.close();
+      }
 
-      await response.stream.forEach((chunk) {
-        sink.add(chunk);
-        downloaded += chunk.length;
-        if (contentLength > 0) {
-          progressNotifier.value = (downloaded / contentLength).toDouble();
-          statusNotifier.value = "Downloading update (${(downloaded / (1024 * 1024)).toStringAsFixed(1)} MB / ${(contentLength / (1024 * 1024)).toStringAsFixed(1)} MB)...";
-        } else {
-          statusNotifier.value = "Downloading update (${(downloaded / (1024 * 1024)).toStringAsFixed(1)} MB)...";
-        }
-      });
-
-      await sink.flush();
-      await sink.close();
-      client.close();
+      if (downloaded == 0) {
+        throw Exception("Downloaded update package is empty (0 bytes).");
+      }
 
       statusNotifier.value = "Unpacking update files...";
       progressNotifier.value = 0.95;
 
       final extractResult = await Process.run('powershell', [
+        '-NoProfile',
         '-Command',
-        'Expand-Archive -Path "${zipFile.path}" -DestinationPath "${extractDir.path}" -Force'
+        'Expand-Archive -Path "${zipFile.path}" -DestinationPath "${extractDir.path}" -Force',
       ]);
 
       if (extractResult.exitCode != 0) {
@@ -593,16 +706,26 @@ class UpdateCheckerService {
 
       // Recursively locate the folder containing application binaries (pharmacy_app.exe or flutter_windows.dll)
       Directory sourceDir = extractDir;
+      bool foundBinaries = false;
       try {
         final exeCandidates = extractDir.listSync(recursive: true).whereType<File>().where((f) {
           final name = f.uri.pathSegments.last.toLowerCase();
           return name == 'pharmacy_app.exe' || name == 'flutter_windows.dll';
-        });
+        }).toList();
         if (exeCandidates.isNotEmpty) {
           sourceDir = exeCandidates.first.parent;
+          foundBinaries = true;
         }
       } catch (_) {}
-      String sourceFolderPath = sourceDir.path;
+
+      final String sourceFolderPath = sourceDir.path;
+      final bool hasMainExe = File('$sourceFolderPath${Platform.pathSeparator}pharmacy_app.exe').existsSync();
+      final bool hasFlutterDll = File('$sourceFolderPath${Platform.pathSeparator}flutter_windows.dll').existsSync();
+      if (!foundBinaries || (!hasMainExe && !hasFlutterDll)) {
+        throw Exception(
+          "Update archive is invalid or incomplete: missing pharmacy_app.exe and flutter_windows.dll.",
+        );
+      }
 
       final cleanVer = targetVersion.replaceAll(RegExp(r'^[vV]'), '').trim();
       statusNotifier.value = "Applying update (v$cleanVer) and restarting application...";
@@ -632,8 +755,10 @@ class UpdateCheckerService {
         final updaterToUse = extractedUpdater.existsSync() ? extractedUpdater : (localUpdater.existsSync() ? localUpdater : null);
 
         if (updaterToUse != null) {
-          // Copy updater to temp so it is not in either source or destination folder
-          final tempUpdater = File('${tempDir.path}${Platform.pathSeparator}PharmaPro_Updater.exe');
+          // Copy updater to a unique temp path so it is neither in source/target nor locked by an earlier run
+          final tempUpdater = File(
+            '${tempDir.path}${Platform.pathSeparator}PharmaPro_Updater_${DateTime.now().millisecondsSinceEpoch}.exe',
+          );
           await updaterToUse.copy(tempUpdater.path);
 
           await Process.start(
@@ -679,9 +804,7 @@ del "%~f0"
         await Process.start('cmd.exe', ['/c', scriptFile.path], mode: ProcessStartMode.detached);
         exit(0);
       } else {
-        if (context.mounted && Navigator.canPop(context)) {
-          Navigator.pop(context);
-        }
+        closeProgressDialog();
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(content: Text('Update downloaded to ${zipFile.path}. Please replace application files manually.')),
@@ -689,11 +812,13 @@ del "%~f0"
         }
       }
     } catch (e) {
+      closeProgressDialog();
       if (context.mounted) {
-        if (Navigator.canPop(context)) {
-          Navigator.pop(context);
-        }
         _showErrorDialog(context, "Direct Update Failed", "Unable to download or apply update directly.\n\nError: $e");
+      }
+    } finally {
+      if (shouldCloseClient) {
+        client.close();
       }
     }
   }
@@ -701,22 +826,28 @@ del "%~f0"
   static void _showErrorDialog(BuildContext context, String title, String message) {
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Row(
-          children: [
-            const Icon(Icons.error_outline_rounded, color: Colors.orange),
-            const SizedBox(width: 8),
-            Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
-          ],
-        ),
-        content: Text(message, style: const TextStyle(fontSize: 13)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text("OK", style: TextStyle(fontWeight: FontWeight.bold)),
+      builder: (ctx) {
+        final c = AppColors.of(ctx);
+        return AlertDialog(
+          backgroundColor: c.surface,
+          title: Row(
+            children: [
+              const Icon(Icons.error_outline_rounded, color: Colors.orange),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(title, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: c.primaryText)),
+              ),
+            ],
           ),
-        ],
-      ),
+          content: Text(message, style: TextStyle(fontSize: 13, color: c.primaryText)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text("OK", style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+          ],
+        );
+      },
     );
   }
 }
