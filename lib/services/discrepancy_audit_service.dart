@@ -1372,6 +1372,7 @@ class DiscrepancyAuditService {
         }
 
         // 3. Merge server items missing on local PC
+        final validItemCols = await DbHelper.getTableColumns(db, itemsTable);
         num calculatedLocalSubtotal = 0;
         for (var entry in serverItemMap.entries) {
           final k = entry.key;
@@ -1413,8 +1414,15 @@ class DiscrepancyAuditService {
               cleanInsert['total'] = totSrv;
             }
 
+            final filteredInsert = validItemCols.isEmpty
+                ? cleanInsert
+                : <String, dynamic>{
+                    for (final e in cleanInsert.entries)
+                      if (validItemCols.contains(e.key.toLowerCase())) e.key: e.value,
+                  };
+
             try {
-              await db.insert(itemsTable, cleanInsert, conflictAlgorithm: sql.ConflictAlgorithm.replace);
+              await db.insert(itemsTable, filteredInsert, conflictAlgorithm: sql.ConflictAlgorithm.replace);
             } catch (e) {
               debugPrint('Reconcile insert item error: $e');
             }
@@ -1483,10 +1491,17 @@ class DiscrepancyAuditService {
             await db.update('sales_invoices', updateMap, where: 'entry_no = ? OR invoice_no = ? OR entry_no LIKE ? OR invoice_no LIKE ?', whereArgs: [pk, pk, '%_$pk', '%_$pk']);
           }
         } else {
-          // If completely missing locally, insert full header
+          // If completely missing locally, insert full header filtered to local columns
+          final validHeaderCols = await DbHelper.getTableColumns(db, cat);
           final Map<String, dynamic> cleanHeader = Map<String, dynamic>.from(srvHeader);
           cleanHeader['is_synced'] = 1;
-          await db.insert(cat, cleanHeader, conflictAlgorithm: sql.ConflictAlgorithm.replace);
+          final filteredHeader = validHeaderCols.isEmpty
+              ? cleanHeader
+              : <String, dynamic>{
+                  for (final e in cleanHeader.entries)
+                    if (validHeaderCols.contains(e.key.toLowerCase())) e.key: e.value,
+                };
+          await db.insert(cat, filteredHeader, conflictAlgorithm: sql.ConflictAlgorithm.replace);
         }
 
         // Update server header REST record if server had 0 or missing values

@@ -136,20 +136,24 @@ class BuyPlanningService {
 
       // First purchase date per product
       const String firstPurQuery = '''
-        SELECT product_id, MIN(date) as first_pur_date
-        FROM purchase_invoices
-        WHERE date IS NOT NULL AND date != ''
-        GROUP BY product_id
+        SELECT pi.product_id, MIN(pe.date) as first_pur_date
+        FROM purchase_items pi
+        JOIN purchase_entries pe ON pi.entry_no = pe.entry_no
+        WHERE pe.date IS NOT NULL AND pe.date != ''
+          AND IFNULL(pe.is_deleted, 0) = 0
+          AND pi.product_id IS NOT NULL AND pi.product_id != ''
+        GROUP BY pi.product_id
       ''';
 
       // Product mappings (wholesaler external naming)
       const String mappingsQuery = '''
         SELECT 
-          target_product_id, 
-          GROUP_CONCAT(external_item_name, ', ') as mapped_names,
-          wholesaler_name
-        FROM product_mappings
-        GROUP BY target_product_id
+          product_id as target_product_id, 
+          GROUP_CONCAT(external_name, ', ') as mapped_names,
+          MAX(wholesaler_name) as wholesaler_name
+        FROM ProductMappings
+        WHERE product_id IS NOT NULL AND product_id != ''
+        GROUP BY product_id
       ''';
 
       // Sales velocity in interval

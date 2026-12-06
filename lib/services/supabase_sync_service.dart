@@ -2118,52 +2118,64 @@ class SupabaseSyncService extends ChangeNotifier {
             final newEntryStr = newSeq.toString();
             final db = await DbHelper.instance.database;
 
-            await db.transaction((txn) async {
-              await txn.execute("PRAGMA foreign_keys = OFF;");
+            final bool hasStockLedger = (await db.rawQuery(
+              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_ledger' LIMIT 1",
+            )).isNotEmpty;
+            final bool hasLedgerTable = ledgerTable != null &&
+                (await db.rawQuery(
+                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+                  [ledgerTable],
+                )).isNotEmpty;
 
-              if (itemsTable != null && itemsFk != null) {
-                await txn.rawUpdate(
-                  "UPDATE $itemsTable SET $itemsFk = ? WHERE $itemsFk = ?",
-                  [newEntryStr, cleanCurrent],
-                );
-              }
-
-              if (extraCol != null) {
-                await txn.rawUpdate(
-                  "UPDATE $table SET entry_no = ?, $extraCol = ? WHERE entry_no = ?",
-                  [newEntryStr, newEntryStr, cleanCurrent],
-                );
-              } else {
-                await txn.rawUpdate(
-                  "UPDATE $table SET entry_no = ? WHERE entry_no = ?",
-                  [newEntryStr, cleanCurrent],
-                );
-              }
-
-              if (refTypes != null) {
-                for (String rt in refTypes) {
+            try {
+              await db.execute("PRAGMA foreign_keys = OFF;");
+              await db.transaction((txn) async {
+                if (itemsTable != null && itemsFk != null) {
                   await txn.rawUpdate(
-                    "UPDATE stock_ledger SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
-                    [newEntryStr, cleanCurrent, rt],
+                    "UPDATE $itemsTable SET $itemsFk = ? WHERE $itemsFk = ?",
+                    [newEntryStr, cleanCurrent],
                   );
-                  if (ledgerTable != null) {
-                    await txn.rawUpdate(
-                      "UPDATE $ledgerTable SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
-                      [newEntryStr, cleanCurrent, rt],
-                    );
+                }
+
+                if (extraCol != null) {
+                  await txn.rawUpdate(
+                    "UPDATE $table SET entry_no = ?, $extraCol = ? WHERE entry_no = ?",
+                    [newEntryStr, newEntryStr, cleanCurrent],
+                  );
+                } else {
+                  await txn.rawUpdate(
+                    "UPDATE $table SET entry_no = ? WHERE entry_no = ?",
+                    [newEntryStr, cleanCurrent],
+                  );
+                }
+
+                if (refTypes != null) {
+                  for (String rt in refTypes) {
+                    if (hasStockLedger) {
+                      await txn.rawUpdate(
+                        "UPDATE stock_ledger SET voucher_no = ? WHERE voucher_no = ? AND voucher_type = ?",
+                        [newEntryStr, cleanCurrent, rt],
+                      );
+                    }
+                    if (hasLedgerTable) {
+                      await txn.rawUpdate(
+                        "UPDATE $ledgerTable SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
+                        [newEntryStr, cleanCurrent, rt],
+                      );
+                    }
                   }
                 }
-              }
 
-              await txn.rawInsert('''
-                INSERT INTO voucher_sequences (voucher_type, financial_year, last_sequence)
-                VALUES (?, ?, ?)
-                ON CONFLICT(voucher_type, financial_year) DO UPDATE SET
-                last_sequence = MAX(last_sequence, excluded.last_sequence)
-              ''', [table, fy, newSeq]);
-
-              await txn.execute("PRAGMA foreign_keys = ON;");
-            });
+                await txn.rawInsert('''
+                  INSERT INTO voucher_sequences (voucher_type, financial_year, last_sequence)
+                  VALUES (?, ?, ?)
+                  ON CONFLICT(voucher_type, financial_year) DO UPDATE SET
+                  last_sequence = MAX(last_sequence, excluded.last_sequence)
+                ''', [table, fy, newSeq]);
+              });
+            } finally {
+              await db.execute("PRAGMA foreign_keys = ON;");
+            }
 
             AppLogger.instance.sequence(
               'SUPABASE',
@@ -2533,26 +2545,7 @@ class SupabaseSyncService extends ChangeNotifier {
 
       // Re-create FTS triggers if dropped
       if (ftsTriggersDropped) {
-        try {
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS ai_product_master_fts AFTER INSERT ON product_master BEGIN
-              INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-              VALUES (new.id, new.name, IFNULL(new.generic_name, ''), IFNULL(new.barcode, ''), IFNULL(new.hsn_code, ''), IFNULL(new.rack_id, ''));
-            END;
-          ''');
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS au_product_master_fts AFTER UPDATE OF name, generic_name, barcode, hsn_code, rack_id ON product_master BEGIN
-              DELETE FROM product_search_fts WHERE id = old.id;
-              INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-              VALUES (new.id, new.name, IFNULL(new.generic_name, ''), IFNULL(new.barcode, ''), IFNULL(new.hsn_code, ''), IFNULL(new.rack_id, ''));
-            END;
-          ''');
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS ad_product_master_fts AFTER DELETE ON product_master BEGIN
-              DELETE FROM product_search_fts WHERE id = old.id;
-            END;
-          ''');
-        } catch (_) {}
+        await DbHelper.instance.ensureFtsSearch(db);
       }
 
       try {
@@ -7586,26 +7579,7 @@ class SupabaseSyncService extends ChangeNotifier {
 
       // Re-create FTS triggers if they were dropped
       if (ftsTriggersDropped) {
-        try {
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS ai_product_master_fts AFTER INSERT ON product_master BEGIN
-              INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-              VALUES (new.id, new.name, IFNULL(new.generic_name, ''), IFNULL(new.barcode, ''), IFNULL(new.hsn_code, ''), IFNULL(new.rack_id, ''));
-            END;
-          ''');
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS au_product_master_fts AFTER UPDATE OF name, generic_name, barcode, hsn_code, rack_id ON product_master BEGIN
-              DELETE FROM product_search_fts WHERE id = old.id;
-              INSERT INTO product_search_fts(id, name, generic_name, barcode, hsn_code, rack_id)
-              VALUES (new.id, new.name, IFNULL(new.generic_name, ''), IFNULL(new.barcode, ''), IFNULL(new.hsn_code, ''), IFNULL(new.rack_id, ''));
-            END;
-          ''');
-          await db.execute('''
-            CREATE TRIGGER IF NOT EXISTS ad_product_master_fts AFTER DELETE ON product_master BEGIN
-              DELETE FROM product_search_fts WHERE id = old.id;
-            END;
-          ''');
-        } catch (_) {}
+        await DbHelper.instance.ensureFtsSearch(db);
       }
 
       try {

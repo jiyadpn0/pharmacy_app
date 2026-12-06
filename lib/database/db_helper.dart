@@ -537,90 +537,91 @@ class DbHelper {
         return; // Skip if already sanitized
       }
 
-      await db.transaction((txn) async {
-        await txn.execute('''
-          CREATE TABLE IF NOT EXISTS voucher_sequences (
-            voucher_type TEXT,
-            financial_year TEXT,
-            last_sequence INTEGER DEFAULT 0,
-            PRIMARY KEY (voucher_type, financial_year)
-          );
-        ''');
+      final bool hasStockLedger = (await db.rawQuery(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_ledger' LIMIT 1",
+      )).isNotEmpty;
 
-        final tablesToClean = [
-          {'table': 'sales_invoices', 'pkCol': 'entry_no', 'extraCol': 'invoice_no', 'itemsTable': 'sales_items', 'itemsFk': 'invoice_no', 'refType': ['SALE', 'SALES_INVOICE'], 'ledgerTable': 'customer_ledger'},
-          {'table': 'purchase_entries', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'purchase_items', 'itemsFk': 'entry_no', 'refType': ['PURCHASE'], 'ledgerTable': 'supplier_ledger'},
-          {'table': 'sales_return_invoices', 'pkCol': 'entry_no', 'extraCol': 'return_no', 'itemsTable': 'sales_return_items', 'itemsFk': 'return_no', 'refType': ['SALES_RETURN'], 'ledgerTable': 'customer_ledger'},
-          {'table': 'purchase_return_entries', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'purchase_return_items', 'itemsFk': 'entry_no', 'refType': ['PURCHASE_RETURN'], 'ledgerTable': 'supplier_ledger'},
-          {'table': 'stock_adjustments', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'stock_adjustment_items', 'itemsFk': 'adjustment_no', 'refType': ['STOCK_ADJUSTMENT'], 'ledgerTable': null},
-        ];
+      // SQLite ignores PRAGMA foreign_keys = OFF inside a transaction, so disable
+      // before opening the transaction and unconditionally restore in finally.
+      try {
+        await db.execute('PRAGMA foreign_keys = OFF;');
+        await db.transaction((txn) async {
+          await txn.execute('''
+            CREATE TABLE IF NOT EXISTS voucher_sequences (
+              voucher_type TEXT,
+              financial_year TEXT,
+              last_sequence INTEGER DEFAULT 0,
+              PRIMARY KEY (voucher_type, financial_year)
+            );
+          ''');
 
-        for (var t in tablesToClean) {
-          String tableName = t['table']! as String;
-          String pkCol = t['pkCol']! as String;
-          String? extraCol = t['extraCol'] as String?;
-          String itemsTable = t['itemsTable']! as String;
-          String itemsFk = t['itemsFk']! as String;
-          List<String> refTypes = t['refType'] as List<String>;
-          String? ledgerTable = t['ledgerTable'] as String?;
+          final tablesToClean = [
+            {'table': 'sales_invoices', 'pkCol': 'entry_no', 'extraCol': 'invoice_no', 'itemsTable': 'sales_items', 'itemsFk': 'invoice_no', 'refType': ['SALE', 'SALES_INVOICE']},
+            {'table': 'purchase_entries', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'purchase_items', 'itemsFk': 'entry_no', 'refType': ['PURCHASE']},
+            {'table': 'sales_return_invoices', 'pkCol': 'entry_no', 'extraCol': 'return_no', 'itemsTable': 'sales_return_items', 'itemsFk': 'return_no', 'refType': ['SALES_RETURN']},
+            {'table': 'purchase_return_entries', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'purchase_return_items', 'itemsFk': 'entry_no', 'refType': ['PURCHASE_RETURN']},
+            {'table': 'stock_adjustments', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'stock_adjustment_items', 'itemsFk': 'adjustment_no', 'refType': ['STOCK_ADJUSTMENT']},
+          ];
 
-          final dirtyRows = await txn.rawQuery(
-            "SELECT rowid, $pkCol, financial_year FROM $tableName WHERE $pkCol NOT GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
-          );
+          for (var t in tablesToClean) {
+            String tableName = t['table']! as String;
+            String pkCol = t['pkCol']! as String;
+            String? extraCol = t['extraCol'] as String?;
+            String itemsTable = t['itemsTable']! as String;
+            String itemsFk = t['itemsFk']! as String;
+            List<String> refTypes = t['refType'] as List<String>;
 
-          for (var r in dirtyRows) {
-            String oldVal = r[pkCol]?.toString() ?? '';
-            String fy = r['financial_year']?.toString() ?? '';
-            if (oldVal.isEmpty) continue;
-
-            final match = RegExp(r'(\d+)$').firstMatch(oldVal.trim());
-            String cleanNo = match != null ? match.group(1)! : oldVal.trim();
-            if (cleanNo.isEmpty || cleanNo == oldVal) continue;
-
-            while (true) {
-              final exists = await txn.rawQuery(
-                "SELECT 1 FROM $tableName WHERE $pkCol = ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0 LIMIT 1",
-                [cleanNo, fy],
-              );
-              if (exists.isEmpty) break;
-              int num = int.tryParse(cleanNo) ?? 0;
-              cleanNo = (num + 1).toString();
-            }
-
-            if (extraCol != null) {
-              await txn.rawUpdate(
-                "UPDATE $tableName SET $pkCol = ?, $extraCol = ? WHERE $pkCol = ?",
-                [cleanNo, cleanNo, oldVal],
-              );
-            } else {
-              await txn.rawUpdate(
-                "UPDATE $tableName SET $pkCol = ? WHERE $pkCol = ?",
-                [cleanNo, oldVal],
-              );
-            }
-
-            await txn.rawUpdate(
-              "UPDATE $itemsTable SET $itemsFk = ? WHERE $itemsFk = ?",
-              [cleanNo, oldVal],
+            final dirtyRows = await txn.rawQuery(
+              "SELECT rowid, $pkCol, financial_year FROM $tableName WHERE $pkCol NOT GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
             );
 
-            for (String rt in refTypes) {
-              await txn.rawUpdate(
-                "UPDATE stock_ledger SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
-                [cleanNo, oldVal, rt],
-              );
-            }
+            for (var r in dirtyRows) {
+              String oldVal = r[pkCol]?.toString() ?? '';
+              String fy = r['financial_year']?.toString() ?? '';
+              if (oldVal.isEmpty) continue;
 
-            if (ledgerTable != null) {
-              for (String rt in refTypes) {
-                await txn.rawUpdate(
-                  "UPDATE $ledgerTable SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
-                  [cleanNo, oldVal, rt],
+              final match = RegExp(r'(\d+)$').firstMatch(oldVal.trim());
+              String cleanNo = match != null ? match.group(1)! : oldVal.trim();
+              if (cleanNo.isEmpty || cleanNo == oldVal) continue;
+
+              while (true) {
+                final exists = await txn.rawQuery(
+                  "SELECT 1 FROM $tableName WHERE $pkCol = ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0 LIMIT 1",
+                  [cleanNo, fy],
                 );
+                if (exists.isEmpty) break;
+                int num = int.tryParse(cleanNo) ?? 0;
+                cleanNo = (num + 1).toString();
+              }
+
+              // Update child items first, then parent header
+              await txn.rawUpdate(
+                "UPDATE $itemsTable SET $itemsFk = ? WHERE $itemsFk = ?",
+                [cleanNo, oldVal],
+              );
+
+              if (extraCol != null) {
+                await txn.rawUpdate(
+                  "UPDATE $tableName SET $pkCol = ?, $extraCol = ? WHERE $pkCol = ?",
+                  [cleanNo, cleanNo, oldVal],
+                );
+              } else {
+                await txn.rawUpdate(
+                  "UPDATE $tableName SET $pkCol = ? WHERE $pkCol = ?",
+                  [cleanNo, oldVal],
+                );
+              }
+
+              if (hasStockLedger) {
+                for (String rt in refTypes) {
+                  await txn.rawUpdate(
+                    "UPDATE stock_ledger SET voucher_no = ? WHERE voucher_no = ? AND voucher_type = ?",
+                    [cleanNo, oldVal, rt],
+                  );
+                }
               }
             }
           }
-        }
 
         await txn.rawDelete("DELETE FROM voucher_sequences WHERE voucher_type LIKE '%\\_%' ESCAPE '\\';");
 
@@ -642,7 +643,12 @@ class DbHelper {
             ''', [table, fy, maxSeq]);
           }
         }
-      });
+        });
+      } finally {
+        try {
+          await db.execute('PRAGMA foreign_keys = ON;');
+        } catch (_) {}
+      }
 
       await prefs.setBool('db_entry_numbers_sanitized_v81', true);
     } catch (e) {
@@ -753,67 +759,71 @@ class DbHelper {
         await db.execute("UPDATE stock_ledger SET created_at = timestamp WHERE (created_at IS NULL OR created_at = '') AND timestamp IS NOT NULL;");
       } catch (_) {}
 
+      Future<void> execSafe(String sql) async {
+        try {
+          await db.execute(sql);
+        } catch (e) {
+          debugPrint("DbHelper index note: $e");
+        }
+      }
+
       // Composite indexes on high-traffic tables
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_stock_batches_branch_product ON stock_batches(branch_id, product_id, current_quantity);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_branch_date ON sales_invoices(branch_id, invoice_date DESC);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_ledger_branch_batch ON stock_ledger(branch_id, batch_number, created_at DESC);');
-      try {
-        await db.execute('CREATE INDEX IF NOT EXISTS idx_outbox_status_retries ON stock_outbox(status, retry_count, created_at ASC);');
-      } catch (_) {}
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_stock_batches_branch_product ON stock_batches(branch_id, product_id, current_quantity);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_branch_date ON sales_invoices(branch_id, invoice_date DESC);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_ledger_branch_batch ON stock_ledger(branch_id, batch_number, created_at DESC);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_outbox_status_retries ON stock_outbox(status, retry_count, created_at ASC);');
 
       // Enforce composite uniqueness to prevent cross-terminal duplicate entry insertions
-      try {
-        await db.execute('DROP INDEX IF EXISTS uq_sales_inv_fy_entry;');
-        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
-        await db.execute('DROP INDEX IF EXISTS uq_pur_entries_fy_entry;');
-        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_entries_fy_entry ON purchase_entries(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
-        await db.execute('DROP INDEX IF EXISTS uq_sales_ret_fy_entry;');
-        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_ret_fy_entry ON sales_return_invoices(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
-        await db.execute('DROP INDEX IF EXISTS uq_pur_ret_fy_entry;');
-        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_ret_fy_entry ON purchase_return_entries(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
-        await db.execute('DROP INDEX IF EXISTS uq_stock_adj_fy_entry;');
-        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_adj_fy_entry ON stock_adjustments(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
-      } catch (_) {}
+      await execSafe('DROP INDEX IF EXISTS uq_sales_inv_fy_entry;');
+      await execSafe('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+      await execSafe('DROP INDEX IF EXISTS uq_pur_entries_fy_entry;');
+      await execSafe('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_entries_fy_entry ON purchase_entries(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+      await execSafe('DROP INDEX IF EXISTS uq_sales_ret_fy_entry;');
+      await execSafe('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_ret_fy_entry ON sales_return_invoices(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+      await execSafe('DROP INDEX IF EXISTS uq_pur_ret_fy_entry;');
+      await execSafe('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_ret_fy_entry ON purchase_return_entries(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+      await execSafe('DROP INDEX IF EXISTS uq_stock_adj_fy_entry;');
+      await execSafe('CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_adj_fy_entry ON stock_adjustments(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
 
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_entry_fy ON sales_invoices(entry_no, financial_year);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_invno_fy ON sales_invoices(invoice_no, financial_year);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_entry_fy ON purchase_entries(entry_no, financial_year);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_fy_entry ON purchase_entries(financial_year, entry_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_ret_entry_fy ON sales_return_invoices(entry_no, financial_year);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_ret_entry_fy ON purchase_return_entries(entry_no, financial_year);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_adj_entry_fy ON stock_adjustments(entry_no, financial_year);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_ret_items ON sales_return_items(return_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_ret_items ON purchase_return_items(entry_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_adj_items ON stock_adjustment_items(adjustment_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pm_name ON product_master(name);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pm_barcode ON product_master(barcode);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sb_pid_batch ON stock_batches(product_id, batch_number);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sb_stock_consolidated ON stock_batches(product_id, current_stock, expiry_date);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_si_inv_pid ON sales_items(invoice_no, product_id);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_inv ON sales_items(invoice_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pi_entry_pid ON purchase_items(entry_no, product_id);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_entry ON purchase_items(entry_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_si_synced_updated ON sales_invoices(is_synced, updated_at);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pe_synced_updated ON purchase_entries(is_synced, updated_at);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sb_lookup_stock ON stock_batches(product_id, batch_number, current_stock);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_accounts_name ON accounts(account_name);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_prod_batch ON sales_items(product_id, batch_number);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_prod_batch ON purchase_items(product_id, batch);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_inv_entry_fy ON sales_invoices(entry_no, financial_year);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_inv_invno_fy ON sales_invoices(invoice_no, financial_year);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_entries_entry_fy ON purchase_entries(entry_no, financial_year);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_entries_fy_entry ON purchase_entries(financial_year, entry_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_ret_entry_fy ON sales_return_invoices(entry_no, financial_year);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_ret_entry_fy ON purchase_return_entries(entry_no, financial_year);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_adj_entry_fy ON stock_adjustments(entry_no, financial_year);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_ret_items ON sales_return_items(return_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_ret_items ON purchase_return_items(entry_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_adj_items ON stock_adjustment_items(adjustment_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pm_name ON product_master(name);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pm_barcode ON product_master(barcode);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sb_pid_batch ON stock_batches(product_id, batch_number);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sb_stock_consolidated ON stock_batches(product_id, current_stock, expiry_date);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_si_inv_pid ON sales_items(invoice_no, product_id);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_items_inv ON sales_items(invoice_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pi_entry_pid ON purchase_items(entry_no, product_id);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_items_entry ON purchase_items(entry_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_si_synced_updated ON sales_invoices(is_synced, updated_at);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pe_synced_updated ON purchase_entries(is_synced, updated_at);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sb_lookup_stock ON stock_batches(product_id, batch_number, current_stock);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_accounts_name ON accounts(name);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_items_prod_batch ON sales_items(product_id, batch_number);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_items_prod_batch ON purchase_items(product_id, batch);');
 
       // High-performance Date Range & History Lookup Indexes for Analysis & Entry Pages
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_date_clean ON sales_invoices(date, is_deleted, customer_acc);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_date_clean ON purchase_entries(date, is_deleted);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_ret_date_clean ON sales_return_invoices(date, is_deleted);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_ret_date_clean ON purchase_return_entries(date, is_deleted);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_inv_date_clean ON sales_invoices(date, is_deleted, customer_acc);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_entries_date_clean ON purchase_entries(date, is_deleted);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_ret_date_clean ON sales_return_invoices(date, is_deleted);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_ret_date_clean ON purchase_return_entries(date, is_deleted);');
 
       // Ultra-Fast History Lookup Indexes
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_hist_fast ON purchase_items(product_name COLLATE NOCASE, entry_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_pid_fast ON purchase_items(product_id, entry_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_rowid_date ON purchase_entries(date DESC, rowid DESC);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_hist_fast ON sales_items(product_name COLLATE NOCASE, invoice_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_pid_fast ON sales_items(product_id, invoice_no);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_rowid_date ON sales_invoices(date DESC, rowid DESC);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_items_hist_fast ON purchase_items(product_name COLLATE NOCASE, entry_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_items_pid_fast ON purchase_items(product_id, entry_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_entries_rowid_date ON purchase_entries(date DESC);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_items_hist_fast ON sales_items(product_name COLLATE NOCASE, invoice_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_items_pid_fast ON sales_items(product_id, invoice_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_inv_rowid_date ON sales_invoices(date DESC);');
 
       // One-time startup standardization for dates and financial years (offloaded from reporting queries)
       await db.rawUpdate('''
@@ -832,7 +842,9 @@ class DbHelper {
         )
         WHERE financial_year IS NULL OR financial_year = ''
       ''');
-    } catch (_) {}
+    } catch (e) {
+      debugPrint("_ensurePerformanceIndexes note: $e");
+    }
   }
 
   Future<void> checkAndMigrateColumns(Database db) async {
@@ -960,6 +972,7 @@ class DbHelper {
 
       final salesItemCols = await db.rawQuery('PRAGMA table_info(sales_items)');
       final salesItemColNames = salesItemCols.map((c) => c['name']?.toString()).toSet();
+      if (!salesItemColNames.contains('extra')) await db.execute('ALTER TABLE sales_items ADD COLUMN extra TEXT');
       if (!salesItemColNames.contains('f_qty')) await db.execute('ALTER TABLE sales_items ADD COLUMN f_qty INTEGER DEFAULT 0');
       if (!salesItemColNames.contains('hsn_code')) await db.execute('ALTER TABLE sales_items ADD COLUMN hsn_code TEXT');
       if (!salesItemColNames.contains('schedule')) await db.execute('ALTER TABLE sales_items ADD COLUMN schedule TEXT');
@@ -976,17 +989,10 @@ class DbHelper {
 
       final purItemCols = await db.rawQuery('PRAGMA table_info(purchase_items)');
       final purItemColNames = purItemCols.map((c) => c['name']?.toString()).toSet();
+      if (!purItemColNames.contains('extra')) await db.execute('ALTER TABLE purchase_items ADD COLUMN extra TEXT');
       if (!purItemColNames.contains('trade_disc_amt')) await db.execute('ALTER TABLE purchase_items ADD COLUMN trade_disc_amt REAL DEFAULT 0.0');
       if (!purItemColNames.contains('cash_disc_amt')) await db.execute('ALTER TABLE purchase_items ADD COLUMN cash_disc_amt REAL DEFAULT 0.0');
       if (!purItemColNames.contains('terminal_id')) await db.execute("ALTER TABLE purchase_items ADD COLUMN terminal_id TEXT DEFAULT 'POS-01'");
-
-      try {
-        await db.execute("ALTER TABLE sales_items ADD COLUMN terminal_id TEXT DEFAULT 'POS-01';");
-      } catch (_) {}
-
-      try {
-        await db.execute("ALTER TABLE purchase_items ADD COLUMN terminal_id TEXT DEFAULT 'POS-01';");
-      } catch (_) {}
 
       final adjCols = await db.rawQuery('PRAGMA table_info(stock_adjustments)');
       final adjColNames = adjCols.map((c) => c['name']?.toString()).toSet();
@@ -1411,7 +1417,7 @@ class DbHelper {
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_sales_invoices_fy_num ON sales_invoices(financial_year, entry_num);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_prod_qty ON purchase_items(product_id, qty);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_entry_date ON purchase_entries(entry_no, date, is_deleted);');
-        await txn.execute('CREATE INDEX IF NOT EXISTS idx_batches_name ON stock_batches(product_name);');
+        await txn.execute('CREATE INDEX IF NOT EXISTS idx_batches_prod_lookup ON stock_batches(product_id, batch_number);');
         await txn.execute("UPDATE sales_invoices SET date = substr(date, 7, 4) || '-' || substr(date, 4, 2) || '-' || substr(date, 1, 2) || 'T00:00:00.000' WHERE date LIKE '__/__/____%';");
         await txn.execute("UPDATE sales_invoices SET entry_num = CAST(CASE WHEN instr(entry_no, '_') > 0 THEN substr(entry_no, instr(entry_no, '_') + 1) ELSE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(entry_no, 'SRET-', ''), 'PRET-', ''), 'ADJ-', ''), 'ORD-', ''), 'SO-', '') END AS INTEGER) WHERE entry_num IS NULL;");
       } catch (_) {}
@@ -1422,7 +1428,7 @@ class DbHelper {
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_pm_generic_nocase ON product_master(generic_name COLLATE NOCASE);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_pm_hsn ON product_master(hsn_code);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_pm_barcode ON product_master(barcode);');
-        await txn.execute('CREATE INDEX IF NOT EXISTS idx_pm_schedule_h1 ON product_master(schedule_h1);');
+        await txn.execute('CREATE INDEX IF NOT EXISTS idx_pm_schedule ON product_master(schedule);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_sb_prod_stock ON stock_batches(product_id, current_stock);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_sb_batch_nocase ON stock_batches(batch_number COLLATE NOCASE);');
         await txn.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_inv_prod ON sales_items(invoice_no, product_id);');
@@ -1728,7 +1734,11 @@ class DbHelper {
     }
     if (oldVersion < 71) {
       try {
-        await db.execute('CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT, balance REAL DEFAULT 0.0, is_active INTEGER DEFAULT 1)');
+        await db.execute('CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, type TEXT, balance REAL DEFAULT 0.0, is_active INTEGER DEFAULT 1, color TEXT DEFAULT "0xFF94A3B8")');
+        var cols = await db.rawQuery('PRAGMA table_info(accounts)');
+        if (!cols.any((c) => c['name'] == 'color')) {
+          await db.execute('ALTER TABLE accounts ADD COLUMN color TEXT DEFAULT "0xFF94A3B8"');
+        }
 
         await db.update('accounts', {'name': 'UPI'}, where: 'name = ?', whereArgs: ['GPAY']);
 
@@ -1749,7 +1759,9 @@ class DbHelper {
             'color': acc['color']
           }, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
-      } catch (_) {}
+      } catch (e) {
+        debugPrint("Migration v71 accounts error: $e");
+      }
     }
     if (oldVersion < 72) {
       try {
@@ -1757,11 +1769,33 @@ class DbHelper {
         if (!cols.any((c) => c['name'] == 'color')) {
           await db.execute('ALTER TABLE accounts ADD COLUMN color TEXT DEFAULT "0xFF94A3B8"');
         }
+        // Repair accounts if v71 upgrade had previously failed to seed due to missing color column
+        final accCount = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM accounts')) ?? 0;
+        if (accCount == 0) {
+          final List<Map<String, String>> initialAccounts = [
+            {'id': 'ACC_CASH', 'name': 'CASH', 'color': '0xFF4CAF50'},
+            {'id': 'ACC_UPI', 'name': 'UPI', 'color': '0xFF2196F3'},
+            {'id': 'ACC_NOT_RECEIVED', 'name': 'NOT RECEIVED', 'color': '0xFFEF5350'},
+            {'id': 'ACC_PREVIOUS_DAY', 'name': 'PREVIOUS DAY', 'color': '0xFFFBC02D'},
+          ];
+          for (var acc in initialAccounts) {
+            await db.insert('accounts', {
+              'id': acc['id'],
+              'name': acc['name'],
+              'type': 'General',
+              'balance': 0.0,
+              'is_active': 1,
+              'color': acc['color']
+            }, conflictAlgorithm: ConflictAlgorithm.ignore);
+          }
+        }
         await db.update('accounts', {'color': '0xFF4CAF50'}, where: 'name = ?', whereArgs: ['CASH']);
         await db.update('accounts', {'color': '0xFF2196F3'}, where: 'name = ?', whereArgs: ['UPI']);
         await db.update('accounts', {'color': '0xFFEF5350'}, where: 'name = ?', whereArgs: ['NOT RECEIVED']);
         await db.update('accounts', {'color': '0xFFFBC02D'}, where: 'name = ?', whereArgs: ['PREVIOUS DAY']);
-      } catch (_) {}
+      } catch (e) {
+        debugPrint("Migration v72 accounts error: $e");
+      }
     }
     if (oldVersion < 73) {
       try {

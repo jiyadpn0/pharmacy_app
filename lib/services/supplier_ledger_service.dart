@@ -161,7 +161,7 @@ class SupplierLedgerService {
         ledger.add({
           'date': dt,
           'reference': pr['entry_no']?.toString() ?? '',
-          'sup_inv_no': pr['sup_inv_no']?.toString() ?? '',
+          'sup_inv_no': (pr['sup_inv_no'] ?? pr['original_purchase_no'] ?? '').toString(),
           'debit': (pr['grand_total'] as num?)?.toDouble() ?? (pr['net_amount'] as num?)?.toDouble() ?? 0.0,
           'credit': 0.0,
           'type': 'PURCHASE RETURN',

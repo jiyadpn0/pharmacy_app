@@ -65,8 +65,8 @@ class Gstr2bReconciliationService {
           // Query books for matching invoice
           final booksRes = await db.query(
             'purchase_entries',
-            where: 'entry_no LIKE ? OR entry_no = ?',
-            whereArgs: ['%$inum%', inum],
+            where: "(sup_inv_no = ? OR entry_no LIKE ? OR entry_no = ?) AND IFNULL(is_deleted, 0) = 0",
+            whereArgs: [inum, '%$inum%', inum],
           );
 
           if (booksRes.isEmpty) {
@@ -83,8 +83,21 @@ class Gstr2bReconciliationService {
             ));
           } else {
             final bookEntry = booksRes.first;
-            final double booksTotal = (bookEntry['total_amount'] as num?)?.toDouble() ?? 0.0;
-            final double booksTax = (bookEntry['total_gst'] as num?)?.toDouble() ?? 0.0;
+            final double booksTotal = (bookEntry['grand_total'] as num?)?.toDouble() ??
+                (bookEntry['inv_total'] as num?)?.toDouble() ??
+                (bookEntry['total_amount'] as num?)?.toDouble() ??
+                0.0;
+            final String matchedEntryNo = bookEntry['entry_no']?.toString() ?? '';
+            double booksTax = (bookEntry['total_gst'] as num?)?.toDouble() ?? 0.0;
+            if (booksTax == 0.0 && matchedEntryNo.isNotEmpty) {
+              final gstRes = await db.rawQuery(
+                'SELECT COALESCE(SUM(gst_amt), 0.0) as total_gst FROM purchase_items WHERE entry_no = ?',
+                [matchedEntryNo],
+              );
+              if (gstRes.isNotEmpty) {
+                booksTax = (gstRes.first['total_gst'] as num?)?.toDouble() ?? 0.0;
+              }
+            }
 
             final double diff = (portalTax - booksTax).abs();
             final status = diff < 2.0 ? Gstr2bMatchStatus.matched : Gstr2bMatchStatus.taxMismatch;

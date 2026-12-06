@@ -2240,7 +2240,7 @@ class _AdminAdjustmentPanelState extends State<AdminAdjustmentPanel> {
             }
           } else {
             final res = await db.rawQuery(
-              'SELECT current_stock FROM product_master WHERE id = ? LIMIT 1',
+              'SELECT COALESCE(SUM(current_stock), 0) as current_stock FROM stock_batches WHERE product_id = ?',
               [p.id?.toString() ?? ''],
             );
             if (res.isNotEmpty) {

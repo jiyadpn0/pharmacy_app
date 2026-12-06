@@ -53,8 +53,6 @@ class ProductImportService {
       await db.execute('CREATE INDEX IF NOT EXISTS idx_pm_name ON product_master(name);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_pm_generic ON product_master(generic_name);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_pm_barcode ON product_master(barcode);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_products_name ON products(name);');
-      await db.execute('CREATE INDEX IF NOT EXISTS idx_products_generic ON products(generic_name);');
     } catch (e) {
       debugPrint('Index creation note: $e');
     }

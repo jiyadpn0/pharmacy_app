@@ -39,14 +39,15 @@ class ChronicRefillService {
     const query = '''
       SELECT 
         si.entry_no,
-        si.patient_name,
-        si.patient_mobile,
+        si.patient as patient_name,
+        si.mobile as patient_mobile,
         si.date,
         sitem.product_name,
         sitem.qty
       FROM sales_invoices si
       JOIN sales_items sitem ON si.entry_no = sitem.invoice_no
-      WHERE si.date >= ? AND si.date <= ?
+      WHERE date(si.date) >= ? AND date(si.date) <= ?
+        AND IFNULL(si.is_deleted, 0) = 0
     ''';
 
     final rows = await db.rawQuery(query, [date35DaysAgo, date20DaysAgo]);

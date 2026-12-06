@@ -1085,10 +1085,10 @@ class _SalesReturnScreenState extends State<SalesReturnScreen> implements Unsave
             rawRows = await db.rawQuery('''
               SELECT s.*, 
                      COALESCE(s.qty, s.quantity, 1) as qty,
-                     COALESCE(s.s_rate, s.sale_rate, s.unit_price, 0.0) as s_rate,
-                     COALESCE(s.total, s.total_amount, 0.0) as total,
-                     COALESCE(s.batch, s.batch_number, '') as batch_number,
-                     COALESCE(s.expiry, s.expiry_date, '') as expiry_date,
+                     COALESCE(s.s_rate, s.sale_rate, 0.0) as s_rate,
+                     COALESCE(s.total, 0.0) as total,
+                     COALESCE(s.batch_number, '') as batch_number,
+                     COALESCE(s.expiry_date, '') as expiry_date,
                      COALESCE(s.packin, s.packing, 1) as packin,
                      p.name as product_name, p.hsn_code as master_hsn
               FROM sales_items s
