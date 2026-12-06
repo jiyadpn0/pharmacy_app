@@ -68,13 +68,25 @@ $ReadmePath = Join-Path $DistDir "README_INSTALLATION.txt"
 Set-Content -Path $ReadmePath -Value $ReadmeContent -Encoding UTF8
 Write-Host "[2/5] Created distribution readme: $ReadmePath" -ForegroundColor Green
 
-# 4. Create Standalone Portable ZIP
+# 4. Create Standalone Portable ZIP (clean staging excludes .dart_tool / Backups / local DBs)
 Write-Host "[3/5] Creating Portable Distribution Archive ($ZipName)..." -ForegroundColor Yellow
 if (Test-Path $ZipPath) {
     Remove-Item $ZipPath -Force
 }
 
-Compress-Archive -Path "$ReleaseDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+$StageDir = Join-Path $env:TEMP ("PharmacyERP_Stage_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+try {
+    & robocopy $ReleaseDir $StageDir /E /XD .dart_tool Backups /XF *.db *.db-shm *.db-wal *.log | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy staging failed with exit code $LASTEXITCODE"
+    }
+    Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+} finally {
+    if (Test-Path $StageDir) {
+        Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 $ZipSizeMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
 Write-Host "[3/5] Portable ZIP created successfully: $ZipPath ($ZipSizeMB MB)" -ForegroundColor Green
 
