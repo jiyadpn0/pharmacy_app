@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:sqflite/sqflite.dart';
 import '../database/db_helper.dart';
@@ -126,11 +125,21 @@ class DailySnapshotService extends ChangeNotifier {
 
       final targetDate = date ?? DateTime.now();
       final dateStr = DateFormat('yyyy-MM-dd').format(targetDate);
-      final branchId = ServerConfigService.instance.storeBranchId;
+      final branchId = ServerConfigService.instance.storeBranchId.trim().isEmpty
+          ? 'MAIN_STORE'
+          : ServerConfigService.instance.storeBranchId.trim();
       final terminalId = ServerConfigService.instance.terminalId;
       final snapshotId = 'SNAPSHOT_${dateStr}_$branchId';
 
-      // 1. Sales Invoices Summary
+      // 1. Sales Invoices Summary (branch-scoped)
+      final salesArgs = <dynamic>[dateStr];
+      final salesSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'sales_invoices',
+        salesArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final salesSummaryRes = await db.rawQuery('''
         SELECT 
           COUNT(*) as total_invoices,
@@ -142,8 +151,8 @@ class DailySnapshotService extends ChangeNotifier {
           COALESCE(SUM(tax), 0) as total_tax,
           COALESCE(SUM(sub_total), 0) as total_net_sales
         FROM sales_invoices
-        WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL)
-      ''', [dateStr]);
+        WHERE date(date) = ?$salesSuffix
+      ''', salesArgs);
 
       final salesRow = salesSummaryRes.isNotEmpty ? salesSummaryRes.first : {};
       final int totalInvoices = (salesRow['total_invoices'] as num?)?.toInt() ?? 0;
@@ -154,7 +163,15 @@ class DailySnapshotService extends ChangeNotifier {
       final double creditSales = (salesRow['credit_sales'] as num?)?.toDouble() ?? 0.0;
       final double totalNetSales = (salesRow['total_net_sales'] as num?)?.toDouble() ?? (totalSales - ((salesRow['total_tax'] as num?)?.toDouble() ?? 0.0));
 
-      // 2. Sales Items GST & Profit Summary
+      // 2. Sales Items GST & Profit Summary (branch-scoped via header)
+      final itemArgs = <dynamic>[dateStr];
+      final itemInvSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'sales_invoices',
+        itemArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final itemsSummaryRes = await db.rawQuery('''
         SELECT 
           COALESCE(SUM(cgst_amt), 0) as total_cgst,
@@ -163,9 +180,9 @@ class DailySnapshotService extends ChangeNotifier {
           COALESCE(SUM(profit), 0) as gross_profit
         FROM sales_items
         WHERE invoice_no IN (
-          SELECT entry_no FROM sales_invoices WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL)
+          SELECT entry_no FROM sales_invoices WHERE date(date) = ?$itemInvSuffix
         )
-      ''', [dateStr]);
+      ''', itemArgs);
 
       final itemsRow = itemsSummaryRes.isNotEmpty ? itemsSummaryRes.first : {};
       final double totalCgst = (itemsRow['total_cgst'] as num?)?.toDouble() ?? 0.0;
@@ -173,15 +190,31 @@ class DailySnapshotService extends ChangeNotifier {
       final double totalGst = (itemsRow['total_gst'] as num?)?.toDouble() ?? (totalCgst + totalSgst);
       final double grossMarginEst = (itemsRow['gross_profit'] as num?)?.toDouble() ?? 0.0;
 
-      // 3. Purchase Entries on that Date
+      // 3. Purchase Entries on that Date (branch-scoped)
+      final purArgs = <dynamic>[dateStr];
+      final purSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'purchase_entries',
+        purArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final purchasesRes = await db.rawQuery('''
         SELECT COALESCE(SUM(grand_total), 0) as total_purchases
         FROM purchase_entries
-        WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL)
-      ''', [dateStr]);
+        WHERE date(date) = ?$purSuffix
+      ''', purArgs);
       final double totalPurchaseCost = (purchasesRes.first['total_purchases'] as num?)?.toDouble() ?? 0.0;
 
-      // 4. Multi-Terminal Breakdown
+      // 4. Multi-Terminal Breakdown (branch-scoped)
+      final termArgs = <dynamic>[dateStr];
+      final termSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'sales_invoices',
+        termArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final terminalRes = await db.rawQuery('''
         SELECT 
           COALESCE(NULLIF(TRIM(terminal_id), ''), 'POS-01') as terminal_id,
@@ -193,10 +226,10 @@ class DailySnapshotService extends ChangeNotifier {
           SUM(CASE WHEN LOWER(payment_mode) = 'card' THEN grand_total ELSE 0 END) as card_sales,
           SUM(CASE WHEN LOWER(payment_mode) = 'credit' THEN grand_total ELSE 0 END) as credit_sales
         FROM sales_invoices
-        WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL)
+        WHERE date(date) = ?$termSuffix
         GROUP BY COALESCE(NULLIF(TRIM(terminal_id), ''), 'POS-01'), COALESCE(NULLIF(TRIM(done_by), ''), 'Cashier')
         ORDER BY terminal_id ASC
-      ''', [dateStr]);
+      ''', termArgs);
 
       final List<Map<String, dynamic>> terminalBreakdown = terminalRes.map((r) => {
         'terminal_id': r['terminal_id']?.toString() ?? 'POS-01',
@@ -209,7 +242,15 @@ class DailySnapshotService extends ChangeNotifier {
         'credit_sales': (r['credit_sales'] as num?)?.toDouble() ?? 0.0,
       }).toList();
 
-      // 5. Inventory Valuation Snapshot
+      // 5. Inventory Valuation Snapshot (branch-scoped)
+      final invArgs = <dynamic>[];
+      final invSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'stock_batches',
+        invArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final inventoryRes = await db.rawQuery('''
         SELECT 
           COUNT(*) as active_batches,
@@ -217,36 +258,63 @@ class DailySnapshotService extends ChangeNotifier {
           COALESCE(SUM(current_stock * purchase_rate), 0) as total_valuation_cost,
           COALESCE(SUM(current_stock * mrp), 0) as total_valuation_mrp
         FROM stock_batches
-        WHERE current_stock > 0
-      ''');
+        WHERE current_stock > 0$invSuffix
+      ''', invArgs);
 
       final invRow = inventoryRes.isNotEmpty ? inventoryRes.first : {};
       final int totalActiveBatches = (invRow['active_batches'] as num?)?.toInt() ?? 0;
       final double totalValuationCost = (invRow['total_valuation_cost'] as num?)?.toDouble() ?? 0.0;
       final double totalValuationMrp = (invRow['total_valuation_mrp'] as num?)?.toDouble() ?? 0.0;
 
-      // Products count
-      final prodCountRes = await db.rawQuery('SELECT COUNT(*) as count FROM product_master;');
+      // Products count (branch-scoped)
+      final prodArgs = <dynamic>[];
+      final prodSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'product_master',
+        prodArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
+      final prodCountRes = await db.rawQuery(
+        'SELECT COUNT(*) as count FROM product_master WHERE 1=1$prodSuffix;',
+        prodArgs,
+      );
       final int totalProductsCount = (prodCountRes.first['count'] as num?)?.toInt() ?? 0;
 
       // Low stock count (batches where current_stock <= 10)
+      final lowArgs = <dynamic>[];
+      final lowSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'stock_batches',
+        lowArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final lowStockRes = await db.rawQuery('''
         SELECT COUNT(DISTINCT product_id) as count 
         FROM stock_batches 
-        WHERE current_stock > 0 AND current_stock <= 10;
-      ''');
+        WHERE current_stock > 0 AND current_stock <= 10$lowSuffix;
+      ''', lowArgs);
       final int lowStockCount = (lowStockRes.first['count'] as num?)?.toInt() ?? 0;
 
       // Expiring soon within 90 days
       final expiryThreshold = DateFormat('yyyy-MM-dd').format(DateTime.now().add(const Duration(days: 90)));
+      final expArgs = <dynamic>[expiryThreshold];
+      final expSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'stock_batches',
+        expArgs,
+        branchId: branchId,
+        filterDeleted: true,
+      );
       final expiryRes = await db.rawQuery('''
         SELECT COUNT(*) as count 
         FROM stock_batches 
         WHERE current_stock > 0 
           AND expiry_date IS NOT NULL 
           AND expiry_date != '' 
-          AND expiry_date <= ?;
-      ''', [expiryThreshold]);
+          AND expiry_date <= ?$expSuffix;
+      ''', expArgs);
       final int expiringSoonCount = (expiryRes.first['count'] as num?)?.toInt() ?? 0;
 
       final snapshotMap = <String, dynamic>{
@@ -352,7 +420,7 @@ class DailySnapshotService extends ChangeNotifier {
     if (!_dailySnapshotsTableMissing) {
       try {
         final snapUri = Uri.parse('${serverConfig.supabaseUrl}/rest/v1/daily_store_snapshots');
-        final res = await http.post(snapUri, headers: headers, body: snapshotJson).timeout(const Duration(seconds: 10));
+        final res = await serverConfig.httpClient.post(snapUri, headers: headers, body: snapshotJson).timeout(const Duration(seconds: 10));
         if (res.statusCode >= 200 && res.statusCode < 300) {
           debugPrint("[DailySnapshot] Successfully upserted to daily_store_snapshots table in Supabase!");
           success = true;
@@ -391,7 +459,7 @@ class DailySnapshotService extends ChangeNotifier {
         {'key': 'owner_mobile_pulse', 'value': jsonEncode(compactPulse)},
       ];
 
-      final metaRes = await http.post(
+      final metaRes = await serverConfig.httpClient.post(
         metaUri,
         headers: headers,
         body: jsonEncode(metaRows),
@@ -408,13 +476,18 @@ class DailySnapshotService extends ChangeNotifier {
     return success;
   }
 
-  /// Retrieves snapshot history from local SQLite
+  /// Retrieves snapshot history from local SQLite (branch-scoped)
   Future<List<Map<String, dynamic>>> getSnapshotHistory({int limit = 30}) async {
     final db = await DbHelper.instance.database;
     await ensureTableExists(db);
+    final branchId = ServerConfigService.instance.storeBranchId.trim().isEmpty
+        ? 'MAIN_STORE'
+        : ServerConfigService.instance.storeBranchId.trim();
 
     final rows = await db.query(
       'daily_store_snapshots',
+      where: 'branch_id = ?',
+      whereArgs: [branchId],
       orderBy: 'snapshot_date DESC',
       limit: limit,
     );
@@ -430,15 +503,22 @@ class DailySnapshotService extends ChangeNotifier {
     }).toList();
   }
 
-  /// Retrieves the latest snapshot from local SQLite or Supabase
+  /// Retrieves the latest snapshot from local SQLite for the active branch
   Future<Map<String, dynamic>?> getLatestSnapshot() async {
-    if (_latestSnapshot != null) return _latestSnapshot;
+    final branchId = ServerConfigService.instance.storeBranchId.trim().isEmpty
+        ? 'MAIN_STORE'
+        : ServerConfigService.instance.storeBranchId.trim();
+    if (_latestSnapshot != null && _latestSnapshot!['branch_id'] == branchId) {
+      return _latestSnapshot;
+    }
 
     final db = await DbHelper.instance.database;
     await ensureTableExists(db);
 
     final rows = await db.query(
       'daily_store_snapshots',
+      where: 'branch_id = ?',
+      whereArgs: [branchId],
       orderBy: 'snapshot_date DESC',
       limit: 1,
     );

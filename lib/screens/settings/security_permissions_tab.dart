@@ -66,7 +66,7 @@ class _SecurityPermissionsTabState extends State<SecurityPermissionsTab> {
                 const SizedBox(height: 2),
                 Text(
                   subtitle,
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                  style: TextStyle(fontSize: 12, color: c.secondaryText),
                 ),
               ],
             ),
@@ -84,6 +84,7 @@ class _SecurityPermissionsTabState extends State<SecurityPermissionsTab> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     final provider = Provider.of<PharmacyProvider>(context);
     final hasPassword = provider.masterPassword.isNotEmpty;
 
@@ -99,14 +100,14 @@ class _SecurityPermissionsTabState extends State<SecurityPermissionsTab> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text("MASTER SECURITY PIN", style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: Colors.grey, letterSpacing: 1.5)),
+              Text("MASTER SECURITY PIN", style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: c.secondaryText, letterSpacing: 1.5)),
               const SizedBox(height: 16),
               Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: AppColors.background,
+                  color: c.inputBg,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: AppColors.border),
+                  border: Border.all(color: c.border),
                 ),
                 child: Row(
                   children: [
@@ -116,8 +117,8 @@ class _SecurityPermissionsTabState extends State<SecurityPermissionsTab> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(hasPassword ? "Security PIN is Active" : "No PIN Set (System Unprotected)", style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 14)),
-                          Text(hasPassword ? "Required for sensitive actions like deletions." : "Create a PIN to enable protection toggles below.", style: const TextStyle(color: Colors.blueGrey, fontSize: 12, fontWeight: FontWeight.w500)),
+                          Text(hasPassword ? "Security PIN is Active" : "No PIN Set (System Unprotected)", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: c.primaryText)),
+                          Text(hasPassword ? "Required for sensitive actions like deletions." : "Create a PIN to enable protection toggles below.", style: TextStyle(color: c.secondaryText, fontSize: 12, fontWeight: FontWeight.w500)),
                         ],
                       ),
                     ),

@@ -357,6 +357,10 @@ class SupabaseSyncService extends ChangeNotifier {
 
       Future<void> reconcileTable(String tableName, String keyColumn) async {
         try {
+          final cols = await DbHelper.getTableColumns(db, tableName);
+          if (cols.isEmpty || !cols.contains('is_synced') || !cols.contains(keyColumn)) {
+            return;
+          }
           final pending = await db.query(
             tableName,
             columns: [keyColumn],
@@ -373,9 +377,12 @@ class SupabaseSyncService extends ChangeNotifier {
                 final List<dynamic> cloudRows = await _safeParseJsonList(res.body);
                 final foundKeys = cloudRows.map((r) => r[keyColumn]?.toString().trim() ?? '').where((k) => k.isNotEmpty).toList();
                 if (foundKeys.isNotEmpty) {
+                  final setClause = cols.contains('is_cloud_synced')
+                      ? 'is_synced = 1, is_cloud_synced = 1'
+                      : 'is_synced = 1';
                   final placeholders = List.filled(foundKeys.length, '?').join(',');
                   await db.rawUpdate(
-                    'UPDATE $tableName SET is_synced = 1, is_cloud_synced = 1 WHERE $keyColumn IN ($placeholders)',
+                    'UPDATE $tableName SET $setClause WHERE $keyColumn IN ($placeholders)',
                     foundKeys,
                   );
                 }
@@ -1262,6 +1269,8 @@ class SupabaseSyncService extends ChangeNotifier {
     await processSyncDeletionsQueue();
     try {
       final db = await DbHelper.instance.database;
+      final cols = await DbHelper.getTableColumns(db, 'pending_deletions');
+      if (cols.isEmpty) return;
       final pendingList = await db.query(
         'pending_deletions',
         where: 'is_synced = 0 OR is_synced IS NULL',
@@ -2122,7 +2131,8 @@ class SupabaseSyncService extends ChangeNotifier {
       ).timeout(const Duration(milliseconds: 1500));
 
       if (res.statusCode == 200) {
-        final List list = jsonDecode(res.body);
+        final decoded = jsonDecode(res.body);
+        final List list = decoded is List ? decoded : const [];
         if (list.isNotEmpty) {
           final newSeq = await allocateRemoteAtomicSequence(table, fy);
           if (newSeq != null && newSeq > 0) {
@@ -3257,6 +3267,7 @@ class SupabaseSyncService extends ChangeNotifier {
     try {
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      if (!_belongsToCurrentBranch(productData, branchId)) return;
       final nameStr = productData['product_name']?.toString() ?? productData['name']?.toString() ?? '';
       final gstVal = _toDouble(productData['gst_rate'] ?? productData['gst_percent'], 12.0);
       final priceVal = _toDouble(productData['selling_price'] ?? productData['sale_rate'], 0.0);
@@ -3340,6 +3351,7 @@ class SupabaseSyncService extends ChangeNotifier {
     try {
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      if (!_belongsToCurrentBranch(batchData, branchId)) return;
       final sellRate = _toDouble(batchData['selling_rate'] ?? batchData['sale_rate'], 0.0);
       final int localStock = _toInt(batchData['current_stock'], 0);
       final int localQty = _toInt(batchData['current_quantity'], 0);
@@ -3415,6 +3427,7 @@ class SupabaseSyncService extends ChangeNotifier {
     try {
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      if (!_belongsToCurrentBranch(customerData, branchId)) return;
       final patId = customerData['id']?.toString() ?? '';
       if (patId.isEmpty) return;
 
@@ -3442,7 +3455,7 @@ class SupabaseSyncService extends ChangeNotifier {
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final db = await DbHelper.instance.database;
-        await db.rawUpdate('UPDATE patients SET is_synced = 1, is_cloud_synced = 1 WHERE id = ?', [patId]);
+        await _markTableRowsSynced(db, 'patients', 'id', [patId]);
       }
     } catch (e, stack) {
       debugPrint('Failed to push customer to Supabase: $e');
@@ -4007,11 +4020,12 @@ class SupabaseSyncService extends ChangeNotifier {
   /// Pushes a sales return receipt and its line items to Supabase via resilient REST engine.
   Future<bool> pushSalesReturn(Map<String, dynamic> header, List<Map<String, dynamic>> items) async {
     if (_isRecoveryLocked || _syncPaused || !_isReady) return false;
+    final config = ServerConfigService.instance;
+    if (!_isOwnedByThisTerminalAndBranch(header, config)) return false;
     final entryNo = header['entry_no']?.toString() ?? '';
     if (entryNo.isEmpty) return false;
 
     try {
-      final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
       final fyStr = header['financial_year']?.toString() ?? '2026-27';
@@ -4094,7 +4108,7 @@ class SupabaseSyncService extends ChangeNotifier {
         }
 
         final db = await DbHelper.instance.database;
-        await db.rawUpdate('UPDATE sales_return_invoices SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?', [entryNo]);
+        await _markTableRowsSynced(db, 'sales_return_invoices', 'entry_no', [entryNo]);
         await db.rawUpdate("UPDATE stock_outbox SET status = 'accepted', updated_at = ? WHERE operation_type = 'SALES_RETURN' AND reference_no = ?", [DateTime.now().toIso8601String(), entryNo]);
         unawaited(StockOutboxService.instance.refreshCounts());
         AppLogger.instance.supabase("Cloud Sync: Sales Return $entryNo saved successfully via REST.");
@@ -4110,11 +4124,12 @@ class SupabaseSyncService extends ChangeNotifier {
   /// Pushes a purchase return entry and its line items to Supabase via resilient REST engine.
   Future<bool> pushPurchaseReturn(Map<String, dynamic> header, List<Map<String, dynamic>> items) async {
     if (_isRecoveryLocked || _syncPaused || !_isReady) return false;
+    final config = ServerConfigService.instance;
+    if (!_isOwnedByThisTerminalAndBranch(header, config)) return false;
     final entryNo = header['entry_no']?.toString() ?? '';
     if (entryNo.isEmpty) return false;
 
     try {
-      final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
       final fyStr = header['financial_year']?.toString() ?? '2026-27';
@@ -4191,7 +4206,7 @@ class SupabaseSyncService extends ChangeNotifier {
         }
 
         final db = await DbHelper.instance.database;
-        await db.rawUpdate('UPDATE purchase_return_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?', [entryNo]);
+        await _markTableRowsSynced(db, 'purchase_return_entries', 'entry_no', [entryNo]);
         await db.rawUpdate("UPDATE stock_outbox SET status = 'accepted', updated_at = ? WHERE operation_type = 'PURCHASE_RETURN' AND reference_no = ?", [DateTime.now().toIso8601String(), entryNo]);
         unawaited(StockOutboxService.instance.refreshCounts());
         AppLogger.instance.supabase("Cloud Sync: Purchase Return $entryNo saved successfully via REST.");
@@ -4207,11 +4222,12 @@ class SupabaseSyncService extends ChangeNotifier {
   /// Pushes a stock adjustment entry and its line items to Supabase via resilient REST engine.
   Future<bool> pushStockAdjustment(Map<String, dynamic> header, List<Map<String, dynamic>> items) async {
     if (_isRecoveryLocked || _syncPaused || !_isReady) return false;
+    final config = ServerConfigService.instance;
+    if (!_isOwnedByThisTerminalAndBranch(header, config)) return false;
     final entryNo = header['entry_no']?.toString() ?? '';
     if (entryNo.isEmpty) return false;
 
     try {
-      final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
       final fyStr = header['financial_year']?.toString() ?? '2026-27';
@@ -4284,7 +4300,7 @@ class SupabaseSyncService extends ChangeNotifier {
         }
 
         final db = await DbHelper.instance.database;
-        await db.rawUpdate('UPDATE stock_adjustments SET is_synced = 1 WHERE entry_no = ?', [entryNo]);
+        await _markTableRowsSynced(db, 'stock_adjustments', 'entry_no', [entryNo]);
         await db.rawUpdate("UPDATE stock_outbox SET status = 'accepted', updated_at = ? WHERE operation_type = 'ADJUSTMENT' AND reference_no = ?", [DateTime.now().toIso8601String(), entryNo]);
         unawaited(StockOutboxService.instance.refreshCounts());
         AppLogger.instance.supabase("Cloud Sync: Stock Adjustment $entryNo saved successfully via REST.");
@@ -4532,6 +4548,46 @@ class SupabaseSyncService extends ChangeNotifier {
     return res;
   }
 
+  bool _belongsToCurrentBranch(Map<String, dynamic> row, String currentBranch) {
+    final rowBranch = (row['branch_id']?.toString() ?? '').trim();
+    final branch = currentBranch.trim();
+    return rowBranch.isEmpty || branch.isEmpty || rowBranch == branch;
+  }
+
+  bool _isOwnedByThisTerminalAndBranch(Map<String, dynamic> row, ServerConfigService config) {
+    final rowTerminal = (row['terminal_id']?.toString() ?? '').trim().toUpperCase();
+    final currentTerminal = config.terminalId.trim().toUpperCase();
+    if (rowTerminal.isNotEmpty && currentTerminal.isNotEmpty && rowTerminal != currentTerminal) {
+      return false;
+    }
+    return _belongsToCurrentBranch(row, config.storeBranchId);
+  }
+
+  Future<void> _markTableRowsSynced(
+    sql.Database db,
+    String tableName,
+    String keyColumn,
+    List<String> keys,
+  ) async {
+    if (keys.isEmpty) return;
+    final cols = await DbHelper.getTableColumns(db, tableName);
+    if (!cols.contains('is_synced') || !cols.contains(keyColumn)) return;
+    final setClause = cols.contains('is_cloud_synced')
+        ? 'is_synced = 1, is_cloud_synced = 1'
+        : 'is_synced = 1';
+    const chunkSize = 200;
+    for (int i = 0; i < keys.length; i += chunkSize) {
+      final slice = keys.sublist(i, (i + chunkSize < keys.length) ? i + chunkSize : keys.length);
+      final placeholders = List.filled(slice.length, '?').join(',');
+      await DbHelper.instance.runWriteQuery((dbHandle) async {
+        await dbHandle.rawUpdate(
+          'UPDATE $tableName SET $setClause WHERE $keyColumn IN ($placeholders)',
+          slice,
+        );
+      });
+    }
+  }
+
   Future<void> _syncMasterTables() async {
     try {
       updateCategoryProgress('suppliers_doctors', processed: 0, total: 0, state: CategorySyncState.transferring);
@@ -4544,7 +4600,11 @@ class SupabaseSyncService extends ChangeNotifier {
 
       final masterTables = ['categories', 'manufacturers', 'racks', 'generics', 'suppliers', 'doctors', 'accounts', 'staff'];
       for (var tName in masterTables) {
-        final rows = await db.query(tName, where: 'is_synced = 0 OR is_synced IS NULL');
+        final cols = await DbHelper.getTableColumns(db, tName);
+        if (cols.isEmpty || !cols.contains('is_synced')) continue;
+
+        final rawRows = await db.query(tName, where: 'is_synced = 0 OR is_synced IS NULL');
+        final rows = rawRows.where((r) => _belongsToCurrentBranch(r, branchId)).toList();
         if (rows.isNotEmpty) {
           final payloads = rows.map((r) {
             final m = Map<String, dynamic>.from(r);
@@ -4562,17 +4622,28 @@ class SupabaseSyncService extends ChangeNotifier {
             timeout: const Duration(seconds: 8),
           );
           if (res.statusCode < 400 || res.body.contains('row-level security policy')) {
-            await _runWithDbRetry(() async {
-              await db.transaction((txn) async {
-                await txn.rawUpdate('UPDATE $tName SET is_synced = 1');
+            if (cols.contains('id')) {
+              final ids = rows.map((r) => r['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+              await _markTableRowsSynced(db, tName, 'id', ids);
+            } else {
+              await _runWithDbRetry(() async {
+                await db.transaction((txn) async {
+                  await txn.rawUpdate('UPDATE $tName SET is_synced = 1');
+                });
               });
-            });
+            }
           }
           await Future.delayed(const Duration(milliseconds: 10));
         }
       }
-      final supTotal = (await db.rawQuery('SELECT COUNT(*) as cnt FROM suppliers')).first['cnt'] as int? ?? 0;
-      final docTotal = (await db.rawQuery('SELECT COUNT(*) as cnt FROM doctors')).first['cnt'] as int? ?? 0;
+      final supCols = await DbHelper.getTableColumns(db, 'suppliers');
+      final docCols = await DbHelper.getTableColumns(db, 'doctors');
+      final supTotal = supCols.isNotEmpty
+          ? ((await db.rawQuery('SELECT COUNT(*) as cnt FROM suppliers')).first['cnt'] as int? ?? 0)
+          : 0;
+      final docTotal = docCols.isNotEmpty
+          ? ((await db.rawQuery('SELECT COUNT(*) as cnt FROM doctors')).first['cnt'] as int? ?? 0)
+          : 0;
       final supDocTotal = supTotal + docTotal;
       updateCategoryProgress('suppliers_doctors', processed: supDocTotal, total: supDocTotal, state: CategorySyncState.completed);
     } catch (e) {
@@ -4584,15 +4655,18 @@ class SupabaseSyncService extends ChangeNotifier {
     if (_isWiping || ServerConfigService.instance.isWiping) return;
     try {
       final db = await DbHelper.instance.database;
+      final config = ServerConfigService.instance;
+      final branchId = config.storeBranchId;
       final totalInDb = (await db.rawQuery('SELECT COUNT(*) as cnt FROM product_master')).first['cnt'] as int? ?? 0;
 
       // Only perform a full table upload if explicitly requested via forceFull (e.g. manual Push in Settings).
       // Automatic background sync cycles must ONLY push unsynced dirty records to avoid freezing UI and saturating bandwidth.
       bool pushAll = forceFull;
 
-      final products = pushAll
+      final rawProducts = pushAll
           ? await db.query('product_master')
           : await db.query('product_master', where: 'is_synced = 0 OR is_synced IS NULL');
+      final products = rawProducts.where((p) => _belongsToCurrentBranch(p, branchId)).toList();
 
       if (products.isEmpty) {
         updateCategoryProgress('products', processed: totalInDb, total: totalInDb, state: CategorySyncState.completed);
@@ -4601,8 +4675,6 @@ class SupabaseSyncService extends ChangeNotifier {
 
       updateCategoryProgress('products', processed: 0, total: products.length, state: CategorySyncState.transferring);
 
-      final config = ServerConfigService.instance;
-      final branchId = config.storeBranchId;
       final uri = Uri.parse('${config.supabaseUrl}/rest/v1/product_master?on_conflict=id');
       final exportHeaders = Map<String, String>.from(config.restHeaders)
         ..['Prefer'] = 'resolution=merge-duplicates, return=minimal';
@@ -4816,10 +4888,14 @@ class SupabaseSyncService extends ChangeNotifier {
       // Only perform a full batches upload if explicitly requested via forceFull.
       // Automatic background sync cycles must ONLY push unsynced dirty records.
       bool pushAll = forceFull;
+      final config = ServerConfigService.instance;
+      final branchId = config.storeBranchId;
+      final terminalId = config.terminalId;
 
-      final batches = pushAll
+      final rawBatches = pushAll
           ? await db.query('stock_batches')
           : await db.query('stock_batches', where: 'is_synced = 0 OR is_synced IS NULL');
+      final batches = rawBatches.where((b) => _belongsToCurrentBranch(b, branchId)).toList();
 
       if (batches.isEmpty) {
         updateCategoryProgress('batches', processed: totalInDb, total: totalInDb, state: CategorySyncState.completed);
@@ -4828,9 +4904,6 @@ class SupabaseSyncService extends ChangeNotifier {
 
       updateCategoryProgress('batches', processed: 0, total: batches.length, state: CategorySyncState.transferring);
 
-      final config = ServerConfigService.instance;
-      final branchId = config.storeBranchId;
-      final terminalId = config.terminalId;
       final uri = Uri.parse('${config.supabaseUrl}/rest/v1/stock_batches?on_conflict=id');
       final exportHeaders = Map<String, String>.from(config.restHeaders)
         ..['Prefer'] = 'resolution=merge-duplicates, return=minimal';
@@ -5020,9 +5093,13 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncCustomers() async {
     try {
       final db = await DbHelper.instance.database;
-      final patients = await db.query('patients', where: 'is_synced = 0 OR is_synced IS NULL');
+      final cols = await DbHelper.getTableColumns(db, 'patients');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawPatients = await db.query('patients', where: 'is_synced = 0 OR is_synced IS NULL');
+      final patients = rawPatients.where((pat) => _belongsToCurrentBranch(pat, branchId)).toList();
 
       final totalInDb = (await db.rawQuery('SELECT COUNT(*) as cnt FROM patients')).first['cnt'] as int? ?? 0;
 
@@ -5057,10 +5134,7 @@ class SupabaseSyncService extends ChangeNotifier {
         );
         if (res.statusCode < 400) {
           final ids = chunk.map((e) => e['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
-          if (ids.isNotEmpty) {
-            final placeholders = List.filled(ids.length, '?').join(',');
-            await db.rawUpdate('UPDATE patients SET is_synced = 1 WHERE id IN ($placeholders)', ids);
-          }
+          await _markTableRowsSynced(db, 'patients', 'id', ids);
           _updateDynamicProgress(chunk.length, 'Syncing Customers');
         }
         updateCategoryProgress('patients', processed: i + chunk.length, total: patients.length, state: CategorySyncState.transferring);
@@ -5079,6 +5153,7 @@ class SupabaseSyncService extends ChangeNotifier {
 
     try {
       final db = await DbHelper.instance.database;
+      final config = ServerConfigService.instance;
 
       final totalInvoices = forceFull
           ? ((await db.rawQuery('SELECT COUNT(*) as cnt FROM sales_invoices')).first['cnt'] as int? ?? 0)
@@ -5100,15 +5175,16 @@ class SupabaseSyncService extends ChangeNotifier {
       int totalProcessedSoFar = 0;
 
       while (hasMore && !_cancelRequested) {
-        final invoices = forceFull
+        final rawInvoices = forceFull
             ? await db.query('sales_invoices', limit: pageSize, offset: offset)
             : await db.query('sales_invoices', where: 'is_synced = 0 OR is_synced IS NULL', limit: pageSize, offset: offset);
 
-        if (invoices.isEmpty) {
+        if (rawInvoices.isEmpty) {
           hasMore = false;
           break;
         }
 
+        final invoices = rawInvoices.where((inv) => _isOwnedByThisTerminalAndBranch(inv, config)).toList();
         final List<Map<String, dynamic>> validInvoices = [];
         final List<String> blankEntries = [];
 
@@ -5130,12 +5206,14 @@ class SupabaseSyncService extends ChangeNotifier {
         }
 
         if (blankEntries.isNotEmpty) {
-          final bPlaceholders = List.filled(blankEntries.length, '?').join(',');
-          await db.rawUpdate('UPDATE sales_invoices SET is_synced = 1 WHERE entry_no IN ($bPlaceholders)', blankEntries);
+          await _markTableRowsSynced(db, 'sales_invoices', 'entry_no', blankEntries);
         }
 
         if (validInvoices.isEmpty) {
-          if (!forceFull) offset += pageSize;
+          if (!forceFull || rawInvoices.length < pageSize) {
+            offset += pageSize;
+          }
+          if (rawInvoices.length < pageSize) hasMore = false;
           continue;
         }
 
@@ -5168,8 +5246,8 @@ class SupabaseSyncService extends ChangeNotifier {
         }
 
         updateCategoryProgress('sales', processed: totalProcessedSoFar, total: totalInvoices, state: CategorySyncState.transferring);
-        if (forceFull) offset += pageSize;
-        if (invoices.length < pageSize) hasMore = false;
+        if (forceFull || invoices.length < rawInvoices.length) offset += pageSize;
+        if (rawInvoices.length < pageSize) hasMore = false;
         await Future.delayed(const Duration(milliseconds: 5));
       }
       final bool isSalesSuccess = totalProcessedSoFar >= totalInvoices;
@@ -5210,13 +5288,20 @@ class SupabaseSyncService extends ChangeNotifier {
       int totalProcessedSoFar = 0;
 
       while (hasMore && !_cancelRequested) {
-        final purchases = forceFull
+        final rawPurchases = forceFull
             ? await db.query('purchase_entries', limit: pageSize, offset: offset)
             : await db.query('purchase_entries', where: 'is_synced = 0 OR is_synced IS NULL', limit: pageSize, offset: offset);
 
-        if (purchases.isEmpty) {
+        if (rawPurchases.isEmpty) {
           hasMore = false;
           break;
+        }
+
+        final purchases = rawPurchases.where((pur) => _isOwnedByThisTerminalAndBranch(pur, config)).toList();
+        if (purchases.isEmpty) {
+          offset += pageSize;
+          if (rawPurchases.length < pageSize) hasMore = false;
+          continue;
         }
 
         final payloads = purchases.map((pur) {
@@ -5317,10 +5402,7 @@ class SupabaseSyncService extends ChangeNotifier {
         if (headerBatchOk && itemsBatchOk) {
           consecutiveFailures = 0;
           final syncedEntries = purchases.map((e) => e['entry_no']?.toString() ?? '').where((e) => e.isNotEmpty).toList();
-          if (syncedEntries.isNotEmpty) {
-            final placeholders = List.filled(syncedEntries.length, '?').join(',');
-            await db.rawUpdate('UPDATE purchase_entries SET is_synced = 1 WHERE entry_no IN ($placeholders)', syncedEntries);
-          }
+          await _markTableRowsSynced(db, 'purchase_entries', 'entry_no', syncedEntries);
           _updateDynamicProgress(purchases.length, 'Syncing Purchase Entries');
         } else {
           consecutiveFailures++;
@@ -5333,8 +5415,8 @@ class SupabaseSyncService extends ChangeNotifier {
 
         totalProcessedSoFar += purchases.length;
         updateCategoryProgress('purchases', processed: totalProcessedSoFar, total: totalPurchases, state: CategorySyncState.transferring);
-        if (forceFull) offset += pageSize;
-        if (purchases.length < pageSize) hasMore = false;
+        if (forceFull || purchases.length < rawPurchases.length) offset += pageSize;
+        if (rawPurchases.length < pageSize) hasMore = false;
         await Future.delayed(const Duration(milliseconds: 5));
       }
       final bool isPurSuccess = totalProcessedSoFar >= totalPurchases;
@@ -5352,10 +5434,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncSalesReturns() async {
     try {
       final db = await DbHelper.instance.database;
+      final cols = await DbHelper.getTableColumns(db, 'sales_return_invoices');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final totalInDb = (await db.rawQuery('SELECT COUNT(*) as cnt FROM sales_return_invoices')).first['cnt'] as int? ?? 0;
-      final returns = await db.query('sales_return_invoices', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawReturns = await db.query('sales_return_invoices', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final returns = rawReturns.where((r) => _isOwnedByThisTerminalAndBranch(r, config)).toList();
 
       if (returns.isNotEmpty) {
         final payloads = returns.map((r) {
@@ -5399,7 +5485,7 @@ class SupabaseSyncService extends ChangeNotifier {
           }
 
           if (itemsOk) {
-            await db.rawUpdate('UPDATE sales_return_invoices SET is_synced = 1 WHERE entry_no IN ($placeholders)', returnNos);
+            await _markTableRowsSynced(db, 'sales_return_invoices', 'entry_no', returnNos);
           }
         }
       }
@@ -5412,10 +5498,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncPurchaseReturns() async {
     try {
       final db = await DbHelper.instance.database;
+      final cols = await DbHelper.getTableColumns(db, 'purchase_return_entries');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final totalInDb = (await db.rawQuery('SELECT COUNT(*) as cnt FROM purchase_return_entries')).first['cnt'] as int? ?? 0;
-      final returns = await db.query('purchase_return_entries', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawReturns = await db.query('purchase_return_entries', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final returns = rawReturns.where((r) => _isOwnedByThisTerminalAndBranch(r, config)).toList();
 
       if (returns.isNotEmpty) {
         final payloads = returns.map((r) {
@@ -5459,7 +5549,7 @@ class SupabaseSyncService extends ChangeNotifier {
           }
 
           if (itemsOk) {
-            await db.rawUpdate('UPDATE purchase_return_entries SET is_synced = 1 WHERE entry_no IN ($placeholders)', entryNos);
+            await _markTableRowsSynced(db, 'purchase_return_entries', 'entry_no', entryNos);
           }
         }
       }
@@ -5472,9 +5562,13 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncStockAdjustments() async {
     try {
       final db = await DbHelper.instance.database;
-      final adjs = await db.query('stock_adjustments', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final cols = await DbHelper.getTableColumns(db, 'stock_adjustments');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawAdjs = await db.query('stock_adjustments', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final adjs = rawAdjs.where((a) => _isOwnedByThisTerminalAndBranch(a, config)).toList();
 
       if (adjs.isEmpty) return;
       final payloads = adjs.map((a) {
@@ -5493,11 +5587,11 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
 
+      final adjNos = adjs.map((e) => e['entry_no']?.toString()).where((no) => no != null && no.isNotEmpty).cast<String>().toList();
       if (res.statusCode < 400) {
-        await db.rawUpdate('UPDATE stock_adjustments SET is_synced = 1');
+        await _markTableRowsSynced(db, 'stock_adjustments', 'entry_no', adjNos);
       }
 
-      final adjNos = adjs.map((e) => e['entry_no']?.toString()).where((no) => no != null && no.isNotEmpty).cast<String>().toList();
       if (adjNos.isNotEmpty) {
         final placeholders = List.filled(adjNos.length, '?').join(',');
         final items = await db.rawQuery('SELECT * FROM stock_adjustment_items WHERE adjustment_no IN ($placeholders)', adjNos);
@@ -5526,9 +5620,13 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncStockWriteOffs() async {
     try {
       final db = await DbHelper.instance.database;
-      final writeOffs = await db.query('stock_write_offs', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final cols = await DbHelper.getTableColumns(db, 'stock_write_offs');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawWriteOffs = await db.query('stock_write_offs', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final writeOffs = rawWriteOffs.where((w) => _isOwnedByThisTerminalAndBranch(w, config)).toList();
 
       if (writeOffs.isEmpty) return;
       final payloads = writeOffs.map((w) {
@@ -5547,7 +5645,8 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
       if (res.statusCode < 400) {
-        await db.rawUpdate('UPDATE stock_write_offs SET is_synced = 1');
+        final ids = writeOffs.map((w) => w['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+        await _markTableRowsSynced(db, 'stock_write_offs', 'id', ids);
       }
     } catch (e) {
       debugPrint('Stock write offs sync error: $e');
@@ -5562,7 +5661,11 @@ class SupabaseSyncService extends ChangeNotifier {
 
       final voucherTables = ['patient_payments', 'supplier_payments', 'supplier_credit_notes'];
       for (var tName in voucherTables) {
-        final rows = await db.query(tName, where: 'is_synced = 0 OR is_synced IS NULL');
+        final cols = await DbHelper.getTableColumns(db, tName);
+        if (cols.isEmpty || !cols.contains('is_synced')) continue;
+
+        final rawRows = await db.query(tName, where: 'is_synced = 0 OR is_synced IS NULL');
+        final rows = rawRows.where((r) => _isOwnedByThisTerminalAndBranch(r, config)).toList();
         if (rows.isNotEmpty) {
           final payloads = rows.map((r) {
             final m = Map<String, dynamic>.from(r);
@@ -5580,11 +5683,8 @@ class SupabaseSyncService extends ChangeNotifier {
             timeout: const Duration(seconds: 8),
           );
           if (res.statusCode < 400) {
-            final ids = rows.map((r) => r['id']?.toString()).where((id) => id != null && id.isNotEmpty).toList();
-            if (ids.isNotEmpty) {
-              final placeholders = List.filled(ids.length, '?').join(',');
-              await db.rawUpdate('UPDATE $tName SET is_synced = 1 WHERE id IN ($placeholders)', ids);
-            }
+            final ids = rows.map((r) => r['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+            await _markTableRowsSynced(db, tName, 'id', ids);
           }
         }
       }
@@ -5596,9 +5696,13 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncPrescriptions() async {
     try {
       final db = await DbHelper.instance.database;
-      final prescriptions = await db.query('prescriptions', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final cols = await DbHelper.getTableColumns(db, 'prescriptions');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawPrescriptions = await db.query('prescriptions', where: 'is_synced = 0 OR is_synced IS NULL', limit: 200);
+      final prescriptions = rawPrescriptions.where((p) => _belongsToCurrentBranch(p, branchId)).toList();
 
       if (prescriptions.isEmpty) return;
 
@@ -5622,27 +5726,30 @@ class SupabaseSyncService extends ChangeNotifier {
         final rxIds = prescriptions.map((p) => p['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
         if (rxIds.isNotEmpty) {
           final placeholders = List.filled(rxIds.length, '?').join(',');
-          final items = await db.rawQuery('SELECT * FROM prescription_items WHERE prescription_id IN ($placeholders)', rxIds);
-          if (items.isNotEmpty) {
-            final itemPayloads = items.map((it) {
-              return {
-                'id': it['id']?.toString() ?? '',
-                'prescription_id': it['prescription_id']?.toString() ?? '',
-                'name': it['name']?.toString() ?? '',
-                'qty': (it['qty'] as num?)?.toDouble() ?? 1.0,
-                'branch_id': branchId,
-              };
-            }).toList();
-            final itemsUri = Uri.parse('${config.supabaseUrl}/rest/v1/prescription_items?on_conflict=id');
-            await _safePost(
-              itemsUri,
-              headers: config.restHeaders,
-              payloads: itemPayloads,
-              tableName: 'prescription_items',
-              timeout: const Duration(seconds: 8),
-            );
+          final itemCols = await DbHelper.getTableColumns(db, 'prescription_items');
+          if (itemCols.isNotEmpty) {
+            final items = await db.rawQuery('SELECT * FROM prescription_items WHERE prescription_id IN ($placeholders)', rxIds);
+            if (items.isNotEmpty) {
+              final itemPayloads = items.map((it) {
+                return {
+                  'id': it['id']?.toString() ?? '',
+                  'prescription_id': it['prescription_id']?.toString() ?? '',
+                  'name': it['name']?.toString() ?? '',
+                  'qty': (it['qty'] as num?)?.toDouble() ?? 1.0,
+                  'branch_id': branchId,
+                };
+              }).toList();
+              final itemsUri = Uri.parse('${config.supabaseUrl}/rest/v1/prescription_items?on_conflict=id');
+              await _safePost(
+                itemsUri,
+                headers: config.restHeaders,
+                payloads: itemPayloads,
+                tableName: 'prescription_items',
+                timeout: const Duration(seconds: 8),
+              );
+            }
           }
-          await db.rawUpdate('UPDATE prescriptions SET is_synced = 1 WHERE id IN ($placeholders)', rxIds);
+          await _markTableRowsSynced(db, 'prescriptions', 'id', rxIds);
         }
       }
     } catch (e) {
@@ -5653,10 +5760,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncStaffUsers() async {
     try {
       final db = await DbHelper.instance.database;
-      final staffList = await db.query('staff', where: 'is_synced = 0 OR is_synced IS NULL');
-      if (staffList.isEmpty) return;
+      final cols = await DbHelper.getTableColumns(db, 'staff');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawStaff = await db.query('staff', where: 'is_synced = 0 OR is_synced IS NULL');
+      final staffList = rawStaff.where((s) => _belongsToCurrentBranch(s, branchId)).toList();
+      if (staffList.isEmpty) return;
 
       final payloads = staffList.map((s) {
         return {
@@ -5678,11 +5789,8 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
       if (res.statusCode < 400) {
-        final ids = staffList.map((s) => s['id']?.toString()).where((id) => id != null && id.isNotEmpty).toList();
-        if (ids.isNotEmpty) {
-          final placeholders = List.filled(ids.length, '?').join(',');
-          await db.rawUpdate('UPDATE staff SET is_synced = 1 WHERE id IN ($placeholders)', ids);
-        }
+        final ids = staffList.map((s) => s['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+        await _markTableRowsSynced(db, 'staff', 'id', ids);
       }
     } catch (e) {
       debugPrint('Staff users sync error: $e');
@@ -5692,10 +5800,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncPurchaseOrders() async {
     try {
       final db = await DbHelper.instance.database;
-      final pos = await db.query('order_confirmations', where: 'is_synced = 0 OR is_synced IS NULL');
-      if (pos.isEmpty) return;
+      final cols = await DbHelper.getTableColumns(db, 'order_confirmations');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawPos = await db.query('order_confirmations', where: 'is_synced = 0 OR is_synced IS NULL');
+      final pos = rawPos.where((p) => _belongsToCurrentBranch(p, branchId)).toList();
+      if (pos.isEmpty) return;
 
       final payloads = pos.map((p) {
         return {
@@ -5718,11 +5830,8 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
       if (res.statusCode < 400) {
-        final ids = pos.map((p) => p['id']?.toString()).where((id) => id != null && id.isNotEmpty).toList();
-        if (ids.isNotEmpty) {
-          final placeholders = List.filled(ids.length, '?').join(',');
-          await db.rawUpdate('UPDATE order_confirmations SET is_synced = 1 WHERE id IN ($placeholders)', ids);
-        }
+        final ids = pos.map((p) => p['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+        await _markTableRowsSynced(db, 'order_confirmations', 'id', ids);
       }
     } catch (e) {
       debugPrint('Purchase orders sync error: $e');
@@ -5732,10 +5841,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncProductMappings() async {
     try {
       final db = await DbHelper.instance.database;
-      final maps = await db.query('ProductMappings', where: 'is_synced = 0 OR is_synced IS NULL');
-      if (maps.isEmpty) return;
+      final cols = await DbHelper.getTableColumns(db, 'ProductMappings');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawMaps = await db.query('ProductMappings', where: 'is_synced = 0 OR is_synced IS NULL');
+      final maps = rawMaps.where((m) => _belongsToCurrentBranch(m, branchId)).toList();
+      if (maps.isEmpty) return;
 
       final payloads = maps.map((m) {
         return {
@@ -5756,7 +5869,12 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
       if (res.statusCode < 400) {
-        await db.rawUpdate('UPDATE ProductMappings SET is_synced = 1');
+        if (cols.contains('id')) {
+          final ids = maps.map((m) => m['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+          await _markTableRowsSynced(db, 'ProductMappings', 'id', ids);
+        } else {
+          await db.rawUpdate('UPDATE ProductMappings SET is_synced = 1');
+        }
       }
     } catch (e) {
       debugPrint('Product mappings sync error: $e');
@@ -5766,10 +5884,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncInvoiceEditHistory() async {
     try {
       final db = await DbHelper.instance.database;
-      final logs = await db.query('edit_history_logs', where: 'is_synced = 0 OR is_synced IS NULL');
-      if (logs.isEmpty) return;
+      final cols = await DbHelper.getTableColumns(db, 'edit_history_logs');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawLogs = await db.query('edit_history_logs', where: 'is_synced = 0 OR is_synced IS NULL');
+      final logs = rawLogs.where((l) => _isOwnedByThisTerminalAndBranch(l, config)).toList();
+      if (logs.isEmpty) return;
 
       final payloads = logs.map((l) {
         final invNo = (l['original_entry_no'] ?? l['invoice_no'] ?? '').toString().trim();
@@ -5802,7 +5924,12 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
       if (res.statusCode < 400) {
-        await db.rawUpdate('UPDATE edit_history_logs SET is_synced = 1');
+        if (cols.contains('id')) {
+          final ids = logs.map((l) => l['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+          await _markTableRowsSynced(db, 'edit_history_logs', 'id', ids);
+        } else {
+          await db.rawUpdate('UPDATE edit_history_logs SET is_synced = 1');
+        }
       }
     } catch (e) {
       debugPrint('Invoice edit history sync error: $e');
@@ -5812,10 +5939,14 @@ class SupabaseSyncService extends ChangeNotifier {
   Future<void> _syncStockLedger() async {
     try {
       final db = await DbHelper.instance.database;
-      final ledgerRows = await db.query('stock_ledger', where: 'is_synced = 0 OR is_synced IS NULL', limit: 300);
-      if (ledgerRows.isEmpty) return;
+      final cols = await DbHelper.getTableColumns(db, 'stock_ledger');
+      if (cols.isEmpty || !cols.contains('is_synced')) return;
+
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
+      final rawLedgerRows = await db.query('stock_ledger', where: 'is_synced = 0 OR is_synced IS NULL', limit: 300);
+      final ledgerRows = rawLedgerRows.where((l) => _belongsToCurrentBranch(l, branchId)).toList();
+      if (ledgerRows.isEmpty) return;
 
       final payloads = ledgerRows.map((l) {
         return {
@@ -5841,7 +5972,12 @@ class SupabaseSyncService extends ChangeNotifier {
         timeout: const Duration(seconds: 8),
       );
       if (res.statusCode < 400) {
-        await db.rawUpdate('UPDATE stock_ledger SET is_synced = 1');
+        if (cols.contains('id')) {
+          final ids = ledgerRows.map((l) => l['id']?.toString() ?? '').where((id) => id.isNotEmpty).toList();
+          await _markTableRowsSynced(db, 'stock_ledger', 'id', ids);
+        } else {
+          await db.rawUpdate('UPDATE stock_ledger SET is_synced = 1');
+        }
       }
     } catch (e) {
       debugPrint('Stock ledger sync error: $e');
@@ -6878,13 +7014,16 @@ class SupabaseSyncService extends ChangeNotifier {
 
       final purLineItems = await fetchRows('purchase_items');
       if (purLineItems.isNotEmpty) {
-        final purRows = await db.query('purchase_entries', columns: ['entry_no', 'sup_inv_no', 'is_synced']);
+        final purCols = await DbHelper.getTableColumns(db, 'purchase_entries');
+        final queryCols = ['entry_no', 'is_synced'];
+        if (purCols.contains('sup_inv_no')) queryCols.add('sup_inv_no');
+        final purRows = await db.query('purchase_entries', columns: queryCols);
         final Map<String, String> purMap = {};
         for (var r in purRows) {
           final isSynced = _toInt(r['is_synced'], 1);
           if (isSynced == 1) {
             final eNo = r['entry_no']?.toString() ?? '';
-            final sNo = r['sup_inv_no']?.toString() ?? '';
+            final sNo = purCols.contains('sup_inv_no') ? (r['sup_inv_no']?.toString() ?? '') : '';
             if (eNo.isNotEmpty) purMap[eNo] = eNo;
             if (sNo.isNotEmpty && eNo.isNotEmpty) purMap[sNo] = eNo;
             if (eNo.contains('_')) {

@@ -31,6 +31,7 @@ import '../services/sync_event_bus.dart';
 import '../services/invoice_recovery_service.dart';
 import '../services/stock_outbox_service.dart';
 import '../services/pure_cloud_service.dart';
+import 'pharmacy_realtime_sync_helper.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 typedef Transaction = sql.Transaction;
@@ -997,6 +998,8 @@ class PharmacyProvider extends ChangeNotifier {
 
   bool isLoading = false;
   // ---> NEW: SECURITY & AUDIT TRACKERS <---
+  bool _isDisposed = false;
+  bool get isDisposed => _isDisposed;
   bool _adminSessionActive = false;
   Timer? _adminSessionTimer;
   final Map<String, bool> securityToggles = {};
@@ -1006,23 +1009,51 @@ class PharmacyProvider extends ChangeNotifier {
   @visibleForTesting
   Future<void>? get initFutureForTest => _initFuture;
 
+  @override
+  void notifyListeners() {
+    if (_isDisposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _isDisposed = true;
+    _adminSessionTimer?.cancel();
+    _adminSessionTimer = null;
+    _refreshLiveStockDebounceTimer?.cancel();
+    _refreshLiveStockDebounceTimer = null;
+    _inventorySyncDebounceTimer?.cancel();
+    _inventorySyncDebounceTimer = null;
+    _realtimeInventoryTimer?.cancel();
+    _realtimeInventoryTimer = null;
+    PharmacyRealtimeSyncHelper.cancelPendingRefreshTimer();
+    super.dispose();
+  }
+
   PharmacyProvider() {
     _selectedFinancialYear = _getCalculatedFY(DateTime.now());
     _initFuture = _initData();
   }
 
   Future<void> _fixMissingFinancialYears() async {
-    if (kIsWeb) return;
+    if (kIsWeb || _isDisposed) return;
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (prefs.getBool('fy_migration_v74_done') == true) {
+      if (_isDisposed || prefs.getBool('fy_migration_v74_done') == true) {
         return; // Already fixed
       }
 
       final db = await DbHelper.instance.database;
+      if (_isDisposed || !db.isOpen) return;
+      final existingTables = (await db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'"))
+          .map((r) => r['name']?.toString())
+          .whereType<String>()
+          .toSet();
       final tables = ['sales_invoices', 'purchase_entries', 'sales_return_invoices', 'purchase_return_entries', 'stock_adjustments', 'stock_write_offs', 'prescriptions'];
       
       for (var table in tables) {
+        if (_isDisposed || !db.isOpen) return;
+        if (!existingTables.contains(table)) continue;
         final List<Map<String, dynamic>> records = await db.query(table, where: "financial_year IS NULL OR financial_year = ''");
         if (records.isNotEmpty) {
           debugPrint("Fixing ${records.length} records in $table with missing Financial Year");
@@ -1771,9 +1802,10 @@ class PharmacyProvider extends ChangeNotifier {
 
   /// Truly lightweight live stock refresh for Watchdog real-time auto-refresh
   Future<void> refreshLiveStock() async {
-    if (kIsWeb) return;
+    if (kIsWeb || _isDisposed) return;
     _refreshLiveStockDebounceTimer?.cancel();
     _refreshLiveStockDebounceTimer = Timer(const Duration(milliseconds: 350), () async {
+      if (_isDisposed) return;
       try {
         if (_productMaster.isEmpty) {
           await loadFromDatabase();
@@ -1781,6 +1813,7 @@ class PharmacyProvider extends ChangeNotifier {
         }
 
         final db = await DbHelper.instance.database;
+        if (_isDisposed || !db.isOpen) return;
         final List<Map<String, dynamic>> batchResults = await db.rawQuery('''
           SELECT sb.product_id, sb.batch_number, sb.expiry_date, sb.mrp, sb.sale_rate, sb.purchase_rate, sb.landing_cost, sb.supplier_name, sb.rack, sb.gst_percent,
                  SUM(sb.current_stock) as current_stock,
@@ -2703,8 +2736,15 @@ class PharmacyProvider extends ChangeNotifier {
   }
 
   Future<void> syncVoucherSequences() async {
+    if (_isDisposed) return;
     try {
       final db = await DbHelper.instance.database;
+      if (_isDisposed || !db.isOpen) return;
+      final existingTables = (await db.rawQuery("SELECT name FROM sqlite_master WHERE type='table'"))
+          .map((r) => r['name']?.toString())
+          .whereType<String>()
+          .toSet();
+      if (!existingTables.contains('voucher_sequences')) return;
       final tables = [
         'purchase_entries',
         'sales_invoices',
@@ -2714,15 +2754,21 @@ class PharmacyProvider extends ChangeNotifier {
       ];
 
       for (String table in tables) {
+        if (_isDisposed || !db.isOpen) return;
+        if (!existingTables.contains(table)) continue;
+        final cols = await DbHelper.getTableColumns(db, table);
+        if (!cols.contains('financial_year') || !cols.contains('entry_no')) continue;
         final fyList = await db.rawQuery("SELECT DISTINCT financial_year FROM $table WHERE financial_year IS NOT NULL AND financial_year != ''");
         List<String> fys = fyList.map((r) => r['financial_year'] as String).toList();
         if (_selectedFinancialYear.isNotEmpty && !fys.contains(_selectedFinancialYear)) {
           fys.add(_selectedFinancialYear);
         }
 
+        final deletedFilter = cols.contains('is_deleted') ? " AND IFNULL(is_deleted, 0) = 0" : "";
         for (String fy in fys) {
+          if (_isDisposed || !db.isOpen) return;
           final maxRes = await db.rawQuery(
-            "SELECT MAX(CAST(entry_no AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
+            "SELECT MAX(CAST(entry_no AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND entry_no GLOB '[0-9]*'$deletedFilter",
             [fy],
           );
           int maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
@@ -2981,12 +3027,14 @@ class PharmacyProvider extends ChangeNotifier {
   }
 
   Future<void> reloadSuppliersFromDb() async {
-    if (kIsWeb) return;
+    if (kIsWeb || _isDisposed) return;
     try {
       final db = await DbHelper.instance.database;
+      if (_isDisposed || !db.isOpen) return;
+      final cols = await DbHelper.getTableColumns(db, 'suppliers');
       final List<Map<String, dynamic>> allSupMaps = await db.query(
         'suppliers',
-        where: 'is_deleted = 0 OR is_deleted IS NULL',
+        where: cols.contains('is_deleted') ? 'is_deleted = 0 OR is_deleted IS NULL' : null,
       );
       _supplierMaster.clear();
       _suppliers.clear();
@@ -18174,8 +18222,10 @@ class PharmacyProvider extends ChangeNotifier {
   Timer? _inventorySyncDebounceTimer;
 
   void scheduleDebouncedInventorySync() {
+    if (_isDisposed) return;
     _inventorySyncDebounceTimer?.cancel();
     _inventorySyncDebounceTimer = Timer(const Duration(milliseconds: 600), () async {
+      if (_isDisposed) return;
       invalidateSearchProductsCache();
       await loadFromDatabase();
       notifyListeners();
@@ -18706,9 +18756,12 @@ class PharmacyProvider extends ChangeNotifier {
   Timer? _realtimeInventoryTimer;
 
   void _debounceRealtimeInventoryRefresh() {
+    if (_isDisposed) return;
     _realtimeInventoryTimer?.cancel();
     _realtimeInventoryTimer = Timer(const Duration(milliseconds: 120), () async {
+      if (_isDisposed) return;
       final db = await DbHelper.instance.database;
+      if (_isDisposed || !db.isOpen) return;
       await recalculateAllStockFromLedgerInternal(db);
       await syncInventoryFromDb();
       invalidateSearchProductsCache();

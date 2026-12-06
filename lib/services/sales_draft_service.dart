@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:synchronized/synchronized.dart';
 import '../models/erp_models.dart';
 
 /// Immutable snapshot representing an uncommitted POS cart and its complete billing context.
@@ -118,6 +119,9 @@ class SalesDraftService {
   static const String _prefDraftKey = 'pos_active_sales_draft_v3';
   static const String _draftFileName = 'sales_draft_recovery.json';
 
+  final Lock _ioLock = Lock();
+  int _mutationEpoch = 0;
+
   SalesDraft? _cachedPendingRecoveryDraft;
   bool _recoveryAcknowledged = false;
 
@@ -131,95 +135,120 @@ class SalesDraftService {
     _recoveryAcknowledged = true;
   }
 
-  /// Scans disk and SharedPreferences for any uncommitted cart created prior to app launch
+  /// Scans SharedPreferences and physical disk fallback independently so corruption
+  /// in one store never blocks recovery from the redundant store.
   Future<SalesDraft?> checkUncommittedDraft() async {
-    try {
+    return await _ioLock.synchronized(() async {
       // 1. Check SharedPreferences first
-      final prefs = await SharedPreferences.getInstance();
-      final draftStr = prefs.getString(_prefDraftKey);
-      if (draftStr != null && draftStr.isNotEmpty) {
-        final draft = SalesDraft.fromJson(draftStr);
-        if (draft.items.isNotEmpty) {
-          _cachedPendingRecoveryDraft = draft;
-          _recoveryAcknowledged = false;
-          return draft;
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final draftStr = prefs.getString(_prefDraftKey);
+        if (draftStr != null && draftStr.isNotEmpty) {
+          final draft = SalesDraft.fromJson(draftStr);
+          if (draft.items.isNotEmpty) {
+            _cachedPendingRecoveryDraft = draft;
+            _recoveryAcknowledged = false;
+            return draft;
+          }
         }
+      } catch (e) {
+        debugPrint("SalesDraftService prefs recovery note: $e");
       }
 
       // 2. Fallback to physical disk snapshot
       if (!kIsWeb) {
-        final docsDir = await getApplicationDocumentsDirectory();
-        final file = File(join(docsDir.path, _draftFileName));
-        if (await file.exists()) {
-          final content = await file.readAsString();
-          if (content.isNotEmpty) {
-            final draft = SalesDraft.fromJson(content);
-            if (draft.items.isNotEmpty) {
-              _cachedPendingRecoveryDraft = draft;
-              _recoveryAcknowledged = false;
-              return draft;
+        try {
+          final docsDir = await getApplicationDocumentsDirectory();
+          final file = File(join(docsDir.path, _draftFileName));
+          if (await file.exists()) {
+            final content = await file.readAsString();
+            if (content.isNotEmpty) {
+              final draft = SalesDraft.fromJson(content);
+              if (draft.items.isNotEmpty) {
+                _cachedPendingRecoveryDraft = draft;
+                _recoveryAcknowledged = false;
+                return draft;
+              }
             }
           }
+        } catch (e) {
+          debugPrint("SalesDraftService disk recovery note: $e");
         }
       }
-    } catch (e) {
-      debugPrint("SalesDraftService checkUncommittedDraft note: $e");
-    }
 
-    _cachedPendingRecoveryDraft = null;
-    return null;
+      _cachedPendingRecoveryDraft = null;
+      return null;
+    });
   }
 
-  /// Atomically saves active POS cart to both SharedPreferences and disk
+  /// Atomically saves active POS cart to both SharedPreferences and disk (serialized, temp+rename)
   Future<void> saveDraft(SalesDraft draft) async {
     if (draft.items.isEmpty) {
       await clearDraft();
       return;
     }
 
-    try {
-      _cachedPendingRecoveryDraft = draft;
-      _recoveryAcknowledged = false;
-      final jsonStr = draft.toJson();
+    final int myEpoch = ++_mutationEpoch;
+    _cachedPendingRecoveryDraft = draft;
+    _recoveryAcknowledged = false;
 
-      // 1. Fast SharedPreferences write
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefDraftKey, jsonStr);
+    await _ioLock.synchronized(() async {
+      if (myEpoch != _mutationEpoch) return;
+      try {
+        final jsonStr = draft.toJson();
 
-      // 2. Redundant persistent file write for power-cut resilience
-      if (!kIsWeb) {
-        final docsDir = await getApplicationDocumentsDirectory();
-        final file = File(join(docsDir.path, _draftFileName));
-        await file.writeAsString(jsonStr, flush: true);
+        // 1. Fast SharedPreferences write
+        final prefs = await SharedPreferences.getInstance();
+        if (myEpoch != _mutationEpoch) return;
+        await prefs.setString(_prefDraftKey, jsonStr);
+
+        // 2. Redundant atomic temp+rename file write for power-cut resilience
+        if (!kIsWeb) {
+          final docsDir = await getApplicationDocumentsDirectory();
+          if (myEpoch != _mutationEpoch) return;
+          final targetPath = join(docsDir.path, _draftFileName);
+          final tmpFile = File('$targetPath.tmp');
+          await tmpFile.writeAsString(jsonStr, flush: true);
+          if (myEpoch != _mutationEpoch) {
+            if (await tmpFile.exists()) await tmpFile.delete();
+            return;
+          }
+          await tmpFile.rename(targetPath);
+        }
+      } catch (e) {
+        debugPrint("SalesDraftService saveDraft error: $e");
       }
-    } catch (e) {
-      debugPrint("SalesDraftService saveDraft error: $e");
-    }
+    });
   }
 
   /// Clears persisted draft state after successful invoice save or explicit user discard
   Future<void> clearDraft() async {
+    _mutationEpoch++;
     _cachedPendingRecoveryDraft = null;
     _recoveryAcknowledged = true;
 
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.remove(_prefDraftKey);
-      await prefs.remove('sales_active_workspace_draft');
+    await _ioLock.synchronized(() async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.remove(_prefDraftKey);
+        await prefs.remove('sales_active_workspace_draft');
+      } catch (e) {
+        debugPrint("SalesDraftService clearDraft prefs error: $e");
+      }
 
       if (!kIsWeb) {
-        final docsDir = await getApplicationDocumentsDirectory();
-        final file = File(join(docsDir.path, _draftFileName));
-        if (await file.exists()) {
-          await file.delete();
-        }
-        final legacyFile = File(join(docsDir.path, 'sale_draft.json'));
-        if (await legacyFile.exists()) {
-          await legacyFile.delete();
+        try {
+          final docsDir = await getApplicationDocumentsDirectory();
+          for (final name in [_draftFileName, '$_draftFileName.tmp', 'sale_draft.json']) {
+            final file = File(join(docsDir.path, name));
+            if (await file.exists()) {
+              await file.delete();
+            }
+          }
+        } catch (e) {
+          debugPrint("SalesDraftService clearDraft disk error: $e");
         }
       }
-    } catch (e) {
-      debugPrint("SalesDraftService clearDraft error: $e");
-    }
+    });
   }
 }

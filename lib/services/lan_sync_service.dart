@@ -120,12 +120,18 @@ class LanSyncService {
 
   /// Starts periodic LAN auto-discovery broadcast every 20 seconds
   void startAutoDiscovery() {
+    if (!ServerConfigService.instance.isLanSyncEnabled) return;
     if (_discoveryTimer != null && _discoveryTimer!.isActive) return;
 
     // Send immediate announcement
     unawaited(broadcastDiscoveryPing());
 
     _discoveryTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      if (!ServerConfigService.instance.isLanSyncEnabled) {
+        _discoveryTimer?.cancel();
+        _discoveryTimer = null;
+        return;
+      }
       unawaited(broadcastDiscoveryPing());
       _pruneStalePeers();
     });
@@ -487,9 +493,16 @@ class LanSyncService {
         _socket?.send(bytes, InternetAddress('255.255.255.255'), udpPort);
       } else {
         RawDatagramSocket.bind(InternetAddress.anyIPv4, 0).then((tempSocket) {
-          tempSocket.broadcastEnabled = true;
-          tempSocket.send(bytes, InternetAddress('255.255.255.255'), udpPort);
-          Future.delayed(const Duration(milliseconds: 100), () => tempSocket.close());
+          try {
+            tempSocket.broadcastEnabled = true;
+            tempSocket.send(bytes, InternetAddress('255.255.255.255'), udpPort);
+          } finally {
+            Future.delayed(const Duration(milliseconds: 100), () {
+              try {
+                tempSocket.close();
+              } catch (_) {}
+            });
+          }
         }).catchError((_) {});
       }
       debugPrint('⚡ [1ms LAN UDP Broadcast Sent]: $action');
@@ -542,10 +555,15 @@ class LanSyncService {
     _tcpServer = null;
 
     for (var client in _connectedClients) {
-      client.destroy();
+      try {
+        client.destroy();
+      } catch (_) {}
     }
     _connectedClients.clear();
     _listeners.clear();
+    _discoveredPeers.clear();
+    _lastPongSentToIp.clear();
+    _peerResetLocks.clear();
 
     _isListening = false;
     _isInitializing = false;

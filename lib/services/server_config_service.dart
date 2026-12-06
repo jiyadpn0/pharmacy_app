@@ -127,7 +127,7 @@ class ServerConfigService extends ChangeNotifier {
     try {
       final sw = Stopwatch()..start();
       final uri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_get_server_time');
-      final res = await http.post(uri, headers: restHeaders, body: '{}').timeout(timeout);
+      final res = await httpClient.post(uri, headers: restHeaders, body: '{}').timeout(timeout);
       sw.stop();
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final decoded = jsonDecode(res.body);
@@ -164,7 +164,7 @@ class ServerConfigService extends ChangeNotifier {
             hostName = Platform.localHostname;
           } catch (_) {}
         }
-        unawaited(http.post(
+        unawaited(httpClient.post(
           rpcUri,
           headers: restHeaders,
           body: jsonEncode({
@@ -256,9 +256,10 @@ class ServerConfigService extends ChangeNotifier {
         final cleanUrl = cleanServerUrl(_supabaseUrl);
         if (cleanUrl.isEmpty || _supabaseAnonKey.isEmpty || isOfflineModeSelected) return null;
         final uri = Uri.parse('$cleanUrl/rest/v1/active_computers?branch_id=eq.$_storeBranchId&select=machine_id,terminal_id,last_seen_at,last_seen');
-        final response = await http.get(uri, headers: restHeaders).timeout(const Duration(seconds: 5));
+        final response = await httpClient.get(uri, headers: restHeaders).timeout(const Duration(seconds: 5));
         if (response.statusCode == 200) {
-          list = jsonDecode(response.body) as List;
+          final decoded = jsonDecode(response.body);
+          list = decoded is List ? decoded : [];
         } else {
           list = [];
         }
@@ -332,7 +333,7 @@ class ServerConfigService extends ChangeNotifier {
 
     final uri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_heartbeat_and_check_terminal');
     try {
-      final response = await http.post(
+      final response = await httpClient.post(
         uri,
         headers: restHeaders,
         body: jsonEncode({
@@ -641,7 +642,7 @@ class ServerConfigService extends ChangeNotifier {
     try {
       final sw = Stopwatch()..start();
       final rpcUri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_get_server_time');
-      final res = await http.post(rpcUri, headers: restHeaders, body: '{}').timeout(timeout);
+      final res = await httpClient.post(rpcUri, headers: restHeaders, body: '{}').timeout(timeout);
       sw.stop();
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
@@ -801,6 +802,11 @@ class ServerConfigService extends ChangeNotifier {
           : const Duration(seconds: 6);
       await checkConnectionNow(timeout: probeTimeout);
     });
+  }
+
+  void stopWatchdog() {
+    _reconnectWatchdogTimer?.cancel();
+    _reconnectWatchdogTimer = null;
   }
 
   void _startConnectionWatchdog() {

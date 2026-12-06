@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../utils/app_logger.dart';
@@ -30,6 +29,41 @@ class SupabaseRealtimeService {
   final Map<String, List<Map<String, dynamic>>> _eventBuffers = {};
   final Map<String, Timer> _bufferTimers = {};
 
+  @visibleForTesting
+  int get pendingBufferTimerCountForTest => _bufferTimers.length;
+
+  @visibleForTesting
+  void enqueueRowForTest(
+    String tableName,
+    String eventTypeStr,
+    Map<String, dynamic> rowRecord, {
+    void Function()? onRealtimeEvent,
+    void Function(String tableName, String eventType, List<Map<String, dynamic>> rows)? onTableEvent,
+  }) {
+    _enqueueRealtimeRow(tableName, eventTypeStr, rowRecord, onRealtimeEvent, onTableEvent);
+  }
+
+  void _cancelPendingBufferTimers({String? tableName}) {
+    if (tableName == null) {
+      for (final timer in _bufferTimers.values) {
+        timer.cancel();
+      }
+      _bufferTimers.clear();
+      _eventBuffers.clear();
+      return;
+    }
+    final prefix = '$tableName|';
+    final keysToRemove = _bufferTimers.keys.where((k) => k.startsWith(prefix)).toList();
+    for (final key in keysToRemove) {
+      _bufferTimers.remove(key)?.cancel();
+      _eventBuffers.remove(key);
+    }
+    final bufKeys = _eventBuffers.keys.where((k) => k.startsWith(prefix)).toList();
+    for (final key in bufKeys) {
+      _eventBuffers.remove(key);
+    }
+  }
+
   void _enqueueRealtimeRow(
     String tableName,
     String eventTypeStr,
@@ -37,7 +71,7 @@ class SupabaseRealtimeService {
     void Function()? onRealtimeEvent,
     void Function(String tableName, String eventType, List<Map<String, dynamic>> rows)? onTableEvent,
   ) {
-    if (ServerConfigService.instance.isWiping) return;
+    if (_isPaused || ServerConfigService.instance.isWiping) return;
     final key = "$tableName|$eventTypeStr";
     _eventBuffers.putIfAbsent(key, () => []).add(rowRecord);
 
@@ -60,6 +94,7 @@ class SupabaseRealtimeService {
     _bufferTimers[key] = Timer(Duration(milliseconds: batchDelayMs), () {
       final bufferedRows = _eventBuffers.remove(key) ?? [];
       _bufferTimers.remove(key);
+      if (_isPaused || ServerConfigService.instance.isWiping) return;
 
       if (bufferedRows.isNotEmpty) {
         AppLogger.instance.supabase("⚡ Realtime [$tableName]: Batch $eventTypeStr received (${bufferedRows.length} rows)");
@@ -298,7 +333,7 @@ class SupabaseRealtimeService {
     // 1. Primary: Atomic RPC heartbeat & terminal conflict check (fixes 42P10 & auto-resolves duplicates)
     try {
       final rpcUri = Uri.parse('$url/rest/v1/rpc/fn_heartbeat_and_check_terminal');
-      final rpcRes = await http.post(
+      final rpcRes = await config.httpClient.post(
         rpcUri,
         headers: config.restHeaders,
         body: jsonEncode({
@@ -324,14 +359,12 @@ class SupabaseRealtimeService {
       }
     } catch (_) {}
 
-    // 2. Fallback: Upsert active_computers by machine_id only (never on_conflict=terminal_id)
-    final pingPayload = {
+    // 2. Fallback: Upsert active_computers by machine_id only (with 42P10 PATCH->POST self-heal)
+    final pingPayload = <String, dynamic>{
       'machine_id': machineId,
       'branch_id': branchId,
       'terminal_id': terminalId,
-      'computer_name': config.computerName,
       'app_version': UpdateCheckerService.currentVersion,
-      'last_seen': nowStr,
       'last_seen_at': nowStr,
     };
 
@@ -340,11 +373,55 @@ class SupabaseRealtimeService {
       final headers = Map<String, String>.from(config.restHeaders);
       headers['Prefer'] = 'resolution=merge-duplicates';
 
-      await http.post(
+      var res = await config.httpClient.post(
         uri,
         headers: headers,
         body: jsonEncode(pingPayload),
       ).timeout(const Duration(seconds: 5));
+
+      // Self-heal if target Supabase instance lacks optional telemetry columns (PGRST204)
+      for (int attempt = 0; attempt < 3 && res.statusCode == 400 && res.body.contains('PGRST204'); attempt++) {
+        final match = RegExp(r"Could not find the '([^']+)' column").firstMatch(res.body);
+        final missingCol = match?.group(1);
+        if (missingCol == null || !pingPayload.containsKey(missingCol)) break;
+        pingPayload.remove(missingCol);
+        res = await config.httpClient.post(
+          uri,
+          headers: headers,
+          body: jsonEncode(pingPayload),
+        ).timeout(const Duration(seconds: 5));
+      }
+
+      // Self-heal if active_computers lacks a UNIQUE constraint on machine_id (42P10)
+      if (res.statusCode == 400 && res.body.contains('42P10')) {
+        final patchHeaders = Map<String, String>.from(config.restHeaders)
+          ..['Prefer'] = 'return=representation';
+        final patchUri = Uri.parse(
+          '$url/rest/v1/active_computers?machine_id=eq.${Uri.encodeComponent(machineId)}&branch_id=eq.${Uri.encodeComponent(branchId)}',
+        );
+        final patchRes = await config.httpClient.patch(
+          patchUri,
+          headers: patchHeaders,
+          body: jsonEncode(pingPayload),
+        ).timeout(const Duration(seconds: 5));
+
+        final bool updatedExisting = patchRes.statusCode >= 200 &&
+            patchRes.statusCode < 300 &&
+            patchRes.body.trim().startsWith('[') &&
+            patchRes.body.trim() != '[]';
+        if (!updatedExisting) {
+          final insertRes = await config.httpClient.post(
+            Uri.parse('$url/rest/v1/active_computers'),
+            headers: config.restHeaders,
+            body: jsonEncode(pingPayload),
+          ).timeout(const Duration(seconds: 5));
+          if (insertRes.statusCode == 409) {
+            unawaited(config.verifyDistinctTerminalId());
+          }
+        }
+      } else if (res.statusCode == 409) {
+        unawaited(config.verifyDistinctTerminalId());
+      }
 
       if (_heartbeatCounter % 5 == 0) {
         unawaited(config.verifyDistinctTerminalId());
@@ -521,6 +598,7 @@ class SupabaseRealtimeService {
   }
 
   void stopListening(String tableName) {
+    _cancelPendingBufferTimers(tableName: tableName);
     if (_activeChannels.containsKey(tableName)) {
       final ch = _activeChannels.remove(tableName);
       if (ch != null) {
@@ -532,6 +610,7 @@ class SupabaseRealtimeService {
   }
 
   void disposeAllChannelsOnly() {
+    _cancelPendingBufferTimers();
     if (_activeChannels.isNotEmpty) {
       for (var entry in _activeChannels.entries) {
         try {
@@ -546,6 +625,7 @@ class SupabaseRealtimeService {
   void disposeAll() {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
+    _recentlyPushedKeys.clear();
     disposeAllChannelsOnly();
   }
 

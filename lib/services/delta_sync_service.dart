@@ -427,6 +427,26 @@ class DeltaSyncService {
     }
   }
 
+  bool _isOwnedByThisTerminalAndBranch(Map<String, dynamic> row, ServerConfigService config) {
+    final rowTerminal = (row['terminal_id']?.toString() ?? '').trim().toUpperCase();
+    final currentTerminal = config.terminalId.trim().toUpperCase();
+    if (rowTerminal.isNotEmpty && currentTerminal.isNotEmpty && rowTerminal != currentTerminal) {
+      return false;
+    }
+    final rowBranch = (row['branch_id']?.toString() ?? '').trim();
+    final currentBranch = config.storeBranchId.trim();
+    if (rowBranch.isNotEmpty && currentBranch.isNotEmpty && rowBranch != currentBranch) {
+      return false;
+    }
+    return true;
+  }
+
+  bool _belongsToCurrentBranch(Map<String, dynamic> row, ServerConfigService config) {
+    final rowBranch = (row['branch_id']?.toString() ?? '').trim();
+    final currentBranch = config.storeBranchId.trim();
+    return rowBranch.isEmpty || currentBranch.isEmpty || rowBranch == currentBranch;
+  }
+
   /// Pushes local unsynced stock batches to central server in background
   Future<void> _pushUnsyncedStockBatches() async {
     if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) {
@@ -448,6 +468,7 @@ class DeltaSyncService {
 
       for (var batch in unsyncedBatches) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_belongsToCurrentBranch(batch, config)) continue;
         await SupabaseSyncService.instance.pushStockBatch(batch);
       }
     } catch (e) {
@@ -474,6 +495,7 @@ class DeltaSyncService {
 
       for (var ret in unsyncedReturns) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_isOwnedByThisTerminalAndBranch(ret, config)) continue;
         final entryNo = ret['entry_no']?.toString() ?? '';
         if (entryNo.isEmpty) continue;
 
@@ -514,6 +536,7 @@ class DeltaSyncService {
 
       for (var ret in unsyncedReturns) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_isOwnedByThisTerminalAndBranch(ret, config)) continue;
         final entryNo = ret['entry_no']?.toString() ?? '';
         if (entryNo.isEmpty) continue;
 
@@ -554,6 +577,7 @@ class DeltaSyncService {
 
       for (var adj in unsynced) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_isOwnedByThisTerminalAndBranch(adj, config)) continue;
         final entryNo = adj['entry_no']?.toString() ?? '';
         if (entryNo.isEmpty) continue;
 
@@ -597,10 +621,13 @@ class DeltaSyncService {
 
       for (var p in unsyncedPatients) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_belongsToCurrentBranch(p, config)) continue;
         var patId = (p['id']?.toString() ?? '').trim();
         if (patId.isEmpty) {
           patId = 'PAT_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(1000)}';
-          await db.rawUpdate('UPDATE patients SET id = ? WHERE rowid = ?', [patId, p['rowid'] ?? p['id']]);
+          await DbHelper.instance.runWriteQuery((dbHandle) async {
+            await dbHandle.rawUpdate('UPDATE patients SET id = ? WHERE rowid = ?', [patId, p['rowid'] ?? p['id']]);
+          });
         }
 
         final pPayload = {
@@ -621,7 +648,9 @@ class DeltaSyncService {
           ).timeout(const Duration(seconds: 8));
 
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            await db.rawUpdate('UPDATE patients SET is_synced = 1, is_cloud_synced = 1 WHERE id = ?', [patId]);
+            await DbHelper.instance.runWriteQuery((dbHandle) async {
+              await dbHandle.rawUpdate('UPDATE patients SET is_synced = 1, is_cloud_synced = 1 WHERE id = ?', [patId]);
+            });
           }
         } catch (e) {
           debugPrint("DeltaSyncService _pushUnsyncedPatients error: $e");
@@ -654,9 +683,12 @@ class DeltaSyncService {
 
       for (var s in unsyncedSuppliers) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_belongsToCurrentBranch(s, config)) continue;
         final sMap = Map<String, dynamic>.from(s);
         sMap['branch_id'] = config.storeBranchId;
+        sMap['terminal_id'] = config.terminalId;
         sMap.remove('is_synced');
+        sMap.remove('is_cloud_synced');
         final supId = (sMap['id']?.toString() ?? '').trim();
         if (supId.isEmpty) {
           sMap['id'] = 'SUP_${DateTime.now().millisecondsSinceEpoch}_${Random().nextInt(1000)}';
@@ -670,7 +702,9 @@ class DeltaSyncService {
           ).timeout(const Duration(seconds: 8));
 
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            await db.rawUpdate('UPDATE suppliers SET is_synced = 1 WHERE id = ?', [sMap['id']]);
+            await DbHelper.instance.runWriteQuery((dbHandle) async {
+              await dbHandle.rawUpdate('UPDATE suppliers SET is_synced = 1 WHERE id = ?', [sMap['id']]);
+            });
           }
         } catch (e) {
           debugPrint("DeltaSyncService _pushUnsyncedSuppliers error: $e");
@@ -699,6 +733,7 @@ class DeltaSyncService {
 
       for (var p in unsynced) {
         if (SupabaseSyncService.instance.isRecoveryLocked || SupabaseSyncService.instance.isSyncPaused) return;
+        if (!_belongsToCurrentBranch(p, config)) continue;
         try {
           await SupabaseSyncService.instance.pushProduct(Map<String, dynamic>.from(p));
         } catch (e) {

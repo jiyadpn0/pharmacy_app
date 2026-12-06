@@ -181,14 +181,21 @@ class PharmacyRealtimeSyncHelper {
     }
   }
 
+  static void cancelPendingRefreshTimer() {
+    _realtimeInventoryTimer?.cancel();
+    _realtimeInventoryTimer = null;
+  }
+
   static void _debounceRealtimeInventoryRefresh(PharmacyProvider pharmacy) {
     _realtimeInventoryTimer?.cancel();
     _realtimeInventoryTimer = Timer(const Duration(milliseconds: 220), () async {
+      if (pharmacy.isDisposed) return;
       if (DbHelper.isBillingActive) {
         _debounceRealtimeInventoryRefresh(pharmacy);
         return;
       }
       final db = await DbHelper.instance.database;
+      if (pharmacy.isDisposed) return;
       await pharmacy.recalculateAllStockFromLedgerInternal(db);
       await pharmacy.syncInventoryFromDb();
       pharmacy.invalidateSearchProductsCache();

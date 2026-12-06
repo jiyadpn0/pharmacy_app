@@ -367,7 +367,8 @@ class AppNotificationService extends ChangeNotifier {
       // Process Sales Invoices
       final salesRes = futures[0];
       if (salesRes.statusCode == 200) {
-        final List rows = jsonDecode(salesRes.body);
+        final decoded = jsonDecode(salesRes.body);
+        final List rows = decoded is List ? decoded : const [];
         for (var r in rows) {
           final entryNo = (r['entry_no'] ?? '').toString().trim();
           final pcName = (r['terminal_id'] ?? 'Cloud Server').toString().trim();
@@ -402,7 +403,8 @@ class AppNotificationService extends ChangeNotifier {
       // Process Purchase Entries
       final purRes = futures[1];
       if (purRes.statusCode == 200) {
-        final List rows = jsonDecode(purRes.body);
+        final decoded = jsonDecode(purRes.body);
+        final List rows = decoded is List ? decoded : const [];
         for (var r in rows) {
           final entryNo = (r['entry_no'] ?? '').toString().trim();
           final pcName = (r['terminal_id'] ?? 'Cloud Server').toString().trim();
@@ -437,7 +439,8 @@ class AppNotificationService extends ChangeNotifier {
       // Process Sales Returns
       final sRetRes = futures[2];
       if (sRetRes.statusCode == 200) {
-        final List rows = jsonDecode(sRetRes.body);
+        final decoded = jsonDecode(sRetRes.body);
+        final List rows = decoded is List ? decoded : const [];
         for (var r in rows) {
           final entryNo = (r['entry_no'] ?? '').toString().trim();
           final pcName = (r['terminal_id'] ?? 'Cloud Server').toString().trim();
@@ -467,7 +470,8 @@ class AppNotificationService extends ChangeNotifier {
       // Process Purchase Returns
       final pRetRes = futures[3];
       if (pRetRes.statusCode == 200) {
-        final List rows = jsonDecode(pRetRes.body);
+        final decoded = jsonDecode(pRetRes.body);
+        final List rows = decoded is List ? decoded : const [];
         for (var r in rows) {
           final entryNo = (r['entry_no'] ?? '').toString().trim();
           final pcName = (r['terminal_id'] ?? 'Cloud Server').toString().trim();
@@ -497,7 +501,8 @@ class AppNotificationService extends ChangeNotifier {
       // Process Stock Adjustments
       final adjRes = futures[4];
       if (adjRes.statusCode == 200) {
-        final List rows = jsonDecode(adjRes.body);
+        final decoded = jsonDecode(adjRes.body);
+        final List rows = decoded is List ? decoded : const [];
         for (var r in rows) {
           final entryNo = (r['entry_no'] ?? '').toString().trim();
           final pcName = (r['terminal_id'] ?? 'Cloud Server').toString().trim();
