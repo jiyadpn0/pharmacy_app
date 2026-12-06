@@ -3517,7 +3517,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           height: 24,
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
           child: Row(children: [
-            SizedBox(width: 65, child: Text(DateFormat('dd/MM/yy').format(DateTime.parse(h['date'])), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
+            SizedBox(width: 65, child: Text(() { final dt = DateTime.tryParse(h['date']?.toString() ?? ''); return dt != null ? DateFormat('dd/MM/yy').format(dt) : (h['date']?.toString() ?? ''); }(), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
             SizedBox(width: 60, child: Text(h['entry_no']?.toString() ?? '', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
             Expanded(flex: 2, child: Text(h['supplier_name']?.toString() ?? '', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
             SizedBox(width: 65, child: Text(batch, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
@@ -3548,7 +3548,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           height: 24,
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
           child: Row(children: [
-            SizedBox(width: 65, child: Text(DateFormat('dd/MM/yy').format(DateTime.parse(h['date'])), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
+            SizedBox(width: 65, child: Text(() { final dt = DateTime.tryParse(h['date']?.toString() ?? ''); return dt != null ? DateFormat('dd/MM/yy').format(dt) : (h['date']?.toString() ?? ''); }(), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
             SizedBox(width: 60, child: Text(h['entry_no']?.toString() ?? '', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
             Expanded(flex: 2, child: Text(party, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
             SizedBox(width: 55, child: Text(_fmt(mrp), textAlign: TextAlign.right, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),

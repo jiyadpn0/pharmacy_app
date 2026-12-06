@@ -1087,6 +1087,17 @@ class SupabaseSyncService extends ChangeNotifier {
   Timer? _instantSyncDebounceTimer;
   DateTime? _lastStreamPollTime;
 
+  /// Stops active polling timers and pauses realtime listeners cleanly.
+  void stopRealtimeListeners() {
+    _realtimeStreamTimer?.cancel();
+    _realtimeStreamTimer = null;
+    _instantSyncDebounceTimer?.cancel();
+    _instantSyncDebounceTimer = null;
+    _closeClient();
+    SupabaseRealtimeService.instance.pauseSubscriptions();
+    SupabaseRealtimeService.instance.disposeAllChannelsOnly();
+  }
+
   /// Starts live multi-terminal channel listener stream
   void initRealtimeListeners() {
     _realtimeStreamTimer?.cancel();

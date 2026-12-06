@@ -55,6 +55,7 @@ class _ReorderAssistantScreenState extends State<ReorderAssistantScreen> {
         searchQuery: _searchCtrl.text,
       );
 
+      if (!mounted) return;
       setState(() {
         _reorderItems = res;
         _selectedItemIds.clear();

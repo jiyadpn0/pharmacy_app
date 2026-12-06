@@ -1458,10 +1458,8 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                     // Terminal / Counter Identifier Field
                     TextField(
                       controller: _terminalCtrl,
-                      onChanged: (val) {
-                        ServerConfigService.instance.setTerminalId(val);
-                        setState(() {});
-                      },
+                      onChanged: (_) => setState(() {}),
+                      onSubmitted: (val) => ServerConfigService.instance.setTerminalId(val),
                       decoration: InputDecoration(
                         labelText: 'Terminal / Counter Identifier',
                         hintText: 'POS-01 (or POS-02 for Counter 2)',
@@ -1708,9 +1706,12 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                               children: [
                                 const Icon(Icons.upload_rounded, color: Colors.indigo, size: 18),
                                 const SizedBox(width: 6),
-                                Text(
-                                  '📤 EXPORT DATA (Upload from This Computer ──► Cloud)',
-                                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.isDark ? Colors.indigo.shade200 : Colors.indigo.shade900),
+                                Expanded(
+                                  child: Text(
+                                    '📤 EXPORT DATA (Upload from This Computer ──► Cloud)',
+                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.isDark ? Colors.indigo.shade200 : Colors.indigo.shade900),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ),
                               ],
                             ),
@@ -1803,9 +1804,12 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                               children: [
                                 const Icon(Icons.download_rounded, color: Colors.teal, size: 18),
                                 const SizedBox(width: 6),
-                                Text(
-                                  '📥 IMPORT DATA (Download from Cloud ──► This Computer)',
-                                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.isDark ? Colors.teal.shade200 : Colors.teal.shade900),
+                                Expanded(
+                                  child: Text(
+                                    '📥 IMPORT DATA (Download from Cloud ──► This Computer)',
+                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.isDark ? Colors.teal.shade200 : Colors.teal.shade900),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ),
                               ],
                             ),
@@ -2333,7 +2337,7 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                 ),
                 child: DropdownButtonHideUnderline(
                   child: DropdownButton<int>(
-                    value: currentTimer,
+                    value: const [0, 1, 2, 3, 4].contains(currentTimer) ? currentTimer : 3,
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText),
                     items: const [
                       DropdownMenuItem(value: 1, child: Text('1 Year')),

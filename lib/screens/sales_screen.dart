@@ -8018,7 +8018,10 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       final account = accountMaster.firstWhere(
         (a) => a.name.toUpperCase().trim() == currentAccName,
       );
-      baseColor = Color(int.parse(account.color));
+      final parsedColor = int.tryParse(account.color.trim());
+      if (parsedColor != null) {
+        baseColor = Color(parsedColor);
+      }
     } catch (_) {
       // Fallback logic for common legacy names if not found in master
       if (currentAccName == "CASH") {
@@ -8110,7 +8113,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
               elevation: 8,
               borderRadius: BorderRadius.circular(8),
               child: Container(
-                width: 160,
+                width: 190,
                 constraints: const BoxConstraints(maxHeight: 250),
                 decoration: BoxDecoration(
                   color: Colors.white,
@@ -8133,16 +8136,20 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                         child: Row(
                           children: [
-                            Text(
-                              option,
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: isHighlighted ? FontWeight.w900 : FontWeight.bold,
-                                color: isHighlighted ? Colors.blue.shade900 : const Color(0xFF1E293B)
+                            Expanded(
+                              child: Text(
+                                option,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: isHighlighted ? FontWeight.w900 : FontWeight.bold,
+                                  color: isHighlighted ? Colors.blue.shade900 : const Color(0xFF1E293B)
+                                ),
                               ),
                             ),
                             if (isHighlighted) ...[
-                              const Spacer(),
+                              const SizedBox(width: 6),
                               const Icon(Icons.keyboard_return, size: 14, color: Colors.blue),
                             ]
                           ],
@@ -8185,8 +8192,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            SizedBox(
-                              width: 265,
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(minWidth: 180),
                               child: _headerColumn("Entry No:", Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -10724,10 +10731,10 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         itemBuilder: (ctx, i) {
           final h = _productHistory[i];
           String dateStr = "";
-          try {
-            DateTime dt = DateTime.parse(h['date'].toString());
+          final dt = DateTime.tryParse(h['date']?.toString() ?? '');
+          if (dt != null) {
             dateStr = DateFormat('dd/MM/yy').format(dt);
-          } catch (_) {}
+          }
 
           return Container(
             height: 22,

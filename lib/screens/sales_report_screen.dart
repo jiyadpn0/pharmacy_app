@@ -1674,7 +1674,7 @@ class _SalesReportScreenState extends State<SalesReportScreen> {
                       final account = provider.accountMaster.firstWhere(
                         (a) => a.name.toUpperCase().trim() == accName,
                       );
-                      final Color baseColor = Color(int.parse(account.color));
+                      final Color baseColor = Color(int.tryParse(account.color.trim()) ?? 0xFF6366F1);
                       cellBg = baseColor.withValues(alpha: 0.15);
                       cellBorder = baseColor;
                       cellText = baseColor.withValues(alpha: 0.9);

@@ -3921,7 +3921,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           height: 22,
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
           child: Row(children: [
-            SizedBox(width: 65, child: Text(DateFormat('dd/MM/yy').format(DateTime.parse(h['date'])), style: const TextStyle(fontSize: 10))),
+            SizedBox(width: 65, child: Text(() { final dt = DateTime.tryParse(h['date']?.toString() ?? ''); return dt != null ? DateFormat('dd/MM/yy').format(dt) : (h['date']?.toString() ?? ''); }(), style: const TextStyle(fontSize: 10))),
             SizedBox(width: 45, child: Text(h['entry_no'], style: const TextStyle(fontSize: 10))),
             Expanded(flex: 2, child: Text(h['supplier_name'], style: const TextStyle(fontSize: 10), overflow: TextOverflow.ellipsis)),
             SizedBox(width: 50, child: Text(_fmt(h['mrp']), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),

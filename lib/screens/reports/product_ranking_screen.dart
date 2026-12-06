@@ -24,7 +24,25 @@ enum ColumnType { text, numeric, date }
 
 class _ProductRankingScreenState extends State<ProductRankingScreen> {
   final TextEditingController _monthsCtrl = TextEditingController(text: "1");
-  final FocusNode _monthsFocusNode = FocusNode();
+  late final FocusNode _monthsFocusNode = FocusNode(
+    onKeyEvent: (node, event) {
+      if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+          (event.logicalKey == LogicalKeyboardKey.arrowUp ||
+           event.logicalKey == LogicalKeyboardKey.arrowDown)) {
+        final curr = int.tryParse(_monthsCtrl.text.trim()) ?? 1;
+        final next = event.logicalKey == LogicalKeyboardKey.arrowUp
+            ? (curr + 1).clamp(1, 24)
+            : (curr - 1).clamp(1, 24);
+        final nextStr = next.toString();
+        _monthsCtrl.value = TextEditingValue(
+          text: nextStr,
+          selection: TextSelection.collapsed(offset: nextStr.length),
+        );
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    },
+  );
   List<ProductRanking> _allRankings = [];
   List<ProductRanking> _displayRankings = [];
   Set<String> _duplicateCriteriaKeys = {};
@@ -1132,8 +1150,8 @@ class _ProductRankingScreenState extends State<ProductRankingScreen> {
                                         _cellText(r.offer, _getW('OFFER', 45)),
                                       ],
 
-                                      if (_showMonths) ...[
-                                        for (int mIndex = 0; mIndex < _allRankings.first.monthlyStats.length; mIndex++) ...[
+                                      if (_showMonths && _allRankings.isNotEmpty) ...[
+                                        for (int mIndex = 0; mIndex < _allRankings.first.monthlyStats.length && mIndex < r.monthlyStats.length; mIndex++) ...[
                                           _cellText(r.monthlyStats[mIndex].saleCount.toString(), _getW('M${mIndex}_C', 45), center: true),
                                           _cellText(_cleanFormat(r.monthlyStats[mIndex].higherSale), _getW('M${mIndex}_H', 45), center: true),
                                           _cellText(_cleanFormat(r.monthlyStats[mIndex].monthSale), _getW('M${mIndex}_M', 50), center: true, bold: true),
@@ -1791,24 +1809,35 @@ class _ProductRankingScreenState extends State<ProductRankingScreen> {
               });
             },
             fieldViewBuilder: (context, controller, focusNode, onEditingComplete) {
-              focusNode.addListener(() {
-                if (focusNode.hasFocus) {
-                  focusedText = controller.text;
-                } else {
-                  focusedText = null;
-                }
-              });
-              return TextField(
-                controller: controller,
-                focusNode: focusNode,
-                onTap: () {
-                  if (focusNode.hasFocus) {
+              return Focus(
+                skipTraversal: true,
+                onFocusChange: (hasFocus) {
+                  if (hasFocus) {
                     focusedText = controller.text;
+                  } else {
+                    focusedText = null;
                   }
                 },
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w900, color: color),
-                decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(vertical: 6, horizontal: 2), border: InputBorder.none),
+                onKeyEvent: (node, event) {
+                  if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
+                      (event.logicalKey == LogicalKeyboardKey.arrowUp ||
+                       event.logicalKey == LogicalKeyboardKey.arrowDown)) {
+                    return KeyEventResult.handled;
+                  }
+                  return KeyEventResult.ignored;
+                },
+                child: TextField(
+                  controller: controller,
+                  focusNode: focusNode,
+                  onTap: () {
+                    if (focusNode.hasFocus) {
+                      focusedText = controller.text;
+                    }
+                  },
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w900, color: color),
+                  decoration: const InputDecoration(isDense: true, contentPadding: EdgeInsets.symmetric(vertical: 6, horizontal: 2), border: InputBorder.none),
+                ),
               );
             },
             optionsViewBuilder: (context, onSelected, opts) {
@@ -1853,7 +1882,7 @@ class _ProductRankingScreenState extends State<ProductRankingScreen> {
   }
 
   Widget _buildDynamicMonthHeader(int index) {
-    if (_allRankings.isEmpty) return const SizedBox();
+    if (_allRankings.isEmpty || index >= _allRankings.first.monthlyStats.length) return const SizedBox();
     final stat = _allRankings.first.monthlyStats[index];
 
     String startDate = DateFormat('dd-MMM-yy').format(stat.startDate).toUpperCase();

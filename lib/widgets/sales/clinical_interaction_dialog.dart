@@ -35,7 +35,7 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _focusNode.requestFocus();
+      if (mounted) _focusNode.requestFocus();
     });
   }
 
@@ -47,18 +47,20 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
 
   void _handleKey(KeyEvent event) {
     if (event is! KeyDownEvent) return;
+    final navigator = Navigator.of(context);
 
     if (event.logicalKey == LogicalKeyboardKey.escape) {
-      Navigator.of(context).pop(false);
+      if (navigator.canPop()) navigator.pop(false);
     } else if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
       setState(() => _selectedButtonIndex = 0);
     } else if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
       setState(() => _selectedButtonIndex = 1);
     } else if (event.logicalKey == LogicalKeyboardKey.enter) {
+      if (!navigator.canPop()) return;
       if (_selectedButtonIndex == 0) {
-        Navigator.of(context).pop(false);
+        navigator.pop(false);
       } else {
-        Navigator.of(context).pop(true);
+        navigator.pop(true);
       }
     }
   }

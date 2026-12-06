@@ -1125,7 +1125,9 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
           const SizedBox(width: 12),
           Expanded(
             child: DropdownButton<String>(
-              value: provider.activeProfileId ?? widget.profiles.first.id,
+              value: widget.profiles.any((p) => p.id == provider.activeProfileId)
+                  ? provider.activeProfileId
+                  : widget.profiles.first.id,
               isExpanded: true,
               underline: const SizedBox(),
               items: widget.profiles.map((profile) {

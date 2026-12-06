@@ -56,7 +56,7 @@ class _DynamicUpiQrDialogState extends State<DynamicUpiQrDialog> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _focusNode.requestFocus();
+      if (mounted) _focusNode.requestFocus();
     });
   }
 
@@ -76,16 +76,17 @@ class _DynamicUpiQrDialogState extends State<DynamicUpiQrDialog> {
       autofocus: true,
       onKeyEvent: (node, event) {
         if (event is! KeyDownEvent) return KeyEventResult.ignored;
+        final navigator = Navigator.of(context);
 
         if (event.logicalKey == LogicalKeyboardKey.enter ||
             event.logicalKey == LogicalKeyboardKey.numpadEnter ||
             event.logicalKey == LogicalKeyboardKey.f6) {
-          Navigator.of(context).pop(true);
+          if (navigator.canPop()) navigator.pop(true);
           return KeyEventResult.handled;
         }
 
         if (event.logicalKey == LogicalKeyboardKey.escape) {
-          Navigator.of(context).pop(false);
+          if (navigator.canPop()) navigator.pop(false);
           return KeyEventResult.handled;
         }
 

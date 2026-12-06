@@ -550,14 +550,18 @@ class ServerConfigService extends ChangeNotifier {
           _isServerModeEnabled = false;
           await prefs.setBool(_keyLanSync, false);
           await prefs.setBool(_keyServerMode, false);
+          _reconnectWatchdogTimer?.cancel();
           _status = ServerConnectionStatus.disconnected;
+          SupabaseSyncService.instance.stopRealtimeListeners();
           break;
         case AppSyncMode.lanOnly:
           _isLanSyncEnabled = true;
           _isServerModeEnabled = false;
           await prefs.setBool(_keyLanSync, true);
           await prefs.setBool(_keyServerMode, false);
+          _reconnectWatchdogTimer?.cancel();
           _status = ServerConnectionStatus.disconnected;
+          SupabaseSyncService.instance.stopRealtimeListeners();
           break;
         case AppSyncMode.hybridCloud:
         case AppSyncMode.pureCloud:
@@ -871,7 +875,9 @@ class ServerConfigService extends ChangeNotifier {
       resetHttpClient();
 
       if (!enableMode || cleanUrl.isEmpty || cleanKey.isEmpty) {
+        _reconnectWatchdogTimer?.cancel();
         _status = ServerConnectionStatus.disconnected;
+        SupabaseSyncService.instance.stopRealtimeListeners();
         notifyListeners();
         return true;
       }
@@ -911,8 +917,10 @@ class ServerConfigService extends ChangeNotifier {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_keyServerMode, false);
     _isServerModeEnabled = false;
+    _reconnectWatchdogTimer?.cancel();
     _status = ServerConnectionStatus.disconnected;
     _lastErrorMessage = '';
+    SupabaseSyncService.instance.stopRealtimeListeners();
     notifyListeners();
   }
 

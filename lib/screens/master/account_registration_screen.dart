@@ -232,7 +232,7 @@ class _AccountRegistrationScreenState extends State<AccountRegistrationScreen> {
                                 width: 32,
                                 height: 32,
                                 decoration: BoxDecoration(
-                                  color: Color(int.parse(colorHex)),
+                                  color: Color(int.tryParse(colorHex.trim()) ?? 0xFF6366F1),
                                   shape: BoxShape.circle,
                                   border: Border.all(
                                     color: isSelected ? Colors.black : Colors.transparent,

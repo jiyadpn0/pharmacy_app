@@ -119,30 +119,34 @@ class _SmartSearchableDropdownState extends State<SmartSearchableDropdown> {
       },
       fieldViewBuilder: (context, textController, fieldFocusNode, onFieldSubmitted) {
         return Focus(
+          skipTraversal: true,
           onKeyEvent: (node, event) {
             if (event is KeyDownEvent || event is KeyRepeatEvent) {
               final opts = _getFilteredOptions(textController.text);
-              if (opts.isNotEmpty) {
-                if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+              if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                if (opts.isNotEmpty) {
                   setState(() {
                     _highlightedIndex = (_highlightedIndex + 1).clamp(0, opts.length - 1);
                   });
                   _scrollToHighlighted();
-                  return KeyEventResult.handled;
-                } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                }
+                return KeyEventResult.handled;
+              } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                if (opts.isNotEmpty) {
                   setState(() {
                     _highlightedIndex = (_highlightedIndex - 1).clamp(0, opts.length - 1);
                   });
                   _scrollToHighlighted();
-                  return KeyEventResult.handled;
-                } else if (event.logicalKey == LogicalKeyboardKey.enter || event.logicalKey == LogicalKeyboardKey.numpadEnter) {
-                  int idx = _highlightedIndex.clamp(0, opts.length - 1);
-                  final selected = opts[idx];
-                  _controller.text = selected;
-                  widget.onSelected(selected);
-                  FocusScope.of(context).unfocus();
-                  return KeyEventResult.handled;
                 }
+                return KeyEventResult.handled;
+              } else if (opts.isNotEmpty &&
+                  (event.logicalKey == LogicalKeyboardKey.enter || event.logicalKey == LogicalKeyboardKey.numpadEnter)) {
+                int idx = _highlightedIndex.clamp(0, opts.length - 1);
+                final selected = opts[idx];
+                _controller.text = selected;
+                widget.onSelected(selected);
+                FocusScope.of(context).unfocus();
+                return KeyEventResult.handled;
               }
             }
             return KeyEventResult.ignored;
