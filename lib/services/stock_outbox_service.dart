@@ -162,8 +162,8 @@ class StockOutboxService extends ChangeNotifier {
           referenceNo: referenceNo,
         );
 
-    // True idempotency check: if in-flight or pending, avoid duplicate queueing.
-    // If already accepted, verify payload; if revised/different, re-queue with revision suffix.
+    // True idempotency check: deduplicate identical payloads, update still-pending edits in-place,
+    // and create a revised key if the original was already in-flight or accepted.
     try {
       final existing = await db.query(
         'stock_outbox',
@@ -173,17 +173,34 @@ class StockOutboxService extends ChangeNotifier {
       );
       if (existing.isNotEmpty) {
         final existingStatus = existing.first['status']?.toString();
-        if (existingStatus == 'in_flight' || existingStatus == 'pending') {
+        final existingPayload = existing.first['payload']?.toString() ?? '';
+        final newPayloadStr = jsonEncode(payload);
+        if (existingPayload == newPayloadStr &&
+            (existingStatus == 'pending' ||
+                existingStatus == 'in_flight' ||
+                existingStatus == 'accepted')) {
           return StockOutboxEntry.fromMap(existing.first);
         }
-        if (existingStatus == 'accepted') {
-          final existingPayload = existing.first['payload']?.toString() ?? '';
-          final newPayloadStr = jsonEncode(payload);
-          if (existingPayload == newPayloadStr) {
-            return StockOutboxEntry.fromMap(existing.first);
-          }
-          // Payload has changed or re-saved: generate revised key so server processes latest changes
-          final revKey = '${idemp}_REV_${DateTime.now().millisecondsSinceEpoch}';
+        if (existingStatus == 'pending') {
+          final nowIso = DateTime.now().toIso8601String();
+          await db.update(
+            'stock_outbox',
+            {
+              'payload': newPayloadStr,
+              'updated_at': nowIso,
+              'error_message': null,
+            },
+            where: 'id = ?',
+            whereArgs: [existing.first['id']],
+          );
+          await refreshCounts();
+          final updatedMap = Map<String, dynamic>.from(existing.first);
+          updatedMap['payload'] = newPayloadStr;
+          updatedMap['updated_at'] = nowIso;
+          return StockOutboxEntry.fromMap(updatedMap);
+        }
+        if (existingStatus == 'in_flight' || existingStatus == 'accepted') {
+          final revKey = '${idemp}_REV_${DateTime.now().microsecondsSinceEpoch}';
           return await queueOperation(
             operationType: operationType,
             referenceNo: referenceNo,

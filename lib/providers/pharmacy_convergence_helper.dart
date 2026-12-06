@@ -2110,6 +2110,27 @@ class PharmacyConvergenceHelper {
     }
   }
 
+  @visibleForTesting
+  static Future<void> applyLocalVoidInTxnForTest(
+    sql.Transaction txn, {
+    required String table,
+    required String entryNo,
+    String? rawEntryNo,
+    String? serverUpdatedAt,
+    String branchId = 'MAIN_STORE',
+    String terminalId = 'POS-01',
+  }) {
+    return _applyLocalVoidInTxn(
+      txn,
+      table: table,
+      entryNo: entryNo,
+      rawEntryNo: rawEntryNo ?? entryNo,
+      serverUpdatedAt: serverUpdatedAt ?? DateTime.now().toUtc().toIso8601String(),
+      branchId: branchId,
+      terminalId: terminalId,
+    );
+  }
+
   static Future<void> _applyLocalVoidInTxn(
     sql.Transaction txn, {
     required String table,
@@ -2138,10 +2159,16 @@ class PharmacyConvergenceHelper {
       final row = hdr.first;
       final actualKey = row['entry_no'].toString();
       final String customerAcc = row['customer_acc']?.toString() ?? 'Cash';
+      final String accUpper = customerAcc.trim().toUpperCase();
+      final bool wasPaid = (row['is_paid'] as num?)?.toInt() == 1 ||
+          accUpper == 'CASH' ||
+          accUpper == 'UPI' ||
+          accUpper == 'CARD';
       final String patient = row['patient']?.toString() ?? '';
-      final double unpaid = ((row['grand_total'] as num?)?.toDouble() ?? 0.0) -
+      final double rawUnpaid = ((row['grand_total'] as num?)?.toDouble() ?? 0.0) -
           ((row['rcvd_amt'] as num?)?.toDouble() ?? 0.0);
-      if (customerAcc.toUpperCase() != 'CASH' && unpaid > 0 && patient.isNotEmpty) {
+      final double unpaid = wasPaid ? 0.0 : (rawUnpaid > 0 ? rawUnpaid : 0.0);
+      if (unpaid > 0 && patient.isNotEmpty) {
         await txn.rawUpdate(
           'UPDATE patients SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
           [unpaid, patient],

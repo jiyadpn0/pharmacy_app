@@ -35,14 +35,21 @@ class _ScheduleH1ReportScreenState extends State<ScheduleH1ReportScreen> {
   }
 
   Future<void> _fetchRecords() async {
+    if (!mounted) return;
     setState(() => _isLoading = true);
     final fromStr = DateFormat('yyyy-MM-dd').format(_fromDate);
     final toStr = DateFormat('yyyy-MM-dd').format(_toDate);
-    final list = await ScheduleH1RegisterService.instance.getRecords(fromDate: fromStr, toDate: toStr);
-    setState(() {
-      _records = list;
-      _isLoading = false;
-    });
+    try {
+      final list = await ScheduleH1RegisterService.instance.getRecords(fromDate: fromStr, toDate: toStr);
+      if (!mounted) return;
+      setState(() {
+        _records = list;
+        _isLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+    }
   }
 
   List<ScheduleH1Record> get _filteredRecords {
@@ -65,7 +72,7 @@ class _ScheduleH1ReportScreenState extends State<ScheduleH1ReportScreen> {
       firstDate: DateTime(2020),
       lastDate: DateTime(2035),
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() {
         if (isFrom) {
           _fromDate = picked;

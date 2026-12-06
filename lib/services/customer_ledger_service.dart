@@ -70,8 +70,10 @@ class CustomerLedgerService {
           'remarks': 'Sale Invoice #${s['entry_no'] ?? ''}',
         });
 
-        // Immediate receipt / settlement on bill
-        double autoCredit = (isPaid == 1 || custAcc == 'Cash' || custAcc == 'UPI' || custAcc == 'Card')
+        // Immediate receipt / settlement on bill (case-insensitive)
+        final accUpper = custAcc.trim().toUpperCase();
+        final bool isPaidAcc = isPaid == 1 || accUpper == 'CASH' || accUpper == 'UPI' || accUpper == 'CARD';
+        double autoCredit = isPaidAcc
             ? (rcvd > 0 ? rcvd : grand)
             : rcvd;
 
