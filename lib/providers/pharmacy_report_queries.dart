@@ -42,7 +42,7 @@ class PharmacyReportQueries {
           "date >= ? AND date <= ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '')$branchSuffix",
       whereArgs: queryArgs,
       orderBy: 'date DESC',
-      limit: limit,
+      limit: limit ?? (offset != null ? -1 : null),
       offset: offset,
     );
 
@@ -133,7 +133,7 @@ class PharmacyReportQueries {
           "date >= ? AND date <= ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '')$branchSuffix",
       whereArgs: queryArgs,
       orderBy: 'date DESC',
-      limit: limit,
+      limit: limit ?? (offset != null ? -1 : null),
       offset: offset,
     );
 
@@ -247,7 +247,7 @@ class PharmacyReportQueries {
           "date >= ? AND date <= ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '')$branchSuffix",
       whereArgs: queryArgs,
       orderBy: 'date DESC',
-      limit: limit,
+      limit: limit ?? (offset != null ? -1 : null),
       offset: offset,
     );
 
@@ -541,7 +541,7 @@ class PharmacyReportQueries {
         SELECT i.invoice_no as entry_no,
                IFNULL(e.terminal_id, '') as terminal_id,
                e.date, e.financial_year, i.batch_number as batch, i.expiry_date as expiry,
-               i.qty, 0 as f_qty, i.mrp, i.s_rate, e.supplier_name, e.doctor, e.patient, i.disc_percent
+               i.qty, 0 as f_qty, i.mrp, i.s_rate, i.supplier_name, e.doctor, e.patient, i.disc_percent
         FROM sales_items i
         JOIN sales_invoices e ON i.invoice_no = e.entry_no
         LEFT JOIN product_master p ON i.product_id = p.id

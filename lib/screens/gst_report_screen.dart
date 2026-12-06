@@ -696,14 +696,16 @@ class _GstReportScreenState extends State<GstReportScreen> {
             child: Icon(Icons.account_balance_rounded, color: Colors.purple.shade700, size: 22),
           ),
           const SizedBox(width: 16),
-          const Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text("GST & TAX FILING REPORT", style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: Color(0xFF1E293B))),
-              Text("GSTR-1 (Sales), GSTR-2 (Purchases), GSTR-3B Computation (Fixed-Point Precision)", style: TextStyle(fontSize: 11, color: Colors.blueGrey, fontWeight: FontWeight.w600)),
-            ],
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text("GST & TAX FILING REPORT", overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: Color(0xFF1E293B))),
+                Text("GSTR-1 (Sales), GSTR-2 (Purchases), GSTR-3B Computation (Fixed-Point Precision)", overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11, color: Colors.blueGrey, fontWeight: FontWeight.w600)),
+              ],
+            ),
           ),
-          const Spacer(),
+          const SizedBox(width: 12),
           ElevatedButton.icon(
             onPressed: _reconcileGstr2b,
             icon: const Icon(Icons.sync_alt_rounded, size: 16),
@@ -818,7 +820,13 @@ class _GstReportScreenState extends State<GstReportScreen> {
           children: [
             Icon(icon, size: 16, color: isSelected ? Colors.white : Colors.blueGrey),
             const SizedBox(width: 10),
-            Text(label, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: isSelected ? Colors.white : Colors.black87)),
+            Expanded(
+              child: Text(
+                label,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: isSelected ? Colors.white : Colors.black87),
+              ),
+            ),
           ],
         ),
       ),

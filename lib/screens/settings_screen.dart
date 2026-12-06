@@ -204,7 +204,13 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
                 child: const Icon(Icons.settings_suggest_rounded, color: AppColors.primary, size: 24),
               ),
               const SizedBox(width: 16),
-              const Text("SYSTEM HUB", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18, letterSpacing: 0.5)),
+              const Expanded(
+                child: Text(
+                  "SYSTEM HUB",
+                  style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18, letterSpacing: 0.5),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 24),
@@ -253,7 +259,13 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
           children: [
             Icon(icon, size: 20, color: isDanger ? Colors.red : (isActive ? AppColors.secondary : Colors.blueGrey.shade300)),
             const SizedBox(width: 16),
-            Text(label, style: TextStyle(fontSize: 13, fontWeight: isActive ? FontWeight.w900 : FontWeight.w600, color: isDanger ? Colors.red.shade800 : (isActive ? AppColors.primary : Colors.blueGrey.shade600))),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(fontSize: 13, fontWeight: isActive ? FontWeight.w900 : FontWeight.w600, color: isDanger ? Colors.red.shade800 : (isActive ? AppColors.primary : Colors.blueGrey.shade600)),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           ],
         ),
       ),

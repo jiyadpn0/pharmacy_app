@@ -246,7 +246,7 @@ class DayClosingService {
       final retRes = await db.rawQuery('''
         SELECT SUM(grand_total) as cash_returns
         FROM sales_return_invoices
-        WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL) AND LOWER(payment_mode) = 'cash'
+        WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL) AND LOWER(TRIM(IFNULL(customer_acc, ''))) = 'cash'
       ''', [dateStr]);
       if (retRes.isNotEmpty && retRes.first['cash_returns'] != null) {
         cashReturns = (retRes.first['cash_returns'] as num).toDouble();

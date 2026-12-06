@@ -3940,7 +3940,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       valueListenable: _grandTotalNotifier,
       builder: (context, total, _) {
         return SizedBox(
-          width: 250,
+          width: 270,
           child: Column(children: [
             _calcRow("Sub Total:", _subTotalCtrl, readOnly: true),
             _calcRow("Discount:", _footerDiscAmtCtrl, pct: _footerDiscPctCtrl, pctFocus: _footerDiscPctFocus, amtFocus: _footerDiscAmtFocus),
@@ -3958,14 +3958,20 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                   color: Colors.blue,
                 ),
               ),
-              const Spacer(),
-              Text(
-                "₹ ${_fmt(total)}",
-                style: DeletedEntryStyle.textStyle(
-                  isDeleted: _isDeleted,
-                  fontSize: 18,
-                  fontWeight: FontWeight.w900,
-                  color: Colors.blue,
+              const SizedBox(width: 6),
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    "₹ ${_fmt(total)}",
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: _isDeleted,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w900,
+                      color: Colors.blue,
+                    ),
+                  ),
                 ),
               ),
             ]),
@@ -8141,8 +8147,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     return Padding(
       padding: const EdgeInsets.only(bottom: 1),
       child: Row(children: [
-        Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500)),
-        const Spacer(),
+        Expanded(child: Text(label, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500))),
+        const SizedBox(width: 4),
         if (pct != null) ...[
           SizedBox(
               width: 45, height: 21,

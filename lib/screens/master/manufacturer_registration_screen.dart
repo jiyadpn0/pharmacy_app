@@ -309,8 +309,20 @@ class _ManufacturerRegistrationScreenState extends State<ManufacturerRegistratio
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          IconButton(icon: const Icon(Icons.edit, size: 16, color: Colors.blue), onPressed: () => _edit(m)),
-                          IconButton(icon: const Icon(Icons.delete_outline, size: 16, color: Colors.red), onPressed: () => _delete(m)),
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.edit, size: 16, color: Colors.blue),
+                            onPressed: () => _edit(m),
+                          ),
+                          IconButton(
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.delete_outline, size: 16, color: Colors.red),
+                            onPressed: () => _delete(m),
+                          ),
                         ],
                       ),
                     ),

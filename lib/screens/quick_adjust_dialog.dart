@@ -247,9 +247,12 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
               children: [
                 Icon(Icons.build_circle_rounded, color: Colors.blue.shade400, size: 24),
                 const SizedBox(width: 8),
-                Text(
-                  "Quick Stock Adjustment",
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: c.primaryText),
+                Expanded(
+                  child: Text(
+                    "Quick Stock Adjustment",
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: c.primaryText),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 if (isOfflineBlocked) ...[
                   const SizedBox(width: 8),
@@ -428,7 +431,7 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text("Batch Stock", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.blueGrey)),
+                      const Text("Batch Stock", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.blueGrey), maxLines: 1, overflow: TextOverflow.ellipsis),
                       const SizedBox(height: 4),
                       Container(
                         height: 38,
@@ -453,7 +456,7 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text("Total Stock", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.teal)),
+                      const Text("Total Stock", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.teal), maxLines: 1, overflow: TextOverflow.ellipsis),
                       const SizedBox(height: 4),
                       Container(
                         height: 38,
@@ -483,7 +486,7 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text("Actual Count", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.green)),
+                      const Text("Actual Count", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.green), maxLines: 1, overflow: TextOverflow.ellipsis),
                       const SizedBox(height: 4),
                       SizedBox(
                         height: 32,
@@ -581,17 +584,22 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
                   child: const Text("CANCEL", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey)),
                 ),
                 const SizedBox(width: 8),
-                ElevatedButton.icon(
-                  onPressed: _isLoading ? null : _saveAdjustment,
-                  icon: const Icon(Icons.check, size: 16, color: Colors.white),
-                  label: Text(
-                    isOfflineBlocked ? "OFFLINE (READ-ONLY)" : "SAVE ADJUSTMENT",
-                    style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: isOfflineBlocked ? Colors.grey.shade600 : Colors.green.shade700,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                Flexible(
+                  child: ElevatedButton.icon(
+                    onPressed: _isLoading ? null : _saveAdjustment,
+                    icon: const Icon(Icons.check, size: 16, color: Colors.white),
+                    label: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        isOfflineBlocked ? "OFFLINE (READ-ONLY)" : "SAVE ADJUSTMENT",
+                        style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
+                      ),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: isOfflineBlocked ? Colors.grey.shade600 : Colors.green.shade700,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                    ),
                   ),
                 ),
               ],

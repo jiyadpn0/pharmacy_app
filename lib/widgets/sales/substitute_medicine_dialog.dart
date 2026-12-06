@@ -370,24 +370,29 @@ class _SubstituteMedicineDialogState extends State<SubstituteMedicineDialog> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Row(
-                    children: [
-                      const Icon(Icons.keyboard_arrow_down, size: 16),
-                      const Icon(Icons.keyboard_arrow_up, size: 16),
-                      const Text(" Navigate   ", style: TextStyle(fontSize: 11, color: Colors.grey)),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                        decoration: BoxDecoration(border: Border.all(color: Colors.grey), borderRadius: BorderRadius.circular(3)),
-                        child: const Text("Enter", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
-                      ),
-                      const Text(" Select Substitute   ", style: TextStyle(fontSize: 11, color: Colors.grey)),
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                        decoration: BoxDecoration(border: Border.all(color: Colors.grey), borderRadius: BorderRadius.circular(3)),
-                        child: const Text("Esc", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
-                      ),
-                      const Text(" Cancel", style: TextStyle(fontSize: 11, color: Colors.grey)),
-                    ],
+                  Expanded(
+                    child: Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 2,
+                      runSpacing: 4,
+                      children: [
+                        const Icon(Icons.keyboard_arrow_down, size: 16),
+                        const Icon(Icons.keyboard_arrow_up, size: 16),
+                        const Text(" Navigate   ", style: TextStyle(fontSize: 11, color: Colors.grey)),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                          decoration: BoxDecoration(border: Border.all(color: Colors.grey), borderRadius: BorderRadius.circular(3)),
+                          child: const Text("Enter", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                        ),
+                        const Text(" Select Substitute   ", style: TextStyle(fontSize: 11, color: Colors.grey)),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                          decoration: BoxDecoration(border: Border.all(color: Colors.grey), borderRadius: BorderRadius.circular(3)),
+                          child: const Text("Esc", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                        ),
+                        const Text(" Cancel", style: TextStyle(fontSize: 11, color: Colors.grey)),
+                      ],
+                    ),
                   ),
                   TextButton(
                     onPressed: () => Navigator.of(context).pop(null),

@@ -914,20 +914,23 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
           _reportTypeRadio(PurchaseReportType.supplierWise, "Supplier Wise"),
           _reportTypeRadio(PurchaseReportType.categoryWise, "Category Wise"),
           const Divider(height: 20),
-          CheckboxListTile(
-            value: _hideDeletedEntries,
-            onChanged: (v) {
-              _hideDeletedEntries = v ?? false;
-              _applyFilters();
-            },
-            title: const Text(
-              "Hide Deleted Entries",
-              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+          Material(
+            color: Colors.transparent,
+            child: CheckboxListTile(
+              value: _hideDeletedEntries,
+              onChanged: (v) {
+                _hideDeletedEntries = v ?? false;
+                _applyFilters();
+              },
+              title: const Text(
+                "Hide Deleted Entries",
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+              ),
+              controlAffinity: ListTileControlAffinity.leading,
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              visualDensity: VisualDensity.compact,
             ),
-            controlAffinity: ListTileControlAffinity.leading,
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            visualDensity: VisualDensity.compact,
           ),
           const Spacer(),
           Row(
@@ -975,7 +978,13 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(DateFormat('dd/MM/yyyy').format(date), style: const TextStyle(fontSize: 10)),
+                Expanded(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(DateFormat('dd/MM/yyyy').format(date), style: const TextStyle(fontSize: 10)),
+                  ),
+                ),
                 const Icon(Icons.arrow_drop_down, size: 14),
               ],
             ),
@@ -997,7 +1006,13 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
               value: type,
               visualDensity: VisualDensity.compact,
             ),
-            Text(label, style: const TextStyle(fontSize: 11)),
+            Expanded(
+              child: Text(
+                label,
+                style: const TextStyle(fontSize: 11),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           ],
         ),
       ),
@@ -1005,14 +1020,23 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   }
 
   Widget _sideActionBtn(String label, IconData icon, {required VoidCallback onPressed}) {
-    return OutlinedButton.icon(
+    return OutlinedButton(
       onPressed: onPressed,
-      icon: Icon(icon, size: 14),
-      label: Text(label, style: const TextStyle(fontSize: 10)),
       style: OutlinedButton.styleFrom(
-        padding: EdgeInsets.zero,
+        padding: const EdgeInsets.symmetric(horizontal: 4),
         backgroundColor: Colors.white,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      ),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13),
+            const SizedBox(width: 3),
+            Text(label, style: const TextStyle(fontSize: 10)),
+          ],
+        ),
       ),
     );
   }

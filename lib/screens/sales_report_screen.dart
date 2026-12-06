@@ -921,7 +921,7 @@ class _SalesReportScreenState extends State<SalesReportScreen> {
                     _search();
                   },
                   style: OutlinedButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
-                  child: const Text("This Month", style: TextStyle(fontSize: 9)),
+                  child: const FittedBox(fit: BoxFit.scaleDown, child: Text("This Month", style: TextStyle(fontSize: 9))),
                 ),
               ),
               const SizedBox(width: 4),
@@ -935,7 +935,7 @@ class _SalesReportScreenState extends State<SalesReportScreen> {
                     _search();
                   },
                   style: OutlinedButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
-                  child: const Text("FY", style: TextStyle(fontSize: 9)),
+                  child: const FittedBox(fit: BoxFit.scaleDown, child: Text("FY", style: TextStyle(fontSize: 9))),
                 ),
               ),
               const SizedBox(width: 4),
@@ -949,7 +949,7 @@ class _SalesReportScreenState extends State<SalesReportScreen> {
                     _search();
                   },
                   style: OutlinedButton.styleFrom(padding: EdgeInsets.zero, visualDensity: VisualDensity.compact),
-                  child: const Text("All Time", style: TextStyle(fontSize: 9)),
+                  child: const FittedBox(fit: BoxFit.scaleDown, child: Text("All Time", style: TextStyle(fontSize: 9))),
                 ),
               ),
             ],
@@ -1138,7 +1138,13 @@ class _SalesReportScreenState extends State<SalesReportScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(DateFormat('dd/MM/yyyy').format(date), style: const TextStyle(fontSize: 10)),
+                Expanded(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(DateFormat('dd/MM/yyyy').format(date), style: const TextStyle(fontSize: 10)),
+                  ),
+                ),
                 const Icon(Icons.arrow_drop_down, size: 14),
               ],
             ),

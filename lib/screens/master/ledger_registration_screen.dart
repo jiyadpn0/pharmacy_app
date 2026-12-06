@@ -463,7 +463,7 @@ class _LedgerRegistrationScreenState extends State<LedgerRegistrationScreen> {
           height: 35, color: const Color(0xFF4A4A4A),
           child: Row(
             children: [
-              const Expanded(child: _Hdr("NAME / ACCOUNT")),
+              const _Hdr("NAME / ACCOUNT"),
               if (_type == "Supplier") const _Hdr("GSTIN", width: 150),
               _Hdr(_type.toUpperCase() == "PATIENT" ? "VISITS" : "BALANCE", width: 100, align: TextAlign.right),
               const _Hdr("STATUS", width: 80, align: TextAlign.center),

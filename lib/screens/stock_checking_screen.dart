@@ -1011,166 +1011,165 @@ class _StockCheckingScreenState extends State<StockCheckingScreen> implements Un
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       color: Colors.white,
-      child: Row(
-        children: [
-          _buildHeaderIcon(Icons.inventory_rounded, "Stock Checking", Colors.indigo),
-          const SizedBox(width: 24),
-          const Text("AGENT:", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey)),
-          const SizedBox(width: 8),
-          Container(
-            padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(color: Colors.grey.shade100, borderRadius: BorderRadius.circular(8)),
-            child: Row(
-              children: [
-                ..._agentNames.asMap().entries.map((entry) {
-                  int idx = entry.key;
-                  String name = entry.value;
-                  bool isActive = _activeAgentIdx == idx;
-                  return GestureDetector(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: [
+            _buildHeaderIcon(Icons.inventory_rounded, "Stock Checking", Colors.indigo),
+            const SizedBox(width: 24),
+            const Text("AGENT:", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey)),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(color: Colors.grey.shade100, borderRadius: BorderRadius.circular(8)),
+              child: Row(
+                children: [
+                  ..._agentNames.asMap().entries.map((entry) {
+                    int idx = entry.key;
+                    String name = entry.value;
+                    bool isActive = _activeAgentIdx == idx;
+                    return GestureDetector(
+                      onTap: () {
+                        if (isActive) return;
+                        setState(() => _activeAgentIdx = idx);
+                        _scheduleRefresh(immediate: true);
+                      },
+                      onDoubleTap: () => _renameAgent(idx),
+                      onSecondaryTap: () => _removeAgent(idx),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: isActive ? Colors.indigo : Colors.transparent,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Row(
+                          children: [
+                            Text(name,
+                                style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: isActive ? Colors.white : Colors.grey)),
+                            if (isActive && _agentNames.length > 1) ...[
+                              const SizedBox(width: 8),
+                              GestureDetector(
+                                onTap: () => _removeAgent(idx),
+                                child: Icon(Icons.close, size: 12, color: isActive ? Colors.white70 : Colors.grey),
+                              ),
+                            ]
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+                  GestureDetector(
                     onTap: () {
-                      if (isActive) return;
-                      setState(() => _activeAgentIdx = idx);
+                      _addAgent();
                       _scheduleRefresh(immediate: true);
                     },
-                    onDoubleTap: () => _renameAgent(idx),
-                    onSecondaryTap: () => _removeAgent(idx),
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      child: const Icon(Icons.add, size: 14, color: Colors.grey),
+                    ),
+                  ),
+                  const VerticalDivider(width: 16, indent: 4, endIndent: 4),
+                  GestureDetector(
+                    onTap: _showAdminAdjustmentDialog,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                       decoration: BoxDecoration(
-                        color: isActive ? Colors.indigo : Colors.transparent,
+                          color: Colors.red.shade50, borderRadius: BorderRadius.circular(6), border: Border.all(color: Colors.red.shade100)),
+                      child: Row(
+                        children: [
+                          Icon(Icons.admin_panel_settings_rounded, size: 12, color: Colors.red.shade900),
+                          const SizedBox(width: 6),
+                          Text("ADJUSTMENT (ADMIN)",
+                              style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.red.shade900)),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  GestureDetector(
+                    onTap: () {
+                      setState(() {
+                        _isAuditScannerActive = !_isAuditScannerActive;
+                      });
+                      if (_isAuditScannerActive) {
+                        _auditFocusNode.requestFocus();
+                      }
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: _isAuditScannerActive ? Colors.green.shade600 : Colors.grey.shade200,
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Row(
                         children: [
-                          Text(name,
-                              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: isActive ? Colors.white : Colors.grey)),
-                          if (isActive && _agentNames.length > 1) ...[
-                            const SizedBox(width: 8),
-                            GestureDetector(
-                              onTap: () => _removeAgent(idx),
-                              child: Icon(Icons.close, size: 12, color: isActive ? Colors.white70 : Colors.grey),
+                          Icon(Icons.qr_code_scanner, size: 12, color: _isAuditScannerActive ? Colors.white : Colors.black87),
+                          const SizedBox(width: 6),
+                          Text(
+                            _isAuditScannerActive ? "AUDIT SCANNER ON" : "AUDIT SCANNER OFF",
+                            style: TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.bold,
+                              color: _isAuditScannerActive ? Colors.white : Colors.black87,
                             ),
-                          ]
-                        ],
-                      ),
-                    ),
-                  );
-                }),
-                GestureDetector(
-                  onTap: () {
-                    _addAgent();
-                    _scheduleRefresh(immediate: true);
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                    child: const Icon(Icons.add, size: 14, color: Colors.grey),
-                  ),
-                ),
-                const VerticalDivider(width: 16, indent: 4, endIndent: 4),
-                GestureDetector(
-                  onTap: _showAdminAdjustmentDialog,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                        color: Colors.red.shade50, borderRadius: BorderRadius.circular(6), border: Border.all(color: Colors.red.shade100)),
-                    child: Row(
-                      children: [
-                        Icon(Icons.admin_panel_settings_rounded, size: 12, color: Colors.red.shade900),
-                        const SizedBox(width: 6),
-                        Text("ADJUSTMENT (ADMIN)",
-                            style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.red.shade900)),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () {
-                    setState(() {
-                      _isAuditScannerActive = !_isAuditScannerActive;
-                    });
-                    if (_isAuditScannerActive) {
-                      _auditFocusNode.requestFocus();
-                    }
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: _isAuditScannerActive ? Colors.green.shade600 : Colors.grey.shade200,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(Icons.qr_code_scanner, size: 12, color: _isAuditScannerActive ? Colors.white : Colors.black87),
-                        const SizedBox(width: 6),
-                        Text(
-                          _isAuditScannerActive ? "AUDIT SCANNER ON" : "AUDIT SCANNER OFF",
-                          style: TextStyle(
-                            fontSize: 9,
-                            fontWeight: FontWeight.bold,
-                            color: _isAuditScannerActive ? Colors.white : Colors.black87,
                           ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 12),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            decoration: BoxDecoration(color: Colors.grey.shade50, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade200)),
-            child: Row(
-              children: [
-                Checkbox(
-                  value: _enableExpiryFilter,
-                  onChanged: (v) {
-                    setState(() => _enableExpiryFilter = v!);
-                    _scheduleRefresh(immediate: true);
-                  },
-                  visualDensity: VisualDensity.compact,
-                ),
-                const Text("Expiry", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
-                if (_enableExpiryFilter) ...[
-                  const SizedBox(width: 8),
-                  GestureDetector(
-                    onTap: () async {
-                      final d = await showAppDatePicker(
-                        context: context,
-                        initialDate: _expiryLimit ?? DateTime.now().add(const Duration(days: 90)),
-                        firstDate: DateTime.now().subtract(const Duration(days: 365)),
-                        lastDate: DateTime.now().add(const Duration(days: 3650)),
-                      );
-                      if (d != null) {
-                        setState(() => _expiryLimit = d);
-                        _scheduleRefresh(immediate: true);
-                      }
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                          color: Colors.white, border: Border.all(color: Colors.blue.shade200), borderRadius: BorderRadius.circular(4)),
-                      child: Text(
-                        _expiryLimit == null ? "Till Date" : DateFormat('MM/yy').format(_expiryLimit!),
-                        style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.blue),
+                        ],
                       ),
                     ),
                   ),
                 ],
-              ],
+              ),
             ),
-          ),
-          const SizedBox(width: 10),
-          if (_viewMode == StockViewMode.twoSide) ...[
-            const SizedBox(width: 8),
+            const SizedBox(width: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              decoration: BoxDecoration(color: Colors.grey.shade50, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade200)),
+              child: Row(
+                children: [
+                  Checkbox(
+                    value: _enableExpiryFilter,
+                    onChanged: (v) {
+                      setState(() => _enableExpiryFilter = v!);
+                      _scheduleRefresh(immediate: true);
+                    },
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  const Text("Expiry", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                  if (_enableExpiryFilter) ...[
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      onTap: () async {
+                        final d = await showAppDatePicker(
+                          context: context,
+                          initialDate: _expiryLimit ?? DateTime.now().add(const Duration(days: 90)),
+                          firstDate: DateTime.now().subtract(const Duration(days: 365)),
+                          lastDate: DateTime.now().add(const Duration(days: 3650)),
+                        );
+                        if (d != null) {
+                          setState(() => _expiryLimit = d);
+                          _scheduleRefresh(immediate: true);
+                        }
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                            color: Colors.white, border: Border.all(color: Colors.blue.shade200), borderRadius: BorderRadius.circular(4)),
+                        child: Text(
+                          _expiryLimit == null ? "Till Date" : DateFormat('MM/yy').format(_expiryLimit!),
+                          style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.blue),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 24),
+            _buildViewModeToggle(),
+            const SizedBox(width: 10),
+            _buildModeToggle(),
           ],
-          const Spacer(),
-          _buildViewModeToggle(),
-          const SizedBox(width: 10),
-          _buildModeToggle(),
-        ],
+        ),
       ),
     );
   }

@@ -258,12 +258,15 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
                                   size: 22,
                                 ),
                                 const SizedBox(width: 8),
-                                Text(
-                                  _editingStaff != null ? "EDIT STAFF MEMBER" : "REGISTER NEW STAFF",
-                                  style: TextStyle(
-                                    color: c.primaryText,
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.bold,
+                                Expanded(
+                                  child: Text(
+                                    _editingStaff != null ? "EDIT STAFF MEMBER" : "REGISTER NEW STAFF",
+                                    style: TextStyle(
+                                      color: c.primaryText,
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                    overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
                               ],
@@ -361,27 +364,33 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
                               child: Row(
                                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
-                                  Row(
-                                    children: [
-                                      Icon(
-                                        _isActive ? Icons.check_circle_rounded : Icons.pause_circle_filled_rounded,
-                                        color: _isActive ? Colors.green : Colors.orange,
-                                        size: 18,
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Text(
-                                        _isActive ? "Status: ACTIVE" : "Status: INACTIVE",
-                                        style: TextStyle(
-                                          color: _isActive ? Colors.green.shade700 : Colors.orange.shade700,
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.bold,
+                                  Expanded(
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          _isActive ? Icons.check_circle_rounded : Icons.pause_circle_filled_rounded,
+                                          color: _isActive ? Colors.green : Colors.orange,
+                                          size: 18,
                                         ),
-                                      ),
-                                    ],
+                                        const SizedBox(width: 8),
+                                        Flexible(
+                                          child: Text(
+                                            _isActive ? "Status: ACTIVE" : "Status: INACTIVE",
+                                            style: TextStyle(
+                                              color: _isActive ? Colors.green.shade700 : Colors.orange.shade700,
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
                                   Switch(
                                     value: _isActive,
                                     activeThumbColor: Colors.green,
+                                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                                     onChanged: (val) => setState(() => _isActive = val),
                                   ),
                                 ],
@@ -453,7 +462,7 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
                               Expanded(flex: 2, child: Text("ROLE", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
                               Expanded(flex: 2, child: Text("PHONE", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
                               SizedBox(width: 100, child: Text("STATUS", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
-                              SizedBox(width: 130, child: Text("ACTIONS", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
+                              SizedBox(width: 145, child: Text("ACTIONS", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12))),
                             ],
                           ),
                         ),
@@ -581,7 +590,7 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
                                                 onTap: () => _toggleStatus(staff),
                                                 borderRadius: BorderRadius.circular(12),
                                                 child: Container(
-                                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
                                                   decoration: BoxDecoration(
                                                     color: staff.isActive
                                                         ? Colors.green.withValues(alpha: 0.15)
@@ -602,13 +611,18 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
                                                           color: staff.isActive ? Colors.green : Colors.grey,
                                                         ),
                                                       ),
-                                                      const SizedBox(width: 6),
-                                                      Text(
-                                                        staff.isActive ? "ACTIVE" : "INACTIVE",
-                                                        style: TextStyle(
-                                                          color: staff.isActive ? Colors.green.shade700 : Colors.grey.shade600,
-                                                          fontSize: 10,
-                                                          fontWeight: FontWeight.bold,
+                                                      const SizedBox(width: 4),
+                                                      Flexible(
+                                                        child: FittedBox(
+                                                          fit: BoxFit.scaleDown,
+                                                          child: Text(
+                                                            staff.isActive ? "ACTIVE" : "INACTIVE",
+                                                            style: TextStyle(
+                                                              color: staff.isActive ? Colors.green.shade700 : Colors.grey.shade600,
+                                                              fontSize: 10,
+                                                              fontWeight: FontWeight.bold,
+                                                            ),
+                                                          ),
                                                         ),
                                                       ),
                                                     ],
@@ -619,7 +633,7 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
 
                                             // ACTIONS
                                             SizedBox(
-                                              width: 130,
+                                              width: 145,
                                               child: Row(
                                                 children: [
                                                   Tooltip(
@@ -632,16 +646,28 @@ class _StaffRegistrationScreenState extends State<StaffRegistrationScreen> {
                                                     ),
                                                   ),
                                                   IconButton(
+                                                    style: IconButton.styleFrom(
+                                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                                      padding: EdgeInsets.zero,
+                                                      minimumSize: const Size(28, 28),
+                                                    ),
+                                                    padding: EdgeInsets.zero,
                                                     icon: const Icon(Icons.edit_outlined, size: 18, color: Colors.blue),
                                                     onPressed: () => _edit(staff),
                                                     tooltip: "Edit Staff",
-                                                    constraints: const BoxConstraints(maxHeight: 32, maxWidth: 32),
+                                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28, maxHeight: 32, maxWidth: 32),
                                                   ),
                                                   IconButton(
+                                                    style: IconButton.styleFrom(
+                                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                                      padding: EdgeInsets.zero,
+                                                      minimumSize: const Size(28, 28),
+                                                    ),
+                                                    padding: EdgeInsets.zero,
                                                     icon: const Icon(Icons.delete_outline_rounded, size: 18, color: Colors.red),
                                                     onPressed: () => _delete(staff),
                                                     tooltip: "Delete Staff",
-                                                    constraints: const BoxConstraints(maxHeight: 32, maxWidth: 32),
+                                                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28, maxHeight: 32, maxWidth: 32),
                                                   ),
                                                 ],
                                               ),

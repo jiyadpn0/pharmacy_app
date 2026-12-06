@@ -150,9 +150,11 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
   }
 
   Future<void> _fetchAndRankData() async {
+    if (!mounted) return;
     setState(() => _isLoading = true);
     final p = Provider.of<PharmacyProvider>(context, listen: false);
     final data = await p.getProductMovementAnalysis();
+    if (!mounted) return;
 
     List<AdvancedProductMovement> rawData = data.map((m) => AdvancedProductMovement(
       productName: m['productName'] ?? "Unknown",
@@ -180,6 +182,7 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
       rawData[i].rank = i + 1;
     }
 
+    if (!mounted) return;
     setState(() {
       _fullList = rawData;
       _isLoading = false;
@@ -243,15 +246,35 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
         children: [
           const Icon(Icons.psychology_outlined, color: Colors.blue, size: 28),
           const SizedBox(width: 12),
-          const Text("SMART PROCUREMENT ENGINE", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18, letterSpacing: 0.5)),
-          const Spacer(),
-          _actionBtn(Icons.refresh, "Recalculate", Colors.blueGrey, () => _fetchAndRankData()),
-          const SizedBox(width: 8),
-          _actionBtn(Icons.save_rounded, "SAVE ORDER CONFIRMATION", const Color(0xFF1E3A8A), () => _saveToOrderConfirmation()),
-          const SizedBox(width: 8),
-          _actionBtn(Icons.picture_as_pdf, "GENERATE POs", Colors.red, () => _generateAllPDFs()),
-          const SizedBox(width: 8),
-          _actionBtn(Icons.send_rounded, "DISPATCH TO WHATSAPP", Colors.green, () => _dispatchToWhatsApp()),
+          const Flexible(
+            child: Text(
+              "SMART PROCUREMENT ENGINE",
+              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 18, letterSpacing: 0.5),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 16),
+          Expanded(
+            flex: 2,
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _actionBtn(Icons.refresh, "Recalculate", Colors.blueGrey, () => _fetchAndRankData()),
+                    const SizedBox(width: 8),
+                    _actionBtn(Icons.save_rounded, "SAVE ORDER CONFIRMATION", const Color(0xFF1E3A8A), () => _saveToOrderConfirmation()),
+                    const SizedBox(width: 8),
+                    _actionBtn(Icons.picture_as_pdf, "GENERATE POs", Colors.red, () => _generateAllPDFs()),
+                    const SizedBox(width: 8),
+                    _actionBtn(Icons.send_rounded, "DISPATCH TO WHATSAPP", Colors.green, () => _dispatchToWhatsApp()),
+                  ],
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -315,7 +338,7 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
         ],
       ),
     );
-    if (confirmSave != true) return;
+    if (confirmSave != true || !mounted) return;
 
     final now = DateTime.now();
     int count = 0;
@@ -523,10 +546,26 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
             decoration: BoxDecoration(color: Colors.blue, borderRadius: BorderRadius.circular(20)),
             child: Text("$toOrder Items", style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold)),
           ),
-          const Spacer(),
-          const Icon(Icons.info_outline, color: Colors.white54, size: 14),
-          const SizedBox(width: 8),
-          const Text("Quantities rounded up to nearest Pack Size (Strip/Box)", style: TextStyle(color: Colors.white54, fontSize: 11)),
+          const SizedBox(width: 12),
+          const Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.info_outline, color: Colors.white54, size: 14),
+                  SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      "Quantities rounded up to nearest Pack Size (Strip/Box)",
+                      style: TextStyle(color: Colors.white54, fontSize: 11),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );

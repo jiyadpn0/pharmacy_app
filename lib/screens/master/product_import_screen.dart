@@ -27,7 +27,7 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
   int _activeOption = 0; // 0: Master, 1: Inventory, 2: Clean Junk, 3: Wipe Names, 4: Wipe Inventory
   Map<String, dynamic>? _result;
 
-  final List<FocusNode> _focusNodes = List.generate(5, (_) => FocusNode());
+  final List<FocusNode> _focusNodes = List.generate(6, (_) => FocusNode());
   final FocusNode _keyboardFocusNode = FocusNode();
 
   @override
@@ -357,7 +357,7 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
       onKeyEvent: (event) {
         if (event is KeyDownEvent) {
           int current = -1;
-          for (int i = 0; i < 5; i++) { if (_focusNodes[i].hasFocus) current = i; }
+          for (int i = 0; i < 6; i++) { if (_focusNodes[i].hasFocus) current = i; }
 
           if (event.logicalKey == LogicalKeyboardKey.escape) {
             Provider.of<PharmacyProvider>(context, listen: false).cancelImport();
@@ -368,9 +368,9 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
           }
 
           if (event.logicalKey == LogicalKeyboardKey.arrowDown || event.logicalKey == LogicalKeyboardKey.arrowRight) {
-            if (current != -1) _focusNodes[(current + 1) % 5].requestFocus();
+            if (current != -1) _focusNodes[(current + 1) % 6].requestFocus();
           } else if (event.logicalKey == LogicalKeyboardKey.arrowUp || event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-            if (current != -1) _focusNodes[(current - 1 + 5) % 5].requestFocus();
+            if (current != -1) _focusNodes[(current - 1 + 6) % 6].requestFocus();
           }
         }
       },
@@ -576,7 +576,14 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
                         children: [
                           Row(
                             children: [
-                              Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                              Expanded(
+                                child: Text(
+                                  title,
+                                  style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
                               if (index < 2) ...[
                                 const SizedBox(width: 8),
                                 InkWell(
@@ -593,7 +600,12 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
                             ],
                           ),
                           const SizedBox(height: 5),
-                          Text(desc, style: TextStyle(fontSize: 13, color: Colors.grey.shade600)),
+                          Text(
+                            desc,
+                            style: TextStyle(fontSize: 13, color: Colors.grey.shade600),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                           if (hasFocus)
                             Padding(
                               padding: const EdgeInsets.only(top: 8.0),

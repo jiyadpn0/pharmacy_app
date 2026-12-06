@@ -364,9 +364,12 @@ class _WatchdogPanelDialogState extends State<WatchdogPanelDialog> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        "${filteredLogs.length} event${filteredLogs.length > 1 ? 's' : ''} shown (Newest on top)",
-                        style: const TextStyle(fontSize: 11, color: Colors.grey, fontWeight: FontWeight.bold),
+                      Expanded(
+                        child: Text(
+                          "${filteredLogs.length} event${filteredLogs.length != 1 ? 's' : ''} shown (Newest on top)",
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11, color: Colors.grey, fontWeight: FontWeight.bold),
+                        ),
                       ),
                       TextButton.icon(
                         onPressed: watchdogLogs.isNotEmpty

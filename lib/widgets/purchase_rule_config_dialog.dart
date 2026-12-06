@@ -159,20 +159,24 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    "Color Validation Rules Manager",
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    "Configure automatic text & box background highlight rules per entry type.",
-                    style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
-                  ),
-                ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      "Color Validation Rules Manager",
+                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      "Configure automatic text & box background highlight rules per entry type.",
+                      style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                    ),
+                  ],
+                ),
               ),
+              const SizedBox(width: 12),
               OutlinedButton.icon(
                 onPressed: () {
                   provider.resetValidationRulesToDefaults(_selectedEntryType);
@@ -382,6 +386,7 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                     value: rule.enabled,
                     activeThumbColor: Colors.teal,
                     activeTrackColor: Colors.teal.shade100,
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     onChanged: (val) {
                       rule.enabled = val;
                       provider.updateValidationRule(rule);
@@ -395,6 +400,7 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                   flex: 3,
                   child: DropdownButtonFormField<String>(
                     isDense: true,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: "Target Column",
                       isDense: true,
@@ -402,7 +408,7 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                       contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                     ),
                     initialValue: fieldOpts.contains(rule.fieldA) ? rule.fieldA : fieldOpts.first,
-                    items: fieldOpts.map((f) => DropdownMenuItem(value: f, child: Text(f, style: const TextStyle(fontSize: 12)))).toList(),
+                    items: fieldOpts.map((f) => DropdownMenuItem(value: f, child: Text(f, style: const TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis))).toList(),
                     onChanged: (val) {
                       if (val != null) {
                         rule.fieldA = val;
@@ -418,6 +424,7 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                   width: 70,
                   child: DropdownButtonFormField<String>(
                     isDense: true,
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       labelText: "Op",
                       isDense: true,
@@ -444,7 +451,9 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       // Mode Selector ABOVE the field
-                      Row(
+                      Wrap(
+                        spacing: 4,
+                        runSpacing: 2,
                         children: [
                           InkWell(
                             onTap: () {
@@ -464,7 +473,6 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                               ),
                             ),
                           ),
-                          const SizedBox(width: 4),
                           InkWell(
                             onTap: () {
                               rule.isFieldBHeading = false;
@@ -491,13 +499,14 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                       rule.isFieldBHeading
                           ? DropdownButtonFormField<String>(
                               isDense: true,
+                              isExpanded: true,
                               decoration: const InputDecoration(
                                 isDense: true,
                                 border: OutlineInputBorder(),
                                 contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                               ),
                               initialValue: compareOpts.contains(rule.fieldB) ? rule.fieldB : compareOpts.first,
-                              items: compareOpts.map((f) => DropdownMenuItem(value: f, child: Text(f, style: const TextStyle(fontSize: 12)))).toList(),
+                              items: compareOpts.map((f) => DropdownMenuItem(value: f, child: Text(f, style: const TextStyle(fontSize: 12), overflow: TextOverflow.ellipsis))).toList(),
                               onChanged: (val) {
                                 if (val != null) {
                                   rule.fieldB = val;
@@ -626,6 +635,9 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                 Tooltip(
                   message: "Delete Validation Rule",
                   child: IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                    visualDensity: VisualDensity.compact,
                     icon: Icon(Icons.delete_outline, color: Colors.red.shade700, size: 20),
                     onPressed: () => _confirmDeleteRule(context, provider, rule),
                   ),

@@ -144,8 +144,14 @@ class _StockEnquiriesScreenState extends State<StockEnquiriesScreen> {
                   children: [
                     const Icon(Icons.analytics_rounded, color: Colors.blue, size: 22),
                     const SizedBox(width: 8),
-                    const Text("Stock Enquiries & Lost Demand Analysis", style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.black87)),
-                    const Spacer(),
+                    const Expanded(
+                      child: Text(
+                        "Stock Enquiries & Lost Demand Analysis",
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.black87),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     
                     // PRESET PILLS
                     _presetChip("Today"),
@@ -247,7 +253,7 @@ class _StockEnquiriesScreenState extends State<StockEnquiriesScreen> {
                 const SizedBox(width: 12),
                 _metricCard("TOTAL SHORT QTY", totalShortQty.toString(), Icons.inventory_2_outlined, Colors.orange.shade800),
                 const SizedBox(width: 12),
-                Expanded(child: _metricCard("TOP DEMANDED OUT-OF-STOCK", topDemanded, Icons.star_rounded, Colors.green.shade800)),
+                _metricCard("TOP DEMANDED OUT-OF-STOCK", topDemanded, Icons.star_rounded, Colors.green.shade800),
               ],
             ),
           ),
@@ -514,7 +520,7 @@ class _StockEnquiriesScreenState extends State<StockEnquiriesScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text(title, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.black54)),
+                  Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.black54)),
                   const SizedBox(height: 2),
                   Text(value, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: color)),
                 ],

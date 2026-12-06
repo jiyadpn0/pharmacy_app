@@ -131,9 +131,13 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
                     children: [
                       Row(
                         children: [
-                          const Text(
-                            'Owner Mobile Pulse & Cloud Financial Snapshot',
-                            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                          const Flexible(
+                            child: Text(
+                              'Owner Mobile Pulse & Cloud Financial Snapshot',
+                              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                           const SizedBox(width: 10),
                           Container(
@@ -214,12 +218,18 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
                     }
                   },
                 ),
-                const Spacer(),
-                if (_statusMessage != null)
-                  Text(
-                    _statusMessage!,
-                    style: TextStyle(fontSize: 11, color: Colors.grey.shade700, fontStyle: FontStyle.italic),
-                  ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _statusMessage != null
+                      ? Text(
+                          _statusMessage!,
+                          textAlign: TextAlign.right,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: Colors.grey.shade700, fontStyle: FontStyle.italic),
+                        )
+                      : const SizedBox.shrink(),
+                ),
                 const SizedBox(width: 12),
                 ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(
@@ -302,11 +312,14 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
                                     children: [
                                       const Icon(Icons.inventory_2, color: Colors.teal, size: 20),
                                       const SizedBox(width: 8),
-                                      const Text(
-                                        'Inventory Capital Valuation & Stock Pulse',
-                                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                      const Expanded(
+                                        child: Text(
+                                          'Inventory Capital Valuation & Stock Pulse',
+                                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
                                       ),
-                                      const Spacer(),
+                                      const SizedBox(width: 8),
                                       Text(
                                         '$activeBatches Active Batches In Stock',
                                         style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
@@ -369,7 +382,13 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
                                           children: [
                                             Icon(Icons.point_of_sale, size: 18, color: Colors.blueGrey),
                                             SizedBox(width: 8),
-                                            Text('Counter Sales Breakdown', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                                            Expanded(
+                                              child: Text(
+                                                'Counter Sales Breakdown',
+                                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
                                           ],
                                         ),
                                         const Divider(height: 16),
@@ -401,10 +420,14 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
                                                     child: Text(termId, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
                                                   ),
                                                   const SizedBox(width: 8),
-                                                  Text(staff, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500)),
-                                                  const SizedBox(width: 6),
-                                                  Text('($tInvoices bills)', style: TextStyle(fontSize: 11, color: Colors.grey.shade600)),
-                                                  const Spacer(),
+                                                  Expanded(
+                                                    child: Text(
+                                                      '$staff ($tInvoices bills)',
+                                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                                                      overflow: TextOverflow.ellipsis,
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 8),
                                                   Text('Cash: ₹${tCash.toStringAsFixed(0)}', style: TextStyle(fontSize: 11, color: Colors.green.shade700)),
                                                   const SizedBox(width: 8),
                                                   Text('Online: ₹${tDigital.toStringAsFixed(0)}', style: TextStyle(fontSize: 11, color: Colors.purple.shade700)),
@@ -436,7 +459,13 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
                                           children: [
                                             Icon(Icons.warning_amber_rounded, size: 18, color: Colors.deepOrange),
                                             SizedBox(width: 8),
-                                            Text('Critical Stock Alerts', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                                            Expanded(
+                                              child: Text(
+                                                'Critical Stock Alerts',
+                                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
                                           ],
                                         ),
                                         const Divider(height: 16),
@@ -500,11 +529,21 @@ class _PulseCard extends StatelessWidget {
             children: [
               Icon(icon, color: color, size: 20),
               const SizedBox(width: 6),
-              Text(title, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: color)),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: color),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 8),
-          Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: color)),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: color)),
+          ),
           const SizedBox(height: 4),
           Text(subtitle, style: TextStyle(fontSize: 10, color: Colors.grey.shade700)),
         ],
@@ -540,7 +579,11 @@ class _ValuationPill extends StatelessWidget {
         children: [
           Text(label, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: color)),
           const SizedBox(height: 4),
-          Text(value, style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(value, style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: color)),
+          ),
           const SizedBox(height: 2),
           Text(description, style: TextStyle(fontSize: 10, color: Colors.grey.shade600)),
         ],
@@ -565,7 +608,14 @@ class _AlertRow extends StatelessWidget {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(label, style: const TextStyle(fontSize: 12)),
+        Expanded(
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 12),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        const SizedBox(width: 8),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           decoration: BoxDecoration(

@@ -331,7 +331,7 @@ class _ExpiryCheckScreenState extends State<ExpiryCheckScreen> {
       onTap: onTap,
       borderRadius: BorderRadius.circular(8),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
         decoration: BoxDecoration(
           color: Colors.white,
           border: Border.all(color: Colors.grey.shade300),
@@ -345,12 +345,16 @@ class _ExpiryCheckScreenState extends State<ExpiryCheckScreen> {
             Row(
               children: [
                 Expanded(
-                  child: Text(
-                    AppFormatters.formatDate(date),
-                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppColors.primary),
-                    overflow: TextOverflow.ellipsis,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      AppFormatters.formatDate(date),
+                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: AppColors.primary),
+                    ),
                   ),
                 ),
+                const SizedBox(width: 4),
                 const Icon(Icons.calendar_today_rounded, size: 12, color: AppColors.secondary),
               ],
             ),
@@ -494,7 +498,13 @@ class _ExpiryCheckScreenState extends State<ExpiryCheckScreen> {
           children: [
             Icon(isSelected ? Icons.radio_button_checked_rounded : Icons.radio_button_off_rounded, size: 16, color: isSelected ? AppColors.secondary : Colors.grey),
             const SizedBox(width: 12),
-            Text("Within $months Months", style: TextStyle(fontSize: 13, fontWeight: isSelected ? FontWeight.w800 : FontWeight.w500, color: isSelected ? AppColors.primary : Colors.blueGrey)),
+            Expanded(
+              child: Text(
+                "Within $months Months",
+                style: TextStyle(fontSize: 13, fontWeight: isSelected ? FontWeight.w800 : FontWeight.w500, color: isSelected ? AppColors.primary : Colors.blueGrey),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
           ],
         ),
       ),
@@ -627,7 +637,7 @@ class _ExpiryCheckScreenState extends State<ExpiryCheckScreen> {
       borderRadius: BorderRadius.circular(10),
       child: Container(
         width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 12),
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
         decoration: BoxDecoration(
           color: color,
           borderRadius: BorderRadius.circular(10),
@@ -637,9 +647,14 @@ class _ExpiryCheckScreenState extends State<ExpiryCheckScreen> {
           children: [
             Icon(icon, color: Colors.white, size: 18),
             const SizedBox(width: 8),
-            Text(
-              title,
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  title,
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
+                ),
+              ),
             ),
           ],
         ),

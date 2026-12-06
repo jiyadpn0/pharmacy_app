@@ -12596,7 +12596,7 @@ class PharmacyProvider extends ChangeNotifier {
         where: "date >= ? AND date <= ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0",
         whereArgs: [fromBound, toBound, _selectedFinancialYear],
         orderBy: 'date DESC',
-        limit: limit,
+        limit: limit ?? (offset != null ? -1 : null),
         offset: offset
     );
 
@@ -12659,7 +12659,7 @@ class PharmacyProvider extends ChangeNotifier {
         where: "date >= ? AND date <= ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0",
         whereArgs: [fromBound, toBound, _selectedFinancialYear],
         orderBy: 'date DESC',
-        limit: limit,
+        limit: limit ?? (offset != null ? -1 : null),
         offset: offset
     );
 
@@ -12746,7 +12746,7 @@ class PharmacyProvider extends ChangeNotifier {
         where: "date >= ? AND date <= ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0",
         whereArgs: [fromBound, toBound, _selectedFinancialYear],
         orderBy: 'date DESC',
-        limit: limit,
+        limit: limit ?? (offset != null ? -1 : null),
         offset: offset
     );
 
@@ -12829,7 +12829,7 @@ class PharmacyProvider extends ChangeNotifier {
         $deletedClause
         AND (date >= ? AND date <= ?)
       ORDER BY date DESC, entry_no DESC
-      ${limit != null ? 'LIMIT $limit' : ''}
+      ${limit != null ? 'LIMIT $limit' : (offset != null ? 'LIMIT -1' : '')}
       ${offset != null ? 'OFFSET $offset' : ''}
     ''', [fromBound, toBound]);
 
@@ -18783,13 +18783,13 @@ class PharmacyProvider extends ChangeNotifier {
   Future<List<String>> getWholesalersSortedByBillCount() async {
     final db = await DbHelper.instance.database;
     final res = await db.rawQuery('''
-      SELECT supplier, COUNT(*) as bill_count
+      SELECT supplier_name, COUNT(*) as bill_count
       FROM purchase_entries
-      WHERE supplier IS NOT NULL AND TRIM(supplier) != ''
-      GROUP BY supplier
+      WHERE supplier_name IS NOT NULL AND TRIM(supplier_name) != ''
+      GROUP BY supplier_name
       ORDER BY bill_count DESC
     ''');
-    return res.map((r) => r['supplier']?.toString() ?? '').where((s) => s.isNotEmpty).toList();
+    return res.map((r) => r['supplier_name']?.toString() ?? '').where((s) => s.isNotEmpty).toList();
   }
 }
 

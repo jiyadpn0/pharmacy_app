@@ -15,6 +15,7 @@ class PaginatedInventoryNotifier extends ChangeNotifier {
   final bool _isMasterList;
   PharmacyProvider? _pharmacyProvider;
   int _lastStockVersion = -1;
+  bool _disposed = false;
 
   List<Product> get items => _items;
   bool get isLoading => _isLoading;
@@ -55,7 +56,7 @@ class PaginatedInventoryNotifier extends ChangeNotifier {
   }
 
   Future<void> fetchNextPage() async {
-    if (_isLoading || !_hasMore) return;
+    if (_disposed || _isLoading || !_hasMore) return;
     _isLoading = true;
     notifyListeners();
 
@@ -77,6 +78,7 @@ class PaginatedInventoryNotifier extends ChangeNotifier {
           pharmacyProvider: _pharmacyProvider,
         );
       }
+      if (_disposed) return;
 
       if (newBatch.length < _pageSize) {
         _hasMore = false;
@@ -88,22 +90,35 @@ class PaginatedInventoryNotifier extends ChangeNotifier {
       debugPrint("Error fetching next page: $e");
     } finally {
       _isLoading = false;
-      notifyListeners();
+      if (!_disposed) {
+        notifyListeners();
+      }
     }
   }
 
   Future<void> refresh() async {
+    if (_disposed) return;
     await loadInitial(_currentQuery, filterMode: _filterMode);
   }
 
   void onSearchChanged(String query, {String? filterMode}) {
     _debouncer.run(() {
-      loadInitial(query, filterMode: filterMode);
+      if (!_disposed) {
+        loadInitial(query, filterMode: filterMode);
+      }
     });
   }
 
   @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
+
+  @override
   void dispose() {
+    _disposed = true;
     _debouncer.dispose();
     super.dispose();
   }

@@ -554,7 +554,13 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(DateFormat('dd/MM/yyyy').format(date), style: const TextStyle(fontSize: 10)),
+                Expanded(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(DateFormat('dd/MM/yyyy').format(date), style: const TextStyle(fontSize: 10)),
+                  ),
+                ),
                 const Icon(Icons.arrow_drop_down, size: 14),
               ],
             ),

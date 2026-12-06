@@ -1977,15 +1977,19 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
       height: 52,
       padding: const EdgeInsets.symmetric(horizontal: 16),
       decoration: const BoxDecoration(color: Colors.white, border: Border(bottom: BorderSide(color: Colors.grey, width: 0.2))),
-      child: Stack(
-        alignment: Alignment.center,
+      child: Row(
         children: [
-          Align(
-            alignment: Alignment.centerLeft,
+          Flexible(
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Text("PURCHASE RETURN ENTRY", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Colors.black87)),
+                const Flexible(
+                  child: Text(
+                    "PURCHASE RETURN ENTRY",
+                    style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Colors.black87),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
                 if (_isDeleted) ...[
                   const SizedBox(width: 8),
                   DeletedEntryStyle.deletedBadge(compact: false),
@@ -2000,63 +2004,72 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
               ],
             ),
           ),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              _topActionBtn(Icons.add_box_rounded, "New (F2)", Colors.blue, onTap: _resetPage),
-              _topActionBtn(
-                Icons.check_circle_rounded,
-                "Save (F6)",
-                canSave ? Colors.green : Colors.grey.shade400,
-                enabled: canSave,
-                onTap: () async {
-                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
-                  if (canSave) {
-                    _saveReturn(isEdit: false);
-                  } else if (_isExistingEntry && mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text("Save is for NEW entries only. Use Edit to modify an existing return.")),
-                    );
-                  }
-                },
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 2,
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _topActionBtn(Icons.add_box_rounded, "New (F2)", Colors.blue, onTap: _resetPage),
+                    _topActionBtn(
+                      Icons.check_circle_rounded,
+                      "Save (F6)",
+                      canSave ? Colors.green : Colors.grey.shade400,
+                      enabled: canSave,
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (canSave) {
+                          _saveReturn(isEdit: false);
+                        } else if (_isExistingEntry && mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text("Save is for NEW entries only. Use Edit to modify an existing return.")),
+                          );
+                        }
+                      },
+                    ),
+                    _topActionBtn(
+                      Icons.edit_document,
+                      _isDeleted ? "Edit & Restore (No PIN)" : "Edit",
+                      canEdit ? (_isDeleted ? Colors.deepOrange : Colors.orange) : Colors.grey.shade400,
+                      enabled: canEdit,
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (canEdit) {
+                          _saveReturn(isEdit: true);
+                        } else if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text("Open an existing Purchase Return to edit.")),
+                          );
+                        }
+                      },
+                    ),
+                    _topActionBtn(
+                      Icons.delete_forever_rounded,
+                      "Delete",
+                      canDelete ? const Color(0xFFD32F2F) : Colors.grey.shade400,
+                      enabled: canDelete,
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (canDelete) _showDeleteConfirm();
+                      },
+                    ),
+                    _topActionBtn(Icons.search_rounded, "Find (F3)", const Color(0xFF3F51B5), onTap: _showFindDialog),
+                    _topActionBtn(
+                      Icons.print_rounded,
+                      "Print",
+                      canPrint ? Colors.blueGrey : Colors.grey.shade400,
+                      enabled: canPrint,
+                      onTap: canPrint ? _exportToPdf : null,
+                    ),
+                    _topActionBtn(Icons.file_download_outlined, "Export", Colors.green.shade800, onTap: _exportToExcel),
+                  ],
+                ),
               ),
-              _topActionBtn(
-                Icons.edit_document,
-                _isDeleted ? "Edit & Restore (No PIN)" : "Edit",
-                canEdit ? (_isDeleted ? Colors.deepOrange : Colors.orange) : Colors.grey.shade400,
-                enabled: canEdit,
-                onTap: () async {
-                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
-                  if (canEdit) {
-                    _saveReturn(isEdit: true);
-                  } else if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text("Open an existing Purchase Return to edit.")),
-                    );
-                  }
-                },
-              ),
-              _topActionBtn(
-                Icons.delete_forever_rounded,
-                "Delete",
-                canDelete ? const Color(0xFFD32F2F) : Colors.grey.shade400,
-                enabled: canDelete,
-                onTap: () async {
-                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
-                  if (canDelete) _showDeleteConfirm();
-                },
-              ),
-              _topActionBtn(Icons.search_rounded, "Find (F3)", const Color(0xFF3F51B5), onTap: _showFindDialog),
-              _topActionBtn(
-                Icons.print_rounded,
-                "Print",
-                canPrint ? Colors.blueGrey : Colors.grey.shade400,
-                enabled: canPrint,
-                onTap: canPrint ? _exportToPdf : null,
-              ),
-              _topActionBtn(Icons.file_download_outlined, "Export", Colors.green.shade800, onTap: _exportToExcel),
-            ],
+            ),
           ),
         ],
       ),
@@ -3552,8 +3565,14 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
     return Padding(
       padding: const EdgeInsets.only(bottom: 1),
       child: Row(children: [
-        Text(label, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500)),
-        const Spacer(),
+        Expanded(
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500),
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        const SizedBox(width: 4),
         if (pct != null) ...[
           SizedBox(
               width: 45, height: 21,
@@ -3584,7 +3603,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
       valueListenable: _grandTotalNotifier,
       builder: (context, total, _) {
         return SizedBox(
-          width: 250,
+          width: 270,
           child: Column(children: [
             _calcRow("Sub Total:", _subTotalCtrl, readOnly: true),
             _calcRow("Discount:", _footerDiscAmtCtrl, pct: _footerDiscPctCtrl, pctFocus: _footerDiscPctFocus, amtFocus: _footerDiscAmtFocus),
@@ -3593,11 +3612,23 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
             _calcRow("Round Off:", _roundOffCtrl, readOnly: true),
             const Divider(height: 4, thickness: 1, color: Colors.black26),
             Row(children: [
-              const Text("GRAND TOTAL:", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w900, color: Colors.blue)),
-              const Spacer(),
-              Text(
-                "₹ ${_fmt(total)}",
-                style: DeletedEntryStyle.textStyle(isDeleted: _isDeleted, fontSize: 18, fontWeight: FontWeight.w900, color: Colors.blue),
+              const Flexible(
+                child: Text(
+                  "GRAND TOTAL:",
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w900, color: Colors.blue),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    "₹ ${_fmt(total)}",
+                    style: DeletedEntryStyle.textStyle(isDeleted: _isDeleted, fontSize: 18, fontWeight: FontWeight.w900, color: Colors.blue),
+                  ),
+                ),
               ),
             ]),
           ]),

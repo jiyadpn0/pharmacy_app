@@ -188,24 +188,27 @@ class _InventoryScreenState extends State<InventoryScreen> {
                           isSelected: _currentFilterMode == 'EXPIRED',
                           onTap: () => setState(() => _currentFilterMode = 'EXPIRED'),
                         ),
-                        ListTile(
-                          leading: const Icon(Icons.remove_circle_outline, color: Colors.red),
-                          title: const Text("Negative Stock", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
-                          trailing: Consumer<PharmacyProvider>(
-                            builder: (context, provider, _) {
-                              int count = provider.negativeStockProducts.length;
-                              return Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                decoration: BoxDecoration(color: Colors.red.shade100, borderRadius: BorderRadius.circular(10)),
-                                child: Text("$count", style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
-                              );
+                        Material(
+                          color: Colors.transparent,
+                          child: ListTile(
+                            leading: const Icon(Icons.remove_circle_outline, color: Colors.red),
+                            title: const Text("Negative Stock", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red)),
+                            trailing: Consumer<PharmacyProvider>(
+                              builder: (context, provider, _) {
+                                int count = provider.negativeStockProducts.length;
+                                return Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                  decoration: BoxDecoration(color: Colors.red.shade100, borderRadius: BorderRadius.circular(10)),
+                                  child: Text("$count", style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold)),
+                                );
+                              },
+                            ),
+                            onTap: () {
+                              setState(() {
+                                _currentFilterMode = 'NEGATIVE';
+                              });
                             },
                           ),
-                          onTap: () {
-                            setState(() {
-                              _currentFilterMode = 'NEGATIVE';
-                            });
-                          },
                         ),
                         const SizedBox(height: 30),
                         Text("CATEGORIES", style: AppStyles.label),

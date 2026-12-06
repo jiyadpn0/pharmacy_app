@@ -8301,16 +8301,23 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                           children: [
                             // Date & Time Separated
                             SizedBox(
-                              width: 160,
+                              width: 164,
                               child: Row(
                                 crossAxisAlignment: CrossAxisAlignment.end,
                                 children: [
                                   _headerColumn("Date", Container(
-                                    width: 80, height: 26, padding: const EdgeInsets.symmetric(horizontal: 4),
+                                    width: 88, height: 26, padding: const EdgeInsets.symmetric(horizontal: 4),
                                     decoration: BoxDecoration(color: const Color(0xFFFFF0E0), border: Border.all(color: Colors.orange.shade300), borderRadius: BorderRadius.circular(4)),
                                     child: Row(children: [
-                                      Text(DateFormat('dd/MM/yyyy').format(_date), style: const TextStyle(fontSize: 9, fontWeight: FontWeight.bold)),
-                                      const Spacer(), const Icon(Icons.calendar_month, size: 10, color: Colors.orange),
+                                      Expanded(
+                                        child: FittedBox(
+                                          fit: BoxFit.scaleDown,
+                                          alignment: Alignment.centerLeft,
+                                          child: Text(DateFormat('dd/MM/yyyy').format(_date), style: const TextStyle(fontSize: 9, fontWeight: FontWeight.bold)),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 2),
+                                      const Icon(Icons.calendar_month, size: 10, color: Colors.orange),
                                     ]),
                                   )),
                                   const SizedBox(width: 2),

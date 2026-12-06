@@ -473,9 +473,11 @@ class _PrinterCustomizationScreenState extends State<PrinterCustomizationScreen>
                       children: [
                         Icon(Icons.qr_code_scanner_rounded, color: Colors.amber.shade900, size: 20),
                         const SizedBox(width: 8),
-                        Text(
-                          "Scan any medicine barcode below to verify wedge burst speed:",
-                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.amber.shade900),
+                        Expanded(
+                          child: Text(
+                            "Scan any medicine barcode below to verify wedge burst speed:",
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.amber.shade900),
+                          ),
                         ),
                       ],
                     ),
@@ -678,8 +680,13 @@ class _PrinterCustomizationScreenState extends State<PrinterCustomizationScreen>
                   children: [
                     const Icon(Icons.terminal, color: Colors.greenAccent, size: 18),
                     const SizedBox(width: 8),
-                    Text("PREVIEW: $_selectedPrinterName ($_columns Cols x $_linesPerPage Rows)",
-                        style: const TextStyle(color: Colors.greenAccent, fontFamily: 'monospace', fontSize: 12, fontWeight: FontWeight.bold)),
+                    Expanded(
+                      child: Text(
+                        "PREVIEW: $_selectedPrinterName ($_columns Cols x $_linesPerPage Rows)",
+                        style: const TextStyle(color: Colors.greenAccent, fontFamily: 'monospace', fontSize: 12, fontWeight: FontWeight.bold),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
                   ],
                 ),
                 const Divider(color: Colors.grey),

@@ -262,8 +262,14 @@ class _ScheduleH1ReportScreenState extends State<ScheduleH1ReportScreen> {
             children: [
               const Icon(Icons.verified_user_outlined, color: Colors.red, size: 20),
               const SizedBox(width: 8),
-              const Text("Drug Inspector Audit Register (Schedule H / H1 / Narcotics)", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              const Spacer(),
+              const Expanded(
+                child: Text(
+                  "Drug Inspector Audit Register (Schedule H / H1 / Narcotics)",
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              const SizedBox(width: 12),
               // Date Range Pickers
               InkWell(
                 onTap: () => _pickDate(isFrom: true),

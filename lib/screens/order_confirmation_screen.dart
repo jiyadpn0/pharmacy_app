@@ -178,20 +178,24 @@ class _OrderConfirmationScreenState extends State<OrderConfirmationScreen> {
         children: [
           const Icon(Icons.assignment_turned_in_rounded, color: Color(0xFF1E3A8A), size: 28),
           const SizedBox(width: 12),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                "ORDER CONFIRMATION & RECEIPT TRACKER",
-                style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Color(0xFF0F172A), letterSpacing: 0.5),
-              ),
-              Text(
-                "Track purchase orders, delivery status & receipt dates up to 2 months",
-                style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
-              ),
-            ],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  "ORDER CONFIRMATION & RECEIPT TRACKER",
+                  style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Color(0xFF0F172A), letterSpacing: 0.5),
+                  overflow: TextOverflow.ellipsis,
+                ),
+                Text(
+                  "Track purchase orders, delivery status & receipt dates up to 2 months",
+                  style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ],
+            ),
           ),
-          const Spacer(),
+          const SizedBox(width: 12),
 
           // Search Box
           SizedBox(

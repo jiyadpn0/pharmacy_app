@@ -136,16 +136,25 @@ class _SupplierListScreenState extends State<SupplierListScreen> {
                                     mainAxisAlignment: MainAxisAlignment.center,
                                     children: [
                                       IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                        visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.history, color: Colors.indigo, size: 18),
                                         onPressed: () => Provider.of<AppProvider>(context, listen: false).openSupplierLedger(supplierName: s.name),
                                         tooltip: "Supplier Ledger",
                                       ),
                                       IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                        visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.edit, color: Colors.blue, size: 18),
                                         onPressed: () => _showSupplierDialog(context, supplier: s),
                                         tooltip: "Edit",
                                       ),
                                       IconButton(
+                                        padding: EdgeInsets.zero,
+                                        constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                        visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.delete, color: Colors.red, size: 18),
                                         onPressed: () => _confirmDelete(context, s),
                                         tooltip: "Delete",

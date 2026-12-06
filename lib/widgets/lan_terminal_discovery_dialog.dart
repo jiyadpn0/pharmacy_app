@@ -109,9 +109,12 @@ class _LanTerminalDiscoveryDialogState extends State<LanTerminalDiscoveryDialog>
                     children: [
                       Row(
                         children: [
-                          const Text(
-                            'Multi-Terminal LAN Network Map & Live Radar',
-                            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                          const Flexible(
+                            child: Text(
+                              'Multi-Terminal LAN Network Map & Live Radar',
+                              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                           const SizedBox(width: 10),
                           Container(
@@ -173,12 +176,17 @@ class _LanTerminalDiscoveryDialogState extends State<LanTerminalDiscoveryDialog>
                   label: const Text('Send 1ms Test Ping', style: TextStyle(fontSize: 12)),
                   onPressed: _sendTestPing,
                 ),
-                const Spacer(),
-                if (_statusBanner != null)
-                  Text(
-                    _statusBanner!,
-                    style: TextStyle(fontSize: 11, color: Colors.grey.shade700, fontStyle: FontStyle.italic),
-                  ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _statusBanner != null
+                      ? Text(
+                          _statusBanner!,
+                          textAlign: TextAlign.right,
+                          style: TextStyle(fontSize: 11, color: Colors.grey.shade700, fontStyle: FontStyle.italic),
+                          overflow: TextOverflow.ellipsis,
+                        )
+                      : const SizedBox.shrink(),
+                ),
               ],
             ),
             const SizedBox(height: 16),
@@ -214,11 +222,14 @@ class _LanTerminalDiscoveryDialogState extends State<LanTerminalDiscoveryDialog>
                                 ),
                               ),
                               const SizedBox(width: 10),
-                              const Text(
-                                'THIS COMPUTER (Local Terminal)',
-                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                              const Expanded(
+                                child: Text(
+                                  'THIS COMPUTER (Local Terminal)',
+                                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
                               ),
-                              const Spacer(),
+                              const SizedBox(width: 8),
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                                 decoration: BoxDecoration(

@@ -589,11 +589,14 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
         children: [
           const Icon(Icons.info_outline, size: 14, color: Colors.white38),
           const SizedBox(width: 6),
-          const Text(
-            "Tip: Click 'COPY FILTERED' to paste complete raw diagnostic logs into chat.",
-            style: TextStyle(color: Colors.white38, fontSize: 11),
+          const Expanded(
+            child: Text(
+              "Tip: Click 'COPY FILTERED' to paste complete raw diagnostic logs into chat.",
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: Colors.white38, fontSize: 11),
+            ),
           ),
-          const Spacer(),
+          const SizedBox(width: 12),
           Text(
             "Auto-Purges at 5,000 entries",
             style: _monoStyle(color: Colors.white24, fontSize: 10),

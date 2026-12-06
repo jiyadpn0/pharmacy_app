@@ -48,7 +48,7 @@ void main() {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         entry_no TEXT,
         date TEXT,
-        payment_mode TEXT,
+        customer_acc TEXT,
         grand_total REAL,
         is_deleted INTEGER DEFAULT 0
       )
@@ -152,7 +152,7 @@ void main() {
     await db.insert('sales_return_invoices', {
       'entry_no': 'RET-001',
       'date': dateStr,
-      'payment_mode': 'CASH',
+      'customer_acc': 'CASH',
       'grand_total': 150.0,
     });
 
