@@ -396,8 +396,12 @@ class BackupService {
     }
   }
 
-  /// Restores a selected database backup after validating its integrity
+  /// Restores a selected database backup after validating its integrity.
+  /// Removes stale WAL/SHM sidecar files and stages restore atomically so WAL
+  /// replay never corrupts the newly restored database.
   static Future<bool> restoreDatabaseBackup(File backupFile) async {
+    File? preRestoreCopy;
+    File? stagedTemp;
     try {
       if (!await verifyDatabaseIntegrity(backupFile)) {
         debugPrint("Restore Aborted: Selected backup file failed integrity check.");
@@ -406,15 +410,61 @@ class BackupService {
 
       final dbPath = await getDatabasesPath();
       final targetFile = File(join(dbPath, 'pharmacy.db'));
+      final walFile = File('${targetFile.path}-wal');
+      final shmFile = File('${targetFile.path}-shm');
 
-      // Close current DB connection & checkpoint WAL
-      await DbHelper.instance.close();
+      // Close active DB connection cleanly (without reopening if already closed)
+      await DbHelper.instance.closeDatabase();
 
-      await backupFile.copy(targetFile.path);
+      // Remove stale WAL & SHM files so SQLite won't replay old WAL frames onto restored DB.
+      // SQLite may auto-remove these during close(), so guard against concurrent deletion races.
+      try {
+        if (await walFile.exists()) {
+          await walFile.delete();
+        }
+      } catch (_) {}
+      try {
+        if (await shmFile.exists()) {
+          await shmFile.delete();
+        }
+      } catch (_) {}
+
+      // Stage copy via .tmp and keep a rollback copy of live pharmacy.db
+      stagedTemp = File('${targetFile.path}.restore_tmp');
+      if (await stagedTemp.exists()) await stagedTemp.delete();
+      await backupFile.copy(stagedTemp.path);
+
+      if (!await verifyDatabaseIntegrity(stagedTemp)) {
+        if (await stagedTemp.exists()) await stagedTemp.delete();
+        debugPrint("Restore Aborted: Staged copy failed integrity check.");
+        return false;
+      }
+
+      if (await targetFile.exists()) {
+        preRestoreCopy = File('${targetFile.path}.pre_restore_bak');
+        if (await preRestoreCopy.exists()) await preRestoreCopy.delete();
+        await targetFile.rename(preRestoreCopy.path);
+      }
+
+      await stagedTemp.rename(targetFile.path);
+      if (preRestoreCopy != null && await preRestoreCopy.exists()) {
+        await preRestoreCopy.delete();
+      }
+
       debugPrint("Database Restored Successfully from ${backupFile.path}");
       return true;
     } catch (e) {
       debugPrint("Database Restore Failed: $e");
+      try {
+        final dbPath = await getDatabasesPath();
+        final targetFile = File(join(dbPath, 'pharmacy.db'));
+        if (preRestoreCopy != null && await preRestoreCopy.exists() && !await targetFile.exists()) {
+          await preRestoreCopy.rename(targetFile.path);
+        }
+        if (stagedTemp != null && await stagedTemp.exists()) {
+          await stagedTemp.delete();
+        }
+      } catch (_) {}
       return false;
     }
   }
@@ -450,7 +500,17 @@ class BackupService {
           .where((f) => f.path.endsWith('.db'))
           .toList();
 
-      backupFiles.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+      final modTimes = <String, DateTime>{};
+      for (final f in backupFiles) {
+        try {
+          modTimes[f.path] = await f.lastModified();
+        } catch (_) {
+          modTimes[f.path] = DateTime.fromMillisecondsSinceEpoch(0);
+        }
+      }
+      backupFiles.sort((a, b) =>
+          (modTimes[b.path] ?? DateTime.fromMillisecondsSinceEpoch(0))
+              .compareTo(modTimes[a.path] ?? DateTime.fromMillisecondsSinceEpoch(0)));
       return backupFiles;
     } catch (e) {
       debugPrint("Error fetching backups: $e");

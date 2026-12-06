@@ -6,6 +6,8 @@ class ExportService {
   static final ExportService instance = ExportService._internal();
   ExportService._internal();
 
+  double _safeDouble(double v) => v.isFinite ? v : 0.0;
+
   Uint8List? exportProductRankingToExcel(
     List<ProductRanking> rankings,
     List<Map<String, dynamic>> customMetricColumns, {
@@ -30,7 +32,22 @@ class ExportService {
         TextCellValue('Current Stock'),
       ];
 
+      final int monthCount = (showMonths && rankings.isNotEmpty)
+          ? rankings.first.monthlyStats.length
+          : 0;
+      for (int i = 0; i < monthCount; i++) {
+        header.add(TextCellValue('M${i + 1} Month Sale'));
+      }
+
       if (showRanking) {
+        for (int i = 0; i < customMetricColumns.length; i++) {
+          final colTitle = customMetricColumns[i]['title']?.toString().trim();
+          header.add(TextCellValue(
+            (colTitle != null && colTitle.isNotEmpty)
+                ? colTitle
+                : 'Criteria ${String.fromCharCode(68 + i)}',
+          ));
+        }
         header.add(TextCellValue('Rank Score'));
       }
 
@@ -43,15 +60,24 @@ class ExportService {
           IntCellValue(r.pack),
           TextCellValue(r.category),
           TextCellValue(r.rack),
-          DoubleCellValue(r.mrp),
-          DoubleCellValue(r.pRate),
+          DoubleCellValue(_safeDouble(r.mrp)),
+          DoubleCellValue(_safeDouble(r.pRate)),
           TextCellValue(r.genericName),
           TextCellValue(r.preferredWholesale),
-          DoubleCellValue(r.currentStock),
+          DoubleCellValue(_safeDouble(r.currentStock)),
         ];
 
+        for (int i = 0; i < monthCount; i++) {
+          final val = i < r.monthlyStats.length ? r.monthlyStats[i].monthSale : 0.0;
+          row.add(DoubleCellValue(_safeDouble(val)));
+        }
+
         if (showRanking) {
-          row.add(DoubleCellValue(r.weightedScore));
+          for (int i = 0; i < customMetricColumns.length; i++) {
+            final letter = String.fromCharCode(68 + i);
+            row.add(DoubleCellValue(_safeDouble(r.customCriteria[letter] ?? 0.0)));
+          }
+          row.add(DoubleCellValue(_safeDouble(r.weightedScore)));
         }
 
         sheet.appendRow(row);

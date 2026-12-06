@@ -417,7 +417,10 @@ class DatabaseMaintenanceService extends ChangeNotifier {
   }) async {
     int totalPruned = 0;
     try {
-      final outboxPruned = await StockOutboxService.instance.pruneAcceptedEntries(olderThan: outboxAge);
+      final outboxPruned = await StockOutboxService.instance.pruneAcceptedEntries(
+        targetDb: targetDb,
+        olderThan: outboxAge,
+      );
       totalPruned += outboxPruned;
     } catch (e) {
       debugPrint("Housekeeping outbox pruning note: $e");
@@ -765,12 +768,12 @@ class DatabaseMaintenanceService extends ChangeNotifier {
     if (hasOutbox) {
       try {
         final pendingRes = await db.rawQuery(
-          "SELECT COUNT(*) as cnt FROM stock_outbox WHERE status = 'pending'"
+          "SELECT COUNT(*) as cnt FROM stock_outbox WHERE status IN ('pending', 'retryable', 'in_flight')"
         );
         pendingOutbox = Sqflite.firstIntValue(pendingRes) ?? 0;
 
         final failedRes = await db.rawQuery(
-          "SELECT COUNT(*) as cnt FROM stock_outbox WHERE status = 'failed' OR retry_count >= 5"
+          "SELECT COUNT(*) as cnt FROM stock_outbox WHERE status IN ('failed', 'rejected') OR retry_count >= 5"
         );
         failedOutbox = Sqflite.firstIntValue(failedRes) ?? 0;
       } catch (e) {
@@ -890,7 +893,7 @@ class DatabaseMaintenanceService extends ChangeNotifier {
           uncloggedCount = await db.rawUpdate('''
             UPDATE stock_outbox
             SET status = 'pending', retry_count = 0, error_message = NULL, updated_at = ?
-            WHERE status = 'failed' OR retry_count >= 5
+            WHERE status IN ('failed', 'rejected') OR retry_count >= 5
           ''', [DateTime.now().toIso8601String()]);
         } catch (e) {
           debugPrint("Auto-heal outbox error: $e");

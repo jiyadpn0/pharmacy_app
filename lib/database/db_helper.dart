@@ -2321,13 +2321,7 @@ class DbHelper {
     }
   }
 
-  Future<void> close() async {
-    final db = await database;
-    try {
-      await db.execute('PRAGMA wal_checkpoint(PASSIVE);');
-    } catch (_) {}
-    db.close();
-  }
+  Future<void> close() => closeDatabase();
 
   Future<String> createLocalBackup() async {
     final db = await database;

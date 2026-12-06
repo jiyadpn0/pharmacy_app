@@ -23,7 +23,7 @@ class GstExportService {
 
     List<SaleInvoice> sales = [];
     if (provider != null) {
-      sales = await provider.fetchSalesInDateRange(from, to, loadItems: true, limit: 10000, offset: 0);
+      sales = await provider.fetchSalesInDateRange(from, to, loadItems: true, limit: 1000000, offset: 0);
     }
 
     final activeSales = sales.where((s) => !s.isDeleted).toList();
@@ -108,6 +108,7 @@ class GstExportService {
           };
         }
 
+        int itemNum = 1;
         List<Map<String, dynamic>> invItems = s.items.map((item) {
           int totalP = item.totalPaise;
           int gstP = item.gstAmtPaise;
@@ -115,7 +116,7 @@ class GstExportService {
           if (taxValP < 0) taxValP = 0;
 
           return {
-            "num": 1,
+            "num": itemNum++,
             "itm_det": {
               "rt": item.gstPercent,
               "txval": taxValP.toRupees(),
@@ -220,6 +221,9 @@ class GstExportService {
     final payload = await generateGstr1Payload(from, to, provider: provider);
     final jsonString = const JsonEncoder.withIndent('  ').convert(payload);
     final file = File(destinationPath);
+    if (!await file.parent.exists()) {
+      await file.parent.create(recursive: true);
+    }
     await file.writeAsString(jsonString);
     return file;
   }
@@ -290,7 +294,7 @@ class GstExportService {
       "TranDtls": {
         "TaxSch": "GST",
         "SupTyp": "B2B",
-        "RegRev": "Y",
+        "RegRev": "N",
         "EcmGstin": null,
         "IgstOnIntra": "N"
       },
@@ -303,8 +307,8 @@ class GstExportService {
         "Gstin": sellerGstin,
         "LglName": company.name,
         "TrdName": company.name,
-        "Addr1": company.address,
-        "Loc": "KALPETTA",
+        "Addr1": company.address.isNotEmpty ? company.address : "INDIA",
+        "Loc": company.address.isNotEmpty ? company.address.split(',').last.trim() : "INDIA",
         "Pin": 673121,
         "Stcd": sellerStateCode,
         "Ph": company.phone,

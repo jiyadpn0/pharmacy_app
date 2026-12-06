@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import 'package:sqflite/sqflite.dart';
 import '../database/db_helper.dart';
+import 'server_config_service.dart';
 
 class GstHsnRow {
   final String hsnCode;
@@ -98,13 +99,30 @@ class GstReportService {
 
   Future<Database> get _db async => await DbHelper.instance.database;
 
+  Future<bool> _tableExists(Database db, String name) async {
+    final res = await db.rawQuery(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+      [name],
+    );
+    return res.isNotEmpty;
+  }
+
   /// Fetches HSN-wise outward supplies summary matching statutory GSTR-1 Table 12
   Future<List<GstHsnRow>> fetchHsnSummary(DateTime from, DateTime to) async {
     final db = await _db;
     final fromStr = DateFormat('yyyy-MM-dd').format(from);
     final toStr = DateFormat('yyyy-MM-dd').format(to);
+    final branchId = ServerConfigService.instance.storeBranchId;
 
     try {
+      final args = <dynamic>[fromStr, toStr];
+      final scopeSql = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'sales_invoices',
+        args,
+        branchId: branchId,
+        tableAlias: 'sn',
+      );
       final rows = await db.rawQuery('''
         SELECT 
           COALESCE(NULLIF(TRIM(si.extra), ''), NULLIF(TRIM(p.hsn_code), ''), '3004') as hsn_code,
@@ -121,9 +139,10 @@ class GstReportService {
         JOIN sales_invoices sn ON si.invoice_no = sn.entry_no
         LEFT JOIN product_master p ON si.product_id = p.id
         WHERE date(sn.date) BETWEEN ? AND ? AND (sn.is_deleted = 0 OR sn.is_deleted IS NULL)
+        $scopeSql
         GROUP BY COALESCE(NULLIF(TRIM(si.extra), ''), NULLIF(TRIM(p.hsn_code), ''), '3004')
         ORDER BY taxable_value DESC
-      ''', [fromStr, toStr]);
+      ''', args);
 
       return rows.map((r) {
         return GstHsnRow(
@@ -154,6 +173,7 @@ class GstReportService {
     final db = await _db;
     final fromStr = DateFormat('yyyy-MM-dd').format(from);
     final toStr = DateFormat('yyyy-MM-dd').format(to);
+    final branchId = ServerConfigService.instance.storeBranchId;
 
     // 1. Table 3.1 Outward Taxable Supplies (Gross Sales - Sales Returns)
     double outwardTaxable = 0.0;
@@ -162,6 +182,14 @@ class GstReportService {
     double outwardIgst = 0.0;
 
     try {
+      final sArgs = <dynamic>[fromStr, toStr];
+      final sScope = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'sales_invoices',
+        sArgs,
+        branchId: branchId,
+        tableAlias: 'sn',
+      );
       final sRes = await db.rawQuery('''
         SELECT 
           SUM(COALESCE(si.total, 0.0) - COALESCE(si.gst_amt, 0.0)) as taxable,
@@ -171,13 +199,59 @@ class GstReportService {
         FROM sales_items si
         JOIN sales_invoices sn ON si.invoice_no = sn.entry_no
         WHERE date(sn.date) BETWEEN ? AND ? AND (sn.is_deleted = 0 OR sn.is_deleted IS NULL)
-      ''', [fromStr, toStr]);
+        $sScope
+      ''', sArgs);
 
       if (sRes.isNotEmpty && sRes.first['taxable'] != null) {
         outwardTaxable = (sRes.first['taxable'] as num?)?.toDouble() ?? 0.0;
         outwardCgst = (sRes.first['cgst'] as num?)?.toDouble() ?? 0.0;
         outwardSgst = (sRes.first['sgst'] as num?)?.toDouble() ?? 0.0;
         outwardIgst = (sRes.first['igst'] as num?)?.toDouble() ?? 0.0;
+      }
+
+      if (await _tableExists(db, 'sales_return_invoices') &&
+          await _tableExists(db, 'sales_return_items')) {
+        final srCols = await DbHelper.getTableColumns(db, 'sales_return_items');
+        final srJoinCol = srCols.contains('return_no')
+            ? 'return_no'
+            : (srCols.contains('invoice_no') ? 'invoice_no' : 'entry_no');
+        final hasCgst = srCols.contains('cgst_amt');
+        final hasSgst = srCols.contains('sgst_amt');
+        final hasIgst = srCols.contains('igst_amt');
+        final hasGstAmt = srCols.contains('gst_amt');
+        final gstExpr = hasGstAmt
+            ? 'COALESCE(sri.gst_amt, 0.0)'
+            : 'COALESCE(sri.total, 0.0) * (COALESCE(sri.gst_percent, 0.0) / (100.0 + COALESCE(sri.gst_percent, 0.0)))';
+        final cgstExpr = hasCgst ? 'COALESCE(sri.cgst_amt, 0.0)' : '($gstExpr) / 2.0';
+        final sgstExpr = hasSgst ? 'COALESCE(sri.sgst_amt, 0.0)' : '($gstExpr) / 2.0';
+        final igstExpr = hasIgst ? 'COALESCE(sri.igst_amt, 0.0)' : '0.0';
+
+        final srArgs = <dynamic>[fromStr, toStr];
+        final srScope = await DbHelper.buildScopedFilterSuffix(
+          db,
+          'sales_return_invoices',
+          srArgs,
+          branchId: branchId,
+          tableAlias: 'sri_inv',
+        );
+        final srRes = await db.rawQuery('''
+          SELECT
+            SUM(COALESCE(sri.total, 0.0) - ($gstExpr)) as ret_taxable,
+            SUM($cgstExpr) as ret_cgst,
+            SUM($sgstExpr) as ret_sgst,
+            SUM($igstExpr) as ret_igst
+          FROM sales_return_items sri
+          JOIN sales_return_invoices sri_inv ON sri.$srJoinCol = sri_inv.entry_no
+          WHERE date(sri_inv.date) BETWEEN ? AND ? AND (sri_inv.is_deleted = 0 OR sri_inv.is_deleted IS NULL)
+          $srScope
+        ''', srArgs);
+
+        if (srRes.isNotEmpty && srRes.first['ret_taxable'] != null) {
+          outwardTaxable = (outwardTaxable - ((srRes.first['ret_taxable'] as num?)?.toDouble() ?? 0.0)).clamp(0.0, double.infinity);
+          outwardCgst = (outwardCgst - ((srRes.first['ret_cgst'] as num?)?.toDouble() ?? 0.0)).clamp(0.0, double.infinity);
+          outwardSgst = (outwardSgst - ((srRes.first['ret_sgst'] as num?)?.toDouble() ?? 0.0)).clamp(0.0, double.infinity);
+          outwardIgst = (outwardIgst - ((srRes.first['ret_igst'] as num?)?.toDouble() ?? 0.0)).clamp(0.0, double.infinity);
+        }
       }
     } catch (e) {
       debugPrint("GstReportService sRes error: $e");
@@ -190,6 +264,14 @@ class GstReportService {
     double itcIgst = 0.0;
 
     try {
+      final pArgs = <dynamic>[fromStr, toStr];
+      final pScope = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'purchase_entries',
+        pArgs,
+        branchId: branchId,
+        tableAlias: 'pe',
+      );
       final pRes = await db.rawQuery('''
         SELECT 
           SUM(COALESCE(pi.net, 0.0)) as taxable,
@@ -197,7 +279,8 @@ class GstReportService {
         FROM purchase_items pi
         JOIN purchase_entries pe ON pi.entry_no = pe.entry_no
         WHERE date(pe.date) BETWEEN ? AND ? AND (pe.is_deleted = 0 OR pe.is_deleted IS NULL)
-      ''', [fromStr, toStr]);
+        $pScope
+      ''', pArgs);
 
       if (pRes.isNotEmpty && pRes.first['taxable'] != null) {
         itcTaxable = (pRes.first['taxable'] as num?)?.toDouble() ?? 0.0;
@@ -216,13 +299,22 @@ class GstReportService {
     double itcReversalsIgst = 0.0;
 
     try {
+      final prArgs = <dynamic>[fromStr, toStr];
+      final prScope = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'purchase_return_entries',
+        prArgs,
+        branchId: branchId,
+        tableAlias: 'pre',
+      );
       final prRes = await db.rawQuery('''
         SELECT 
           SUM(COALESCE(pri.total, 0.0) * (COALESCE(pri.gst_percent, 12.0) / (100.0 + COALESCE(pri.gst_percent, 12.0)))) as return_gst
         FROM purchase_return_items pri
         JOIN purchase_return_entries pre ON pri.entry_no = pre.entry_no
         WHERE date(pre.date) BETWEEN ? AND ? AND (pre.is_deleted = 0 OR pre.is_deleted IS NULL)
-      ''', [fromStr, toStr]);
+        $prScope
+      ''', prArgs);
 
       if (prRes.isNotEmpty && prRes.first['return_gst'] != null) {
         final retGst = (prRes.first['return_gst'] as num?)?.toDouble() ?? 0.0;

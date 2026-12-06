@@ -1092,8 +1092,11 @@ class StockOutboxService extends ChangeNotifier {
 
   /// Prunes successfully accepted outbox items older than [olderThan] (default 7 days)
   /// to prevent the local SQLite database from accumulating unbounded sync history.
-  Future<int> pruneAcceptedEntries({Duration olderThan = const Duration(days: 7)}) async {
-    return await DbHelper.executeSerializedWrite((db) async {
+  Future<int> pruneAcceptedEntries({
+    sql.Database? targetDb,
+    Duration olderThan = const Duration(days: 7),
+  }) async {
+    Future<int> runPrune(sql.Database db) async {
       try {
         final cutoff = DateTime.now().subtract(olderThan).toIso8601String();
         final count = await db.delete(
@@ -1112,6 +1115,11 @@ class StockOutboxService extends ChangeNotifier {
         debugPrint("StockOutboxService pruneAcceptedEntries note: $e");
         return 0;
       }
-    });
+    }
+
+    if (targetDb != null) {
+      return await runPrune(targetDb);
+    }
+    return await DbHelper.executeSerializedWrite(runPrune);
   }
 }

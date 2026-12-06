@@ -21,8 +21,8 @@ class MonthlyStat {
 
   factory MonthlyStat.fromJson(Map<String, dynamic> json) {
     return MonthlyStat(
-      startDate: DateTime.parse(json['s']),
-      endDate: DateTime.parse(json['e']),
+      startDate: DateTime.tryParse(json['s']?.toString() ?? '') ?? DateTime.now(),
+      endDate: DateTime.tryParse(json['e']?.toString() ?? '') ?? DateTime.now(),
     )
       ..saleCount = (json['sc'] as num?)?.toInt() ?? 0
       ..higherSale = (json['hs'] as num?)?.toDouble() ?? 0.0

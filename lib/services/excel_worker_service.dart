@@ -126,7 +126,7 @@ class ExcelWorkerService {
 
       if (isZipXlsx) {
         try {
-          final rows = _parseXlsxBytes((maxRows > 0) ? file.readAsBytesSync() : bytes, maxRows: maxRows);
+          final rows = _parseXlsxBytes(bytes, maxRows: maxRows);
           if (rows.isNotEmpty) return rows;
         } catch (_) {}
       }
@@ -518,13 +518,15 @@ class ExcelWorkerService {
     return rows;
   }
 
+  static final RegExp _trailingDotZeroNumericRegExp = RegExp(r'^-?\d+\.0+$');
+
   static String _cleanString(String raw) {
     if (raw.isEmpty) return "";
     String s = cleanInvoiceNo(raw);
     
-    // Strip trailing .0 from Excel number parsing
-    if (s.endsWith(".0")) {
-      s = s.substring(0, s.length - 2);
+    // Strip trailing .0 only from pure numeric strings (never corrupt product names like "PROBIOTIC 1.0")
+    if (_trailingDotZeroNumericRegExp.hasMatch(s)) {
+      s = s.substring(0, s.indexOf('.'));
     }
     
     if (s.contains('\uFEFF') || s.contains('\u200B')) {
