@@ -1,6 +1,7 @@
 import 'package:sqflite/sqflite.dart' as sql;
 import '../database/db_helper.dart';
 import '../models/erp_models.dart';
+import '../services/server_config_service.dart';
 import '../utils/app_validators.dart';
 
 /// Repository responsible for direct SQLite queries on [batch_master] and [stock_ledger].
@@ -16,12 +17,20 @@ class StockRepository {
   Future<int> getLiveStockForBatch(String batchId, {sql.Transaction? txn}) async {
     if (batchId.isEmpty) return 0;
     final executor = txn ?? await _db;
+    final List<dynamic> args = [batchId];
+    final branchSuffix = await DbHelper.buildScopedFilterSuffix(
+      executor,
+      'stock_ledger',
+      args,
+      branchId: ServerConfigService.instance.storeBranchId,
+      filterDeleted: false,
+    );
 
     final result = await executor.rawQuery('''
       SELECT IFNULL(SUM(qty_in), 0) - IFNULL(SUM(qty_out), 0) as live_stock
       FROM stock_ledger
-      WHERE batch_id = ?
-    ''', [batchId]);
+      WHERE batch_id = ?$branchSuffix
+    ''', args);
 
     if (result.isNotEmpty && result.first['live_stock'] != null) {
       return (result.first['live_stock'] as num).toInt();
@@ -144,11 +153,22 @@ class StockRepository {
     if (productId.isEmpty) return [];
     final executor = txn ?? await _db;
 
+    final List<dynamic> args = [];
+    final branchSuffix = await DbHelper.buildScopedFilterSuffix(
+      executor,
+      'stock_ledger',
+      args,
+      branchId: ServerConfigService.instance.storeBranchId,
+      filterDeleted: false,
+      tableAlias: 'sl',
+    );
+    args.add(productId);
+
     final rows = await executor.rawQuery('''
       SELECT bm.*, 
              (IFNULL(SUM(sl.qty_in), 0) - IFNULL(SUM(sl.qty_out), 0)) as live_stock
       FROM batch_master bm
-      LEFT JOIN stock_ledger sl ON bm.batch_id = sl.batch_id
+      LEFT JOIN stock_ledger sl ON bm.batch_id = sl.batch_id$branchSuffix
       WHERE bm.product_id = ? AND bm.is_active = 1
       GROUP BY bm.batch_id
       HAVING live_stock > 0
@@ -165,7 +185,7 @@ class StockRepository {
           ELSE 999999 
         END ASC,
         bm.expiry_date ASC
-    ''', [productId]);
+    ''', args);
 
     List<BatchMaster> batches = [];
     for (var r in rows) {
@@ -197,18 +217,34 @@ class StockRepository {
   /// Inserts an immutable movement entry into [stock_ledger].
   Future<int> recordLedgerMovement(StockLedgerEntry entry, {sql.Transaction? txn}) async {
     final executor = txn ?? await _db;
-    return await executor.insert('stock_ledger', entry.toMap());
+    final payload = await DbHelper.stampSyncMetadata(
+      executor,
+      'stock_ledger',
+      entry.toMap(),
+      branchId: ServerConfigService.instance.storeBranchId,
+      markDirty: false,
+      includeDeletedDefault: false,
+    );
+    return await executor.insert('stock_ledger', payload);
   }
 
   /// Fetches complete movement history for a batch from birth to end.
   Future<List<StockLedgerEntry>> getBatchLedgerHistory(String batchId) async {
     if (batchId.isEmpty) return [];
     final db = await _db;
+    final List<dynamic> args = [batchId];
+    final branchSuffix = await DbHelper.buildScopedFilterSuffix(
+      db,
+      'stock_ledger',
+      args,
+      branchId: ServerConfigService.instance.storeBranchId,
+      filterDeleted: false,
+    );
 
     final rows = await db.query(
       'stock_ledger',
-      where: 'batch_id = ?',
-      whereArgs: [batchId],
+      where: 'batch_id = ?$branchSuffix',
+      whereArgs: args,
       orderBy: 'timestamp ASC, ledger_id ASC',
     );
 
@@ -219,12 +255,20 @@ class StockRepository {
   Future<int> getProductConsolidatedStock(String productId, {sql.Transaction? txn}) async {
     if (productId.isEmpty) return 0;
     final executor = txn ?? await _db;
+    final List<dynamic> args = [productId];
+    final branchSuffix = await DbHelper.buildScopedFilterSuffix(
+      executor,
+      'stock_ledger',
+      args,
+      branchId: ServerConfigService.instance.storeBranchId,
+      filterDeleted: false,
+    );
 
     final result = await executor.rawQuery('''
       SELECT IFNULL(SUM(qty_in), 0) - IFNULL(SUM(qty_out), 0) as total_stock
       FROM stock_ledger
-      WHERE product_id = ?
-    ''', [productId]);
+      WHERE product_id = ?$branchSuffix
+    ''', args);
 
     if (result.isNotEmpty && result.first['total_stock'] != null) {
       return (result.first['total_stock'] as num).toInt();

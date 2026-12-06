@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import '../database/db_helper.dart';
 import '../providers/pharmacy_provider.dart';
+import '../services/server_config_service.dart';
 
 class ProductRepository {
   /// Fetches paginated product master items with optional search query.
@@ -28,12 +29,20 @@ class ProductRepository {
 
     try {
       final db = await DbHelper.instance.database;
+      final List<dynamic> args = [];
+      final sbBranchSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'stock_batches',
+        args,
+        branchId: ServerConfigService.instance.storeBranchId,
+        filterDeleted: false,
+        tableAlias: 'sb',
+      );
       String sql = '''
         SELECT pm.*,
-          IFNULL((SELECT SUM(sb.current_stock) FROM stock_batches sb WHERE sb.product_id = pm.id), 0) AS total_stock
+          IFNULL((SELECT SUM(sb.current_stock) FROM stock_batches sb WHERE sb.product_id = pm.id$sbBranchSuffix), 0) AS total_stock
         FROM product_master pm
       ''';
-      List<dynamic> args = [];
 
       if (searchQuery.trim().isNotEmpty) {
         final q = '%${searchQuery.trim().toLowerCase()}%';
@@ -179,6 +188,17 @@ class ProductRepository {
 
       List<String> conditions = [];
       List<dynamic> args = [];
+      final sbBranchSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'stock_batches',
+        args,
+        branchId: ServerConfigService.instance.storeBranchId,
+        filterDeleted: false,
+        tableAlias: 'sb',
+      );
+      if (sbBranchSuffix.isNotEmpty) {
+        conditions.add(sbBranchSuffix.replaceFirst(' AND ', ''));
+      }
 
       if (filterMode == 'Available') {
         conditions.add('sb.current_stock > 0');
@@ -212,7 +232,7 @@ class ProductRepository {
 
       final results = await db.rawQuery(sql, args);
 
-      if (results.isEmpty && pharmacyProvider != null && pharmacyProvider.products.isNotEmpty && offset == 0) {
+      if (results.isEmpty && pharmacyProvider != null && (pharmacyProvider.products.isNotEmpty || pharmacyProvider.productMaster.isNotEmpty) && offset == 0) {
         var list = _filterStockInMemory(pharmacyProvider.products, pharmacyProvider.productMaster, searchQuery, filterMode);
         if (offset >= list.length) return [];
         return list.skip(offset).take(limit).toList();
@@ -301,7 +321,40 @@ class ProductRepository {
       for (var master in productMaster) Product.cleanProductName(master.name): master.reorderLevel
     };
 
-    final filtered = products.where((item) {
+    final List<Product> sourceItems = List<Product>.from(products);
+    if (filterMode == "All" || filterMode == "Out of Stock") {
+      final Set<String> presentProductIds = products.map((p) => p.id).toSet();
+      for (var master in productMaster) {
+        if (!presentProductIds.contains(master.id)) {
+          sourceItems.add(Product(
+            id: master.id,
+            name: master.name,
+            genericName: master.genericName,
+            hsnCode: master.hsnCode,
+            category: master.category,
+            subCategory: master.subCategory,
+            batch: master.batch.isNotEmpty ? master.batch : '-',
+            expiry: master.expiry.isNotEmpty ? master.expiry : '--/--',
+            stock: master.stock,
+            purchaseRate: master.purchaseRate,
+            landingCost: master.landingCost,
+            mrp: master.mrp,
+            salePrice: master.salePrice,
+            gstPercent: master.gstPercent,
+            sDiscPercent: master.sDiscPercent,
+            supplier: master.supplier,
+            rack: master.rack,
+            packSize: master.packSize,
+            reorderLevel: master.reorderLevel,
+            maxLevel: master.maxLevel,
+            patent: master.patent,
+            schedule: master.schedule,
+          ));
+        }
+      }
+    }
+
+    final filtered = sourceItems.where((item) {
       final cleanName = Product.cleanProductName(item.name).toLowerCase();
       final cleanBatch = item.batch.toLowerCase().trim();
       final cleanGeneric = Product.cleanProductName(item.genericName).toLowerCase();

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../providers/pharmacy_provider.dart';
 import '../../utils/theme_constants.dart';
 
@@ -97,6 +98,9 @@ class _ProductMappingReportScreenState extends State<ProductMappingReportScreen>
     }
 
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_product_mapping_edit')) {
+      return;
+    }
 
     String finalProductId = _editingProductId;
     if (finalProductId.isEmpty || finalProductId == originalMapping.productId) {
@@ -368,6 +372,9 @@ class _ProductMappingReportScreenState extends State<ProductMappingReportScreen>
             onPressed: () async {
               final nav = Navigator.of(ctx);
               final provider = Provider.of<PharmacyProvider>(context, listen: false);
+              if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'delete_product_mapping')) {
+                return;
+              }
               await provider.deleteProductMapping(mapping.id, mapping.wholesalerName, mapping.externalName, mapping.externalCode);
               if (!mounted) return;
               nav.pop();

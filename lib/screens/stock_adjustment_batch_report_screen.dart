@@ -4,7 +4,12 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import 'package:file_picker/file_picker.dart';
+import '../providers/app_provider.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../providers/pharmacy_report_queries.dart';
+import '../services/blocking_dependency_service.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../widgets/erp_tooltip.dart';
 import '../utils/app_formatters.dart';
 import '../utils/theme_constants.dart';
@@ -21,6 +26,10 @@ enum AggregationType { sum, min, max, count, average, none }
 class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchReportScreen> {
   DateTime _startDate = DateTime.now();
   DateTime _endDate = DateTime.now();
+  bool _hideDeletedEntries = false;
+  bool _isLoading = false;
+  int? _lastTapIndex;
+  DateTime? _lastTapTime;
 
   final Map<String, String> _columnFilters = {};
   final Map<String, AggregationType> _columnAggregations = {
@@ -37,15 +46,19 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
     WidgetsBinding.instance.addPostFrameCallback((_) => _fetchData());
   }
 
-  void _fetchData() {
+  Future<void> _fetchData() async {
+    setState(() => _isLoading = true);
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final rows = await PharmacyReportQueries.fetchStockAdjustmentsInDateRange(
+      provider,
+      _startDate,
+      _endDate,
+      includeDeleted: true,
+    );
+    if (!mounted) return;
     setState(() {
-      _allAdjustments = provider.adjustments.where((adj) {
-        final dateOnly = DateTime(adj.date.year, adj.date.month, adj.date.day);
-        final startOnly = DateTime(_startDate.year, _startDate.month, _startDate.day);
-        final endOnly = DateTime(_endDate.year, _endDate.month, _endDate.day);
-        return !dateOnly.isBefore(startOnly) && !dateOnly.isAfter(endOnly);
-      }).toList();
+      _allAdjustments = rows;
+      _isLoading = false;
       _applyFilters();
     });
   }
@@ -53,13 +66,16 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
   void _applyFilters() {
     setState(() {
       _displayData = _allAdjustments.where((adj) {
+        if (_hideDeletedEntries && adj.isDeleted) return false;
         bool match = true;
         _columnFilters.forEach((key, value) {
           if (value.isEmpty) return;
           String fieldVal = "";
           switch (key) {
             case 'date': fieldVal = DateFormat('dd/MM/yy').format(adj.date); break;
-            case 'entryNo': fieldVal = adj.entryNo; break;
+            case 'entryNo': fieldVal = formatSaleDisplayNo(adj.entryNo); break;
+            case 'terminalId': fieldVal = adj.terminalId; break;
+            case 'status': fieldVal = adj.isDeleted ? 'DELETED ENTRY' : 'Active'; break;
             case 'product': fieldVal = adj.items.map((i) => i.product.name).join(", "); break;
             case 'reason': fieldVal = adj.reason; break;
             case 'doneBy': fieldVal = adj.doneBy; break;
@@ -86,11 +102,12 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
 
     if (outputFile != null) {
       final buffer = StringBuffer();
-      buffer.writeln("Date,Entry No,Products,Reason,Done By,Net Qty,L.Cost Diff");
+      buffer.writeln("Date,Entry No,PC,Status,Products,Reason,Done By,Net Qty,L.Cost Diff");
 
       for (var adj in _displayData) {
         String prods = adj.items.map((i) => "${i.product.name} (${cleanBatch(i.product.batch)})").join("; ");
-        buffer.writeln('"${DateFormat('dd/MM/yyyy').format(adj.date)}","${adj.entryNo}","$prods","${adj.reason}","${adj.doneBy}",${_calculateNetQty(adj)},${adj.grandTotal.toStringAsFixed(2)}');
+        String statusStr = adj.isDeleted ? "DELETED ENTRY" : "Active";
+        buffer.writeln('"${DateFormat('dd/MM/yyyy').format(adj.date)}","${formatSaleDisplayNo(adj.entryNo)}","${adj.terminalId}","$statusStr","$prods","${adj.reason}","${adj.doneBy}",${_calculateNetQty(adj)},${adj.grandTotal.toStringAsFixed(2)}');
       }
 
       final file = File(outputFile);
@@ -119,7 +136,11 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
         children: [
           _buildFilterBar(),
           _buildReportHeader(),
-          Expanded(child: _buildDataGrid()),
+          Expanded(
+            child: _isLoading
+                ? const Center(child: CircularProgressIndicator())
+                : _buildDataGrid(),
+          ),
           _buildGridFooter(),
         ],
       ),
@@ -133,6 +154,27 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
       child: Row(
         children: [
           _dateRangePicker(),
+          const SizedBox(width: 16),
+          InkWell(
+            onTap: () {
+              setState(() => _hideDeletedEntries = !_hideDeletedEntries);
+              _applyFilters();
+            },
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Checkbox(
+                  value: _hideDeletedEntries,
+                  visualDensity: VisualDensity.compact,
+                  onChanged: (v) {
+                    setState(() => _hideDeletedEntries = v ?? false);
+                    _applyFilters();
+                  },
+                ),
+                const Text("Hide Deleted Entries", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blueGrey)),
+              ],
+            ),
+          ),
           const Spacer(),
           ElevatedButton.icon(
             onPressed: _exportCSV,
@@ -174,24 +216,28 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
       color: const Color(0xFFD1D9E1),
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Text(
-        "Report Summary From: ${DateFormat('dd/MM/yyyy').format(_startDate)} To: ${DateFormat('dd/MM/yyyy').format(_endDate)}",
+        "Report Summary From: ${DateFormat('dd/MM/yyyy').format(_startDate)} To: ${DateFormat('dd/MM/yyyy').format(_endDate)} (Double-click row to Edit / Restore)",
         textAlign: TextAlign.center,
         style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Color(0xFF2C3E50)),
       ),
     );
   }
 
+  List<_ColInfo> _columns() => [
+    _ColInfo("date", "Date", flex: 1.0),
+    _ColInfo("entryNo", "Entry No", flex: 1.0),
+    _ColInfo("terminalId", "PC", flex: 0.7),
+    _ColInfo("status", "Status", flex: 1.0),
+    _ColInfo("product", "Product", flex: 2.8),
+    _ColInfo("reason", "Reason", flex: 1.8),
+    _ColInfo("doneBy", "Done By", flex: 1.0),
+    _ColInfo("netQty", "Net Qty", flex: 0.9, align: TextAlign.center),
+    _ColInfo("grandTotal", "L.Cost Diff", flex: 1.3, align: TextAlign.right),
+    _ColInfo("action", "Act", flex: 0.7, align: TextAlign.center),
+  ];
+
   Widget _buildDataGrid() {
-    final columns = [
-      _ColInfo("date", "Date", flex: 1.2),
-      _ColInfo("entryNo", "Entry No", flex: 1.2),
-      _ColInfo("product", "Product", flex: 3),
-      _ColInfo("reason", "Reason", flex: 2),
-      _ColInfo("doneBy", "Done By", flex: 1.2),
-      _ColInfo("netQty", "Net Qty", flex: 1, align: TextAlign.center),
-      _ColInfo("grandTotal", "L.Cost Diff", flex: 1.5, align: TextAlign.right),
-      _ColInfo("action", "Act", flex: 0.5, align: TextAlign.center),
-    ];
+    final columns = _columns();
 
     return Container(
       decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade400)),
@@ -253,56 +299,126 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
   }
 
   Widget _buildGridRow(StockAdjustment adj, List<_ColInfo> columns, int index) {
-    return Container(
-      height: 30,
-      color: index % 2 == 0 ? Colors.white : const Color(0xFFF9F9F9),
-      child: Row(
-        children: columns.map((col) {
-          String text = "";
-          Color textColor = Colors.black87;
-          switch (col.key) {
-            case 'date': text = DateFormat('dd/MM/yy').format(adj.date); break;
-            case 'entryNo': text = adj.entryNo; break;
-            case 'reason': text = adj.reason; break;
-            case 'doneBy': text = adj.doneBy; break;
-            case 'netQty':
-              int qty = _calculateNetQty(adj);
-              text = qty > 0 ? "+$qty" : qty.toString();
-              textColor = qty == 0 ? Colors.grey : (qty > 0 ? Colors.green.shade700 : Colors.red.shade700);
-              break;
-            case 'grandTotal':
-              text = adj.grandTotal.toStringAsFixed(2);
-              textColor = adj.grandTotal >= 0 ? Colors.green.shade700 : Colors.red.shade700;
-              break;
-            case 'product':
-              text = adj.items.map((i) => "${i.product.name} (${cleanBatch(i.product.batch)})").join(", ");
-              break;
-          }
+    final bool isDeleted = adj.isDeleted;
 
-          if (col.key == 'action') {
-            return Expanded(
-              flex: (col.flex * 10).toInt(),
-              child: Container(
-                decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade100, width: 0.5)),
-                child: IconButton(
-                  icon: const Icon(Icons.close, color: Colors.red, size: 14),
-                  padding: EdgeInsets.zero,
-                  onPressed: () => _confirmDelete(adj),
+    return InkWell(
+      onTap: () {
+        final now = DateTime.now();
+        if (_lastTapIndex == index && _lastTapTime != null && now.difference(_lastTapTime!) < const Duration(milliseconds: 350)) {
+          _lastTapTime = null;
+          _lastTapIndex = null;
+          Provider.of<AppProvider>(context, listen: false).openStockAdjustmentBatch(entryNo: adj.entryNo);
+        } else {
+          _lastTapIndex = index;
+          _lastTapTime = now;
+        }
+      },
+      child: DeletedEntryStyle.strikethroughRow(
+        isDeleted: isDeleted,
+        child: Container(
+          height: 30,
+          color: isDeleted ? Colors.transparent : (index % 2 == 0 ? Colors.white : const Color(0xFFF9F9F9)),
+          child: Row(
+            children: columns.map((col) {
+              if (col.key == 'action') {
+                return Expanded(
+                  flex: (col.flex * 10).toInt(),
+                  child: Container(
+                    decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade100, width: 0.5)),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        InkWell(
+                          onTap: () => Provider.of<AppProvider>(context, listen: false).openStockAdjustmentBatch(entryNo: adj.entryNo),
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.edit_outlined, color: Colors.blueGrey, size: 14),
+                          ),
+                        ),
+                        if (!isDeleted) ...[
+                          const SizedBox(width: 4),
+                          InkWell(
+                            onTap: () => _confirmDelete(adj),
+                            child: const Padding(
+                              padding: EdgeInsets.all(2),
+                              child: Icon(Icons.close, color: Colors.red, size: 14),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                );
+              }
+
+              if (col.key == 'terminalId') {
+                return Expanded(
+                  flex: (col.flex * 10).toInt(),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade100, width: 0.5)),
+                    alignment: Alignment.centerLeft,
+                    child: DeletedEntryStyle.terminalBadge(adj.terminalId, isDeleted: isDeleted),
+                  ),
+                );
+              }
+
+              if (col.key == 'status') {
+                return Expanded(
+                  flex: (col.flex * 10).toInt(),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade100, width: 0.5)),
+                    alignment: Alignment.centerLeft,
+                    child: isDeleted
+                        ? DeletedEntryStyle.deletedBadge()
+                        : const Text("Active", style: TextStyle(fontSize: 10, color: Colors.green, fontWeight: FontWeight.bold)),
+                  ),
+                );
+              }
+
+              String text = "";
+              Color textColor = Colors.black87;
+              switch (col.key) {
+                case 'date': text = DateFormat('dd/MM/yy').format(adj.date); break;
+                case 'entryNo': text = formatSaleDisplayNo(adj.entryNo); break;
+                case 'reason': text = adj.reason; break;
+                case 'doneBy': text = adj.doneBy; break;
+                case 'netQty':
+                  int qty = _calculateNetQty(adj);
+                  text = qty > 0 ? "+$qty" : qty.toString();
+                  textColor = qty == 0 ? Colors.grey : (qty > 0 ? Colors.green.shade700 : Colors.red.shade700);
+                  break;
+                case 'grandTotal':
+                  text = adj.grandTotal.toStringAsFixed(2);
+                  textColor = adj.grandTotal >= 0 ? Colors.green.shade700 : Colors.red.shade700;
+                  break;
+                case 'product':
+                  text = adj.items.map((i) => "${i.product.name} (${cleanBatch(i.product.batch)})").join(", ");
+                  break;
+              }
+
+              return Expanded(
+                flex: (col.flex * 10).toInt(),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade100, width: 0.5)),
+                  alignment: col.align == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
+                  child: Text(
+                    text,
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: isDeleted,
+                      fontSize: 11,
+                      fontWeight: col.key == 'entryNo' ? FontWeight.bold : FontWeight.normal,
+                      color: textColor,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-              ),
-            );
-          }
-
-          return Expanded(
-            flex: (col.flex * 10).toInt(),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade100, width: 0.5)),
-              alignment: col.align == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
-              child: Text(text, style: TextStyle(fontSize: 11, fontWeight: col.key == 'entryNo' ? FontWeight.bold : FontWeight.normal, color: textColor), overflow: TextOverflow.ellipsis),
-            ),
-          );
-        }).toList(),
+              );
+            }).toList(),
+          ),
+        ),
       ),
     );
   }
@@ -376,16 +492,7 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
   }
 
   Widget _buildGridFooter() {
-    final columns = [
-      _ColInfo("date", "Date", flex: 1.2),
-      _ColInfo("entryNo", "Entry No", flex: 1.2),
-      _ColInfo("product", "Product", flex: 3),
-      _ColInfo("reason", "Reason", flex: 2),
-      _ColInfo("doneBy", "Done By", flex: 1.2),
-      _ColInfo("netQty", "Net Qty", flex: 1, align: TextAlign.center),
-      _ColInfo("grandTotal", "L.Cost Diff", flex: 1.5, align: TextAlign.right),
-      _ColInfo("action", "", flex: 0.5),
-    ];
+    final columns = _columns();
 
     return Container(
       height: 30,
@@ -417,11 +524,12 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
   }
 
   String _calculateAggregation(String colKey, AggregationType type) {
-    if (type == AggregationType.none || _displayData.isEmpty) return "";
-    if (type == AggregationType.count) return "${_displayData.length} records";
+    final activeRows = _displayData.where((adj) => !adj.isDeleted).toList();
+    if (type == AggregationType.none || activeRows.isEmpty) return "";
+    if (type == AggregationType.count) return "${activeRows.length} records";
 
     List<double> values = [];
-    for (var adj in _displayData) {
+    for (var adj in activeRows) {
       if (colKey == 'grandTotal') values.add(adj.grandTotal);
       if (colKey == 'netQty') values.add(_calculateNetQty(adj).toDouble());
     }
@@ -429,26 +537,55 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
 
     switch (type) {
       case AggregationType.sum: return values.fold(0.0, (sum, v) => sum + v).toStringAsFixed(2);
+      case AggregationType.min: return values.reduce((a, b) => a < b ? a : b).toStringAsFixed(2);
+      case AggregationType.max: return values.reduce((a, b) => a > b ? a : b).toStringAsFixed(2);
+      case AggregationType.average: return (values.fold(0.0, (sum, v) => sum + v) / values.length).toStringAsFixed(2);
       default: return "";
     }
   }
 
-  void _confirmDelete(StockAdjustment adj) {
+  void _confirmDelete(StockAdjustment adj) async {
+    if (adj.isDeleted) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final displayNo = formatSaleDisplayNo(adj.entryNo);
+    final hasPerm = await PharmacyConvergenceHelper.verifyDeletePermission(
+      context,
+      provider,
+      entryDate: adj.date,
+      fromAnalysisOrReport: true,
+      entryLabel: 'Stock Adjustment #$displayNo',
+    );
+    if (!hasPerm || !mounted) return;
+
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text("Confirm Delete"),
-        content: Text("Are you sure you want to delete stock adjustment #${adj.entryNo}? This will revert the physical stock changes."),
+        title: const Text("Confirm Soft-Delete"),
+        content: Text("Are you sure you want to delete stock adjustment #$displayNo?\nOriginal totals & items stay visible as DELETED ENTRY and physical stock changes will be reverted."),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")),
           ElevatedButton(
             onPressed: () async {
               Navigator.pop(ctx);
               try {
-                await Provider.of<PharmacyProvider>(context, listen: false).deleteStockAdjustment(adj.entryNo);
-                _fetchData();
+                await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+                  context,
+                  provider,
+                  table: 'stock_adjustments',
+                  entryNo: adj.entryNo,
+                  expectedUpdatedAt: adj.updatedAt,
+                  productNameHint: adj.items.isNotEmpty ? adj.items.first.product.name : '',
+                );
+                await _fetchData();
                 if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Adjustment deleted and inventory stock restored!")));
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Adjustment marked as DELETED ENTRY and stock reverted!")));
+                }
+              } on BlockingEntriesException catch (blk) {
+                if (mounted) {
+                  await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
                 }
               } catch (e) {
                 if (mounted) {

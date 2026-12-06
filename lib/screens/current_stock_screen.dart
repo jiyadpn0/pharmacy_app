@@ -4,7 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../controllers/paginated_inventory_notifier.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../services/app_notification_service.dart';
+import '../services/blocking_dependency_service.dart';
+import '../services/server_config_service.dart';
 import '../services/sync_event_bus.dart';
 import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/erp_tooltip.dart';
@@ -109,6 +112,10 @@ class _CurrentStockScreenState extends State<CurrentStockScreen> {
 
   Future<void> _deleteAllStock(BuildContext context) async {
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'delete_all_stock')) {
+      return;
+    }
+    if (!context.mounted) return;
 
     bool isUnlocked = await PinUnlockDialog.show(
       context,
@@ -149,7 +156,9 @@ class _CurrentStockScreenState extends State<CurrentStockScreen> {
     );
 
     if (confirm == true && context.mounted) {
-      final res = await provider.deleteInventoryRecords('All Years');
+      final res = ServerConfigService.instance.isServerModeEnabled
+          ? await provider.performFullSystemWipe(selectedCategories: {'batches'})
+          : await provider.deleteInventoryRecords('All Years');
       if (context.mounted) {
         if (res['success'] == true) {
           _notifier.loadInitial(_searchCtrl.text, filterMode: _filterMode);
@@ -162,7 +171,7 @@ class _CurrentStockScreenState extends State<CurrentStockScreen> {
         } else {
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text(res['message'] ?? "Deletion failed"),
+              content: Text(res['message']?.toString() ?? res['error']?.toString() ?? "Deletion failed"),
               backgroundColor: Colors.orange,
             ),
           );
@@ -173,6 +182,18 @@ class _CurrentStockScreenState extends State<CurrentStockScreen> {
 
   Future<void> _deleteSingleBatch(BuildContext context, Product p) async {
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'delete_batch')) {
+      return;
+    }
+    if (!context.mounted) return;
+
+    bool isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Authorize Batch Deletion",
+      message: "Enter Master Security PIN to delete batch '${p.batch}' of '${p.name}'.",
+    );
+    if (!isUnlocked || !context.mounted) return;
 
     bool? confirm = await showDialog<bool>(
       context: context,
@@ -197,15 +218,40 @@ class _CurrentStockScreenState extends State<CurrentStockScreen> {
     );
 
     if (confirm == true && context.mounted) {
-      final res = await provider.deleteStockBatch(p.id, p.batch);
-      if (context.mounted) {
-        if (res['success'] == true) {
-          _notifier.loadInitial(_searchCtrl.text, filterMode: _filterMode);
+      try {
+        final res = await PharmacyConvergenceHelper.deleteStockBatchOnlineFirst(
+          context,
+          provider,
+          productId: p.id,
+          productName: p.name,
+          batchNumber: p.batch,
+        );
+        if (context.mounted) {
+          if (res['success'] == true) {
+            _notifier.loadInitial(_searchCtrl.text, filterMode: _filterMode);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text("Batch '${p.batch}' deleted permanently."),
+                backgroundColor: Colors.red,
+              ),
+            );
+          } else {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(res['message']?.toString() ?? "Failed to delete batch"),
+                backgroundColor: Colors.orange.shade800,
+              ),
+            );
+          }
+        }
+      } on BlockingEntriesException catch (err) {
+        if (context.mounted) {
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, err);
+        }
+      } catch (e) {
+        if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text("Batch '${p.batch}' deleted permanently."),
-              backgroundColor: Colors.red,
-            ),
+            SnackBar(content: Text("Failed to delete batch: $e"), backgroundColor: Colors.red),
           );
         }
       }
@@ -214,15 +260,27 @@ class _CurrentStockScreenState extends State<CurrentStockScreen> {
 
   Future<void> _reconcileStockFromLedger(BuildContext context) async {
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'reconcile_stock')) {
+      return;
+    }
+    if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text("Recalculating live stock from ground truth transaction ledger..."), duration: Duration(seconds: 2)),
     );
-    final msg = await provider.recalculateAllStockFromLedger();
-    if (context.mounted) {
-      _notifier.loadInitial(_searchCtrl.text, filterMode: _filterMode);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(msg), backgroundColor: Colors.teal.shade800),
-      );
+    try {
+      final msg = await PharmacyConvergenceHelper.reconcileBranchStockOnlineFirst(context, provider);
+      if (context.mounted) {
+        _notifier.loadInitial(_searchCtrl.text, filterMode: _filterMode);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(msg), backgroundColor: Colors.teal.shade800),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Stock reconciliation failed: $e"), backgroundColor: Colors.red),
+        );
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../services/daily_snapshot_service.dart';
 import '../services/server_config_service.dart';
 import '../widgets/app_date_picker.dart';
@@ -34,32 +35,35 @@ class _OwnerMobilePulseDialogState extends State<OwnerMobilePulseDialog> {
   Future<void> _loadSnapshot() async {
     setState(() => _isLoading = true);
     try {
-      final snap = await DailySnapshotService.instance.generateAndPushSnapshot(date: _selectedDate);
+      final snap = await DailySnapshotService.instance.generateLocalSnapshot(date: _selectedDate);
       if (mounted) {
         setState(() {
           _snapshot = snap;
           _isLoading = false;
-          _statusMessage = 'Snapshot synced with Cloud (${DateFormat('hh:mm a').format(DateTime.now())})';
+          _statusMessage = 'Loaded locally (${DateFormat('hh:mm a').format(DateTime.now())}) — click Capture & Push to upload';
         });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
           _isLoading = false;
-          _statusMessage = 'Loaded locally (Cloud sync notice: $e)';
+          _statusMessage = 'Error loading local snapshot: $e';
         });
       }
     }
   }
 
   Future<void> _forcePushLive() async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
     setState(() {
       _isLoading = true;
       _statusMessage = 'Recalculating & pushing snapshot to Supabase Cloud...';
     });
 
     try {
-      final snap = await DailySnapshotService.instance.generateAndPushSnapshot(date: _selectedDate);
+      final snap = await DailySnapshotService.instance.generateAndPushSnapshot(date: _selectedDate, pushToCloud: true);
       if (mounted) {
         setState(() {
           _snapshot = snap;

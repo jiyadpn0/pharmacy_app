@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:async';
 import '../providers/app_provider.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_realtime_sync_helper.dart';
 import '../providers/mdi_controller.dart';
 import '../widgets/window_controls_bar.dart';
 import '../widgets/draggable_modal.dart';
@@ -38,6 +39,8 @@ import '../services/daily_snapshot_service.dart';
 import '../widgets/owner_mobile_pulse_dialog.dart';
 import '../widgets/first_run_wizard_dialog.dart';
 import '../widgets/sync_health_badge.dart';
+import '../services/pure_cloud_service.dart';
+import '../services/report_cache_service.dart';
 
 class MainShell extends StatefulWidget {
   const MainShell({super.key});
@@ -53,6 +56,8 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
   Timer? _cloudSyncTimer;
   Timer? _hourlySyncTimer;
   Timer? _startupHealthTimer;
+  Timer? _startupListenersTimer;
+  Timer? _lanEventDebounceTimer;
   bool _wasConnected = ServerConfigService.instance.isConnected;
   Future<int>? _unsyncedCountFuture;
   StreamSubscription? _syncBusSubscription;
@@ -66,6 +71,219 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
   }
 
   bool _initialStartupSyncTriggered = false;
+
+  void _triggerDebouncedLanOrRealtimeSync() {
+    _lanEventDebounceTimer?.cancel();
+    _lanEventDebounceTimer = Timer(const Duration(milliseconds: 400), () async {
+      if (!mounted) return;
+      if (!ServerConfigService.instance.isWiping) {
+        final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+        await SupabaseSyncService.instance.syncPendingCloudSalesAndPurchases(pharmacy: pharmacy);
+        if (!SupabaseSyncService.instance.isSyncing) {
+          final pulled = await SupabaseSyncService.instance.syncAllPendingData();
+          if (pulled && mounted) {
+            pharmacy.scheduleDebouncedInventorySync();
+          }
+        } else {
+          pharmacy.scheduleDebouncedInventorySync();
+        }
+      }
+    });
+  }
+
+  void _handleIncomingLanEvent(Map<String, dynamic> event) {
+    if (!mounted || ServerConfigService.instance.isWiping) return;
+    final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+    final action = event['action']?.toString() ?? '';
+    final payload = event['payload'];
+    final eventId = (payload is Map<String, dynamic>)
+        ? (payload['event_id']?.toString() ?? payload['entry_no']?.toString() ?? '')
+        : '';
+
+    LanSyncService.instance.handleIncomingEvent(eventId, () async {
+      if (!mounted) return;
+      switch (action) {
+        case 'SALE_SAVED':
+        case 'SALE_COMPLETED':
+          ReportCacheService.instance.invalidate();
+          if (payload is Map<String, dynamic>) {
+            final inner = (payload['payload'] is Map<String, dynamic>)
+                ? payload['payload'] as Map<String, dynamic>
+                : payload;
+            final header = inner['header'];
+            final items = inner['items'];
+            if (header is Map<String, dynamic>) {
+              await PharmacyRealtimeSyncHelper.applyRemoteRealtimeUpdate(pharmacy, 'sales_invoices', 'INSERT', [header]);
+            }
+            if (items is List && items.isNotEmpty) {
+              await PharmacyRealtimeSyncHelper.applyRemoteRealtimeUpdate(pharmacy, 'sales_items', 'INSERT', items);
+            }
+          }
+          if (payload is Map<String, dynamic> && payload.containsKey('batch_deductions')) {
+            final deductions = payload['batch_deductions'] as List;
+            for (final item in deductions) {
+              if (item is Map<String, dynamic>) {
+                await DbHelper.instance.deductBatchStock(
+                  batchId: item['batch_id'] ?? item['batch_number'],
+                  productId: item['product_id']?.toString(),
+                  qty: (item['quantity_deducted'] ?? item['qty'] ?? 0) as num,
+                );
+              }
+            }
+            SyncEventBus.instance.notifyTableChanged('stock_batches');
+            SyncEventBus.instance.notifyTableChanged('sales_invoices');
+            pharmacy.scheduleDebouncedInventorySync();
+          } else if (payload is Map<String, dynamic> && payload.containsKey('items') && payload['items'] is List) {
+            final items = payload['items'] as List;
+            for (final item in items) {
+              if (item is Map<String, dynamic>) {
+                await DbHelper.instance.deductBatchStock(
+                  batchId: item['batch_number'] ?? item['batch_id'],
+                  productId: item['product_id']?.toString(),
+                  qty: (item['qty'] ?? 0) as num,
+                );
+              }
+            }
+            SyncEventBus.instance.notifyTableChanged('stock_batches');
+            SyncEventBus.instance.notifyTableChanged('sales_invoices');
+            pharmacy.scheduleDebouncedInventorySync();
+          } else {
+            _triggerDebouncedLanOrRealtimeSync();
+          }
+          break;
+        case 'STOCK_DECREMENT':
+        case 'STOCK_UPDATE':
+          ReportCacheService.instance.invalidate();
+          final List<dynamic> batchList = (payload is List) ? List<dynamic>.from(payload) : <dynamic>[payload];
+          await PharmacyRealtimeSyncHelper.applyRemoteRealtimeUpdate(pharmacy, 'stock_batches', 'UPDATE', batchList);
+          break;
+        case 'PURCHASE':
+        case 'PURCHASE_SAVED':
+          ReportCacheService.instance.invalidate();
+          if (payload is Map<String, dynamic>) {
+            final inner = (payload['payload'] is Map<String, dynamic>)
+                ? payload['payload'] as Map<String, dynamic>
+                : payload;
+            final header = inner['header'];
+            final items = inner['items'];
+            if (header is Map<String, dynamic>) {
+              await PharmacyRealtimeSyncHelper.applyRemoteRealtimeUpdate(pharmacy, 'purchase_entries', 'INSERT', [header]);
+            }
+            if (items is List && items.isNotEmpty) {
+              await PharmacyRealtimeSyncHelper.applyRemoteRealtimeUpdate(pharmacy, 'purchase_items', 'INSERT', items);
+            }
+          }
+          _triggerDebouncedLanOrRealtimeSync();
+          break;
+        case 'DOC_VOIDED':
+          ReportCacheService.instance.invalidate();
+          PureCloudService.invalidateNavCache();
+          final table = (payload is Map<String, dynamic>) ? (payload['table']?.toString() ?? '') : '';
+          final entryNo = (payload is Map<String, dynamic>) ? (payload['entry_no']?.toString() ?? '') : '';
+          if (table.isNotEmpty && entryNo.isNotEmpty) {
+            final keyCol = (table == 'stock_write_offs') ? 'id' : 'entry_no';
+            final db = await DbHelper.instance.database;
+            await DbHelper.instance.runWriteTransaction((txn) async {
+              await txn.update(
+                table,
+                {'is_deleted': 1, 'is_synced': 1},
+                where: '$keyCol = ? OR $keyCol LIKE ?',
+                whereArgs: [entryNo, '%_$entryNo'],
+              );
+            });
+            pharmacy.invalidateNavCache(table);
+            await pharmacy.recalculateAllStockFromLedgerInternal(db);
+            await pharmacy.syncInventoryFromDb();
+            SyncEventBus.instance.notifyTableChanged(table);
+          }
+          SyncEventBus.instance.notifyTableChanged('stock_batches');
+          _triggerDebouncedLanOrRealtimeSync();
+          break;
+        case 'BATCH_DELETED':
+          ReportCacheService.instance.invalidate();
+          pharmacy.invalidateSearchProductsCache();
+          if (payload is Map<String, dynamic>) {
+            final pId = payload['product_id']?.toString().trim() ?? '';
+            final bNo = payload['batch_number']?.toString().trim() ?? '';
+            if (pId.isNotEmpty && bNo.isNotEmpty) {
+              await DbHelper.instance.runWriteTransaction((txn) async {
+                await txn.delete(
+                  'stock_batches',
+                  where: 'product_id = ? AND LOWER(TRIM(batch_number)) = LOWER(TRIM(?))',
+                  whereArgs: [pId, bNo],
+                );
+              });
+            }
+          }
+          await pharmacy.syncInventoryFromDb();
+          SyncEventBus.instance.notifyTableChanged('stock_batches');
+          break;
+        case 'PRODUCT_DELETED':
+          ReportCacheService.instance.invalidate();
+          pharmacy.invalidateSearchProductsCache();
+          if (payload is Map<String, dynamic>) {
+            final pId = payload['product_id']?.toString().trim() ?? '';
+            if (pId.isNotEmpty) {
+              await DbHelper.instance.runWriteTransaction((txn) async {
+                await txn.update(
+                  'product_master',
+                  {'is_active': 0, 'is_deleted': 1, 'is_synced': 1},
+                  where: 'id = ?',
+                  whereArgs: [pId],
+                );
+                await txn.update(
+                  'stock_batches',
+                  {'is_active': 0, 'is_deleted': 1, 'is_synced': 1},
+                  where: 'product_id = ?',
+                  whereArgs: [pId],
+                );
+              });
+            }
+          }
+          await pharmacy.loadFromDatabase();
+          SyncEventBus.instance.notifyTableChanged('product_master');
+          SyncEventBus.instance.notifyTableChanged('stock_batches');
+          break;
+        case 'PRODUCT_MERGED':
+          ReportCacheService.instance.invalidate();
+          pharmacy.invalidateSearchProductsCache();
+          if (payload is Map<String, dynamic>) {
+            final keepId = payload['keep_product_id']?.toString().trim() ?? '';
+            final delId = payload['delete_product_id']?.toString().trim() ?? '';
+            if (keepId.isNotEmpty && delId.isNotEmpty && keepId != delId) {
+              await pharmacy.mergeProducts(keepProductId: keepId, deleteProductId: delId);
+            }
+          }
+          SyncEventBus.instance.notifyTableChanged('product_master');
+          SyncEventBus.instance.notifyTableChanged('stock_batches');
+          break;
+        case 'STOCK_RECONCILED':
+        case 'BATCHES_CONSOLIDATED':
+          ReportCacheService.instance.invalidate();
+          pharmacy.invalidateSearchProductsCache();
+          final db = await DbHelper.instance.database;
+          await pharmacy.recalculateAllStockFromLedgerInternal(db);
+          await pharmacy.syncInventoryFromDb();
+          SyncEventBus.instance.notifyTableChanged('stock_batches');
+          _triggerDebouncedLanOrRealtimeSync();
+          break;
+        case 'CLEANUP_INVALID_PRODUCTS':
+        case 'BULK_IMPORT':
+        case 'BULK_DELETE':
+        case 'DB_REFRESHED':
+          ReportCacheService.instance.invalidate();
+          pharmacy.invalidateSearchProductsCache();
+          _triggerDebouncedLanOrRealtimeSync();
+          await pharmacy.syncInventoryFromDb();
+          SyncEventBus.instance.notifyTableChanged('product_master');
+          SyncEventBus.instance.notifyTableChanged('stock_batches');
+          break;
+        default:
+          _triggerDebouncedLanOrRealtimeSync();
+          break;
+      }
+    });
+  }
 
   void _handleConnectionChange() {
     if (!mounted) return;
@@ -83,11 +301,7 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
 
     if (ServerConfigService.instance.isLanSyncEnabled) {
       if (!LanSyncService.instance.isListening) {
-        LanSyncService.instance.initLanListener(onLanEvent: (event) {
-          if (!mounted) return;
-          final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
-          pharmacy.scheduleDebouncedInventorySync();
-        });
+        LanSyncService.instance.initLanListener(onLanEvent: _handleIncomingLanEvent);
       }
     } else {
       LanSyncService.instance.stopLanListener();
@@ -224,121 +438,17 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
         }
       };
 
-      Timer? eventDebounceTimer;
-      void triggerDebouncedSync() {
-        eventDebounceTimer?.cancel();
-        eventDebounceTimer = Timer(const Duration(milliseconds: 400), () async {
-          if (!mounted) return;
-          if (!ServerConfigService.instance.isWiping) {
-            final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
-            await SupabaseSyncService.instance.syncPendingCloudSalesAndPurchases(pharmacy: pharmacy);
-            if (!SupabaseSyncService.instance.isSyncing) {
-              final pulled = await SupabaseSyncService.instance.syncAllPendingData();
-              if (pulled && mounted) {
-                pharmacy.scheduleDebouncedInventorySync();
-              }
-            } else {
-              // Even if Supabase sync is running, reflect local changes immediately!
-              pharmacy.scheduleDebouncedInventorySync();
-            }
-          }
-        });
-      }
-
       // Staggered startup initialization of LAN and Supabase Realtime Sync Listeners
       // Delaying by 3 seconds guarantees the UI is completely mounted and rendered without blocking Win32 message pump
-      Future.delayed(const Duration(seconds: 3), () async {
+      _startupListenersTimer?.cancel();
+      _startupListenersTimer = Timer(const Duration(seconds: 3), () async {
         if (!mounted) return;
-        
+
         // 1. Initialize Ultra-fast LAN Socket Listener (1ms LAN Sync)
         if (ServerConfigService.instance.isLanSyncEnabled) {
           try {
             await LanSyncService.instance.initLanListener(
-              onLanEvent: (event) async {
-                if (mounted && !ServerConfigService.instance.isWiping) {
-                  final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
-                  final action = event['action']?.toString() ?? '';
-                  final payload = event['payload'];
-                  final eventId = (payload is Map<String, dynamic>)
-                      ? (payload['event_id']?.toString() ?? payload['entry_no']?.toString() ?? '')
-                      : '';
-
-                  LanSyncService.instance.handleIncomingEvent(eventId, () async {
-                    switch (action) {
-                      case 'SALE_SAVED':
-                      case 'SALE_COMPLETED':
-                        if (payload is Map<String, dynamic>) {
-                          final inner = (payload['payload'] is Map<String, dynamic>)
-                              ? payload['payload'] as Map<String, dynamic>
-                              : payload;
-                          final header = inner['header'];
-                          final items = inner['items'];
-                          if (header is Map<String, dynamic>) {
-                            await pharmacy.applyRemoteRealtimeUpdate('sales_invoices', 'INSERT', [header]);
-                          }
-                          if (items is List && items.isNotEmpty) {
-                            await pharmacy.applyRemoteRealtimeUpdate('sales_items', 'INSERT', items);
-                          }
-                        }
-                        if (payload is Map<String, dynamic> && payload.containsKey('batch_deductions')) {
-                          final deductions = payload['batch_deductions'] as List;
-                          for (final item in deductions) {
-                            if (item is Map<String, dynamic>) {
-                              await DbHelper.instance.deductBatchStock(
-                                batchId: item['batch_id'] ?? item['batch_number'],
-                                productId: item['product_id']?.toString(),
-                                qty: (item['quantity_deducted'] ?? item['qty'] ?? 0) as num,
-                              );
-                            }
-                          }
-                          SyncEventBus.instance.emit(TableChangedEvent('stock_batches'));
-                          pharmacy.scheduleDebouncedInventorySync();
-                        } else if (payload is Map<String, dynamic> && payload.containsKey('items') && payload['items'] is List) {
-                          final items = payload['items'] as List;
-                          for (final item in items) {
-                            if (item is Map<String, dynamic>) {
-                              await DbHelper.instance.deductBatchStock(
-                                batchId: item['batch_number'] ?? item['batch_id'],
-                                productId: item['product_id']?.toString(),
-                                qty: (item['qty'] ?? 0) as num,
-                              );
-                            }
-                          }
-                          SyncEventBus.instance.emit(TableChangedEvent('stock_batches'));
-                          pharmacy.scheduleDebouncedInventorySync();
-                        } else {
-                          triggerDebouncedSync();
-                        }
-                        break;
-                      case 'STOCK_DECREMENT':
-                      case 'STOCK_UPDATE':
-                        final List<dynamic> batchList = (payload is List) ? List<dynamic>.from(payload) : <dynamic>[payload];
-                        await pharmacy.applyRemoteRealtimeUpdate('stock_batches', 'UPDATE', batchList);
-                        break;
-                      case 'PURCHASE':
-                      case 'PURCHASE_SAVED':
-                        if (payload is Map<String, dynamic>) {
-                          final inner = (payload['payload'] is Map<String, dynamic>)
-                              ? payload['payload'] as Map<String, dynamic>
-                              : payload;
-                          final header = inner['header'];
-                          final items = inner['items'];
-                          if (header is Map<String, dynamic>) {
-                            await pharmacy.applyRemoteRealtimeUpdate('purchase_entries', 'INSERT', [header]);
-                          }
-                          if (items is List && items.isNotEmpty) {
-                            await pharmacy.applyRemoteRealtimeUpdate('purchase_items', 'INSERT', items);
-                          }
-                        }
-                        triggerDebouncedSync();
-                        break;
-                      default:
-                        triggerDebouncedSync();
-                        break;
-                    }
-                  });
-                }
-              },
+              onLanEvent: _handleIncomingLanEvent,
             );
           } catch (e) {
             debugPrint("LanSyncService startup init note: $e");
@@ -352,8 +462,8 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
             _initialStartupSyncTriggered = true;
             final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
             unawaited(() async {
-              // PHASE 1: Master Catalog Initial Verification / Download
-              await SupabaseSyncService.instance.ensureMasterCatalogDownloaded(pharmacy: pharmacy);
+              // PHASE 1: Automated Fresh PC Bootstrap & Master Catalog Initial Verification
+              await SupabaseSyncService.instance.bootstrapFreshTerminal(pharmacy: pharmacy);
               if (!mounted) return;
 
               // PHASE 2: Initialize Realtime WebSocket Listeners & Catch-up Sync post-Phase 1
@@ -365,9 +475,11 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
                       Future.microtask(() async {
                         if (!mounted) return;
                         LanSyncService.instance.handleIncomingEventsBatch(rows, (validRows) async {
-                          await pharmacy.applyRemoteRealtimeUpdate(tableName, eventType, validRows);
-                          // Instantly refresh recent documents so new bills appear on screen in real time
-                          if (tableName == 'purchase_entries' || tableName == 'sales_invoices') {
+                          await PharmacyRealtimeSyncHelper.applyRemoteRealtimeUpdate(pharmacy, tableName, eventType, validRows);
+                          // Instantly refresh recent documents and navigation cache so new bills appear on screen in real time
+                          if (tableName == 'purchase_entries' || tableName == 'sales_invoices' || tableName == 'sales_return_invoices' || tableName == 'purchase_return_entries') {
+                            pharmacy.invalidateNavCache(tableName);
+                            PureCloudService.invalidateNavCache();
                             pharmacy.scheduleDebouncedInventorySync();
                           }
                         });
@@ -375,7 +487,7 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
                     }
                   },
                   onRealtimeEvent: () {
-                    triggerDebouncedSync();
+                    _triggerDebouncedLanOrRealtimeSync();
                   },
                 );
               } catch (e) {
@@ -423,6 +535,8 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
     _cloudSyncTimer?.cancel();
     _hourlySyncTimer?.cancel();
     _startupHealthTimer?.cancel();
+    _startupListenersTimer?.cancel();
+    _lanEventDebounceTimer?.cancel();
     DailySnapshotService.instance.stopMidnightScheduler();
     LanSyncService.instance.dispose();
     _syncBusSubscription?.cancel();
@@ -439,6 +553,11 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
     if (state == AppLifecycleState.resumed) {
       if (ServerConfigService.instance.isServerModeEnabled) {
         unawaited(SupabaseRealtimeService.instance.ensureRealtimeListenersActive());
+        unawaited(DeltaSyncService.instance.triggerReconnectionCatchupSync());
+        unawaited(ServerConfigService.instance.checkConnectionNow());
+      }
+      if (ServerConfigService.instance.isLanSyncEnabled) {
+        unawaited(LanSyncService.instance.broadcastDiscoveryPing());
       }
     }
   }
@@ -1817,36 +1936,7 @@ class _MainShellState extends State<MainShell> with WindowListener, WidgetsBindi
           children: [
             // 0. LIVE CLOUD & LAN SYNC SENTINEL BADGE
             const SyncHealthBadge(isDark: true),
-            const SizedBox(width: 4),
-
-            // 1. LIVE PC vs CLOUD STOCK COMPARISON BUTTON
-            InkWell(
-              onTap: () => LiveSystemCountsDialog.show(context),
-              borderRadius: BorderRadius.circular(6),
-              child: Tooltip(
-                message: "Compare Live PC Stock vs Supabase Cloud Inventory Counts",
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.teal.shade900.withValues(alpha: 0.6),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: Colors.tealAccent, width: 1.0),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.compare_arrows_rounded, color: Colors.tealAccent, size: 13),
-                      SizedBox(width: 4),
-                      Text(
-                        "PC vs CLOUD",
-                        style: TextStyle(color: Colors.tealAccent, fontSize: 10, fontWeight: FontWeight.bold),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 6),
 
             // 1.5 OWNER MOBILE PULSE & DAILY SNAPSHOT BUTTON
             InkWell(

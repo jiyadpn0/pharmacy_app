@@ -109,85 +109,89 @@ class WhatsAppService {
     required String recipientName,
   }) async {
     final phoneCtrl = TextEditingController(text: defaultPhone);
-    return showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF1E293B),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-        title: Row(
-          children: [
-            const Icon(Icons.phone_outlined, color: Color(0xFF25D366)),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                title,
-                style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-              ),
-            ),
-          ],
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (recipientName.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 10),
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E293B),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          title: Row(
+            children: [
+              const Icon(Icons.phone_outlined, color: Color(0xFF25D366)),
+              const SizedBox(width: 8),
+              Expanded(
                 child: Text(
-                  "Recipient: ${recipientName.toUpperCase()}",
-                  style: const TextStyle(color: Colors.tealAccent, fontSize: 13, fontWeight: FontWeight.w600),
+                  title,
+                  style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
                 ),
               ),
-            TextField(
-              controller: phoneCtrl,
-              keyboardType: TextInputType.phone,
-              autofocus: true,
-              style: const TextStyle(color: Colors.white, fontSize: 15),
-              decoration: InputDecoration(
-                labelText: "Receiver's WhatsApp Number",
-                labelStyle: const TextStyle(color: Colors.tealAccent),
-                hintText: "e.g. 9876543210",
-                hintStyle: const TextStyle(color: Colors.white38),
-                filled: true,
-                fillColor: const Color(0xFF0F172A),
-                prefixIcon: const Icon(Icons.phone, color: Colors.tealAccent),
-                border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-              ),
-            ),
-            const SizedBox(height: 10),
-            const Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.info_outline_rounded, color: Colors.tealAccent, size: 16),
-                SizedBox(width: 6),
-                Expanded(
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (recipientName.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
                   child: Text(
-                    "The PDF will be automatically copied to Clipboard. Once WhatsApp opens, press Ctrl + V in the chat box to attach the document!",
-                    style: TextStyle(color: Colors.white70, fontSize: 11, height: 1.3),
+                    "Recipient: ${recipientName.toUpperCase()}",
+                    style: const TextStyle(color: Colors.tealAccent, fontSize: 13, fontWeight: FontWeight.w600),
                   ),
                 ),
-              ],
+              TextField(
+                controller: phoneCtrl,
+                keyboardType: TextInputType.phone,
+                autofocus: true,
+                style: const TextStyle(color: Colors.white, fontSize: 15),
+                decoration: InputDecoration(
+                  labelText: "Receiver's WhatsApp Number",
+                  labelStyle: const TextStyle(color: Colors.tealAccent),
+                  hintText: "e.g. 9876543210",
+                  hintStyle: const TextStyle(color: Colors.white38),
+                  filled: true,
+                  fillColor: const Color(0xFF0F172A),
+                  prefixIcon: const Icon(Icons.phone, color: Colors.tealAccent),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.info_outline_rounded, color: Colors.tealAccent, size: 16),
+                  SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      "The PDF will be automatically copied to Clipboard. Once WhatsApp opens, press Ctrl + V in the chat box to attach the document!",
+                      style: TextStyle(color: Colors.white70, fontSize: 11, height: 1.3),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text("CANCEL", style: TextStyle(color: Colors.grey)),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF25D366),
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              ),
+              onPressed: () => Navigator.pop(ctx, phoneCtrl.text.trim()),
+              icon: const Icon(Icons.send_rounded, size: 18),
+              label: const Text("SEND WHATSAPP", style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, null),
-            child: const Text("CANCEL", style: TextStyle(color: Colors.grey)),
-          ),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFF25D366),
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            ),
-            onPressed: () => Navigator.pop(ctx, phoneCtrl.text.trim()),
-            icon: const Icon(Icons.send_rounded, size: 18),
-            label: const Text("SEND WHATSAPP", style: TextStyle(fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ),
-    );
+      );
+    } finally {
+      phoneCtrl.dispose();
+    }
   }
 
   /// Sends a Sales Invoice summary receipt AND generates + copies PDF to Clipboard for instant Ctrl+V attachment.

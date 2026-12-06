@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -5,6 +6,7 @@ import 'package:excel/excel.dart' as excel_lib;
 import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart' as p_path;
 import '../providers/pharmacy_provider.dart';
+import '../services/sync_event_bus.dart';
 import '../utils/theme_constants.dart';
 import '../utils/search_debouncer.dart';
 import '../utils/app_formatters.dart';
@@ -26,11 +28,18 @@ class _RealtimeStockScreenState extends State<RealtimeStockScreen> {
   String _selectedCategory = "ALL";
   String _searchQuery = "";
   bool _isExporting = false;
+  StreamSubscription<dynamic>? _syncSub;
 
   @override
   void initState() {
     super.initState();
     _searchCtrl.addListener(_onSearchChanged);
+    _syncSub = SyncEventBus.instance.stream.listen((event) {
+      final table = event is TableChangedEvent ? event.tableName : event?.toString();
+      if (table == 'stock_batches' || table == 'product_master') {
+        if (mounted) setState(() {});
+      }
+    });
   }
 
   void _onSearchChanged() {
@@ -45,6 +54,7 @@ class _RealtimeStockScreenState extends State<RealtimeStockScreen> {
 
   @override
   void dispose() {
+    _syncSub?.cancel();
     _searchCtrl.removeListener(_onSearchChanged);
     _searchCtrl.dispose();
     _horizontalScrollCtrl.dispose();

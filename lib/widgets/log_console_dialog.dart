@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:google_fonts/google_fonts.dart';
 import '../utils/app_logger.dart';
 
 class LogConsoleDialog extends StatefulWidget {
@@ -16,6 +16,23 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
   String _selectedCategory = "ALL";
   bool _autoScroll = true;
   String _searchQuery = "";
+  bool _pendingRefresh = false;
+
+  TextStyle _monoStyle({
+    double? fontSize,
+    FontWeight? fontWeight,
+    Color? color,
+    double? height,
+  }) {
+    return TextStyle(
+      fontFamily: 'Consolas',
+      fontFamilyFallback: const ['Courier New', 'monospace'],
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      color: color,
+      height: height,
+    );
+  }
 
   final List<String> _categories = [
     "ALL",
@@ -42,7 +59,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
   void _onNewLogArrived() {
     if (_autoScroll && _scrollController.hasClients) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
+        if (mounted && _scrollController.hasClients) {
           _scrollController.animateTo(
             _scrollController.position.maxScrollExtent,
             duration: const Duration(milliseconds: 200),
@@ -51,7 +68,19 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
         }
       });
     }
-    if (mounted) setState(() {});
+    if (!mounted || _pendingRefresh) return;
+    final phase = SchedulerBinding.instance.schedulerPhase;
+    if (phase == SchedulerPhase.persistentCallbacks ||
+        phase == SchedulerPhase.midFrameMicrotasks ||
+        phase == SchedulerPhase.transientCallbacks) {
+      _pendingRefresh = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _pendingRefresh = false;
+        if (mounted) setState(() {});
+      });
+    } else {
+      setState(() {});
+    }
   }
 
   @override
@@ -269,6 +298,30 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
 
               // Action Buttons
               ElevatedButton.icon(
+                icon: const Icon(Icons.content_copy_rounded, size: 14),
+                label: const Text("COPY ALL LOGS", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: const Color(0xFF10B981),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                ),
+                onPressed: () async {
+                  await AppLogger.instance.copyAllToClipboard();
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text("Copied 100% of ALL raw diagnostic logs (${AppLogger.instance.logs.length}) to clipboard! Paste directly into chat."),
+                        backgroundColor: const Color(0xFF059669),
+                        duration: const Duration(seconds: 3),
+                      ),
+                    );
+                  }
+                },
+              ),
+              const SizedBox(width: 8),
+
+              ElevatedButton.icon(
                 icon: const Icon(Icons.copy_rounded, size: 14),
                 label: const Text("COPY FILTERED", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                 style: ElevatedButton.styleFrom(
@@ -403,7 +456,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
             children: [
               Text(
                 "[${entry.timeFormatted}]",
-                style: GoogleFonts.firaCode(fontSize: 11, color: Colors.white38),
+                style: _monoStyle(fontSize: 11, color: Colors.white38),
               ),
               const SizedBox(width: 8),
               Container(
@@ -415,7 +468,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
                 ),
                 child: Text(
                   entry.category,
-                  style: GoogleFonts.firaCode(
+                  style: _monoStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.bold,
                     color: catColor,
@@ -425,7 +478,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
               const SizedBox(width: 8),
               Text(
                 "#${entry.id}",
-                style: GoogleFonts.firaCode(fontSize: 10, color: Colors.white24),
+                style: _monoStyle(fontSize: 10, color: Colors.white24),
               ),
               const Spacer(),
               IconButton(
@@ -442,7 +495,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
           const SizedBox(height: 4),
           SelectableText(
             entry.message,
-            style: GoogleFonts.firaCode(
+            style: _monoStyle(
               fontSize: 12,
               color: entry.level == LogLevel.error ? const Color(0xFFFF8A80) : Colors.white,
               height: 1.3,
@@ -459,7 +512,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
               ),
               child: SelectableText(
                 "Details: ${entry.details}",
-                style: GoogleFonts.firaCode(fontSize: 11, color: Colors.cyanAccent.shade100),
+                style: _monoStyle(fontSize: 11, color: Colors.cyanAccent.shade100),
               ),
             ),
           ],
@@ -474,7 +527,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
               ),
               child: SelectableText(
                 "Exception: ${entry.error}",
-                style: GoogleFonts.firaCode(fontSize: 11, color: Colors.redAccent),
+                style: _monoStyle(fontSize: 11, color: Colors.redAccent),
               ),
             ),
           ],
@@ -483,7 +536,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
             ExpansionTile(
               dense: true,
               tilePadding: EdgeInsets.zero,
-              title: Text("Stack Trace", style: GoogleFonts.firaCode(fontSize: 10, color: Colors.amberAccent)),
+              title: Text("Stack Trace", style: _monoStyle(fontSize: 10, color: Colors.amberAccent)),
               children: [
                 Container(
                   width: double.infinity,
@@ -491,7 +544,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
                   color: Colors.black45,
                   child: SelectableText(
                     entry.stackTrace!,
-                    style: GoogleFonts.firaCode(fontSize: 10, color: Colors.white54),
+                    style: _monoStyle(fontSize: 10, color: Colors.white54),
                   ),
                 ),
               ],
@@ -543,7 +596,7 @@ class _LogConsoleDialogState extends State<LogConsoleDialog> {
           const Spacer(),
           Text(
             "Auto-Purges at 5,000 entries",
-            style: TextStyle(color: Colors.white24, fontSize: 10, fontFamily: GoogleFonts.firaCode().fontFamily),
+            style: _monoStyle(color: Colors.white24, fontSize: 10),
           ),
         ],
       ),

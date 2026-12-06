@@ -42,10 +42,9 @@ class PurchaseFooter extends StatelessWidget {
     final c = AppColors.of(context);
     final s1Title = section1Title ?? recentPurchasesTitle ?? "Recent Purchases";
     final s1Headers = section1Headers ?? [
-      {'title': 'Entry', 'width': 80.0}, 
-      {'title': 'Inv No', 'flex': 1}, 
-      {'title': 'Wholesale', 'width': 70.0}, 
-      {'title': 'Amount', 'width': 50.0, 'align': Alignment.centerRight}
+      {'title': 'Entry', 'flex': 1}, 
+      {'title': 'Wholesale', 'flex': 3}, 
+      {'title': 'Amount', 'flex': 2, 'align': Alignment.centerRight}
     ];
 
     final s2Title = section2Title ?? (historyProductName.isEmpty ? "Purchase History" : "Purchase History of $historyProductName");
@@ -61,35 +60,59 @@ class PurchaseFooter extends StatelessWidget {
     ];
 
     return Container(
-      height: 165,
+      height: 180,
       color: c.background,
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
       child: Row(children: [
         // SECTION 1
         Expanded(
           flex: section1Flex, 
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start, 
-            children: [
-              _footerTitle(s1Title), 
-              _footerTableHdr(s1Headers), 
-              Expanded(child: recentPurchasesList)
-            ]
-          )
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const minW = 210.0;
+              final w = constraints.maxWidth < minW ? minW : constraints.maxWidth;
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: w,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start, 
+                    children: [
+                      _footerTitle(s1Title), 
+                      _footerTableHdr(s1Headers), 
+                      Expanded(child: recentPurchasesList)
+                    ]
+                  ),
+                ),
+              );
+            },
+          ),
         ),
         const SizedBox(width: 10),
 
         // SECTION 2
         Expanded(
           flex: section2Flex, 
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start, 
-            children: [
-              _footerTitle(s2Title), 
-              _footerTableHdr(s2Headers), 
-              Expanded(child: purchaseHistoryList)
-            ]
-          )
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              const minW = 440.0;
+              final w = constraints.maxWidth < minW ? minW : constraints.maxWidth;
+              return SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: w,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start, 
+                    children: [
+                      _footerTitle(s2Title), 
+                      _footerTableHdr(s2Headers), 
+                      Expanded(child: purchaseHistoryList)
+                    ]
+                  ),
+                ),
+              );
+            },
+          ),
         ),
         const SizedBox(width: 10),
 
@@ -125,10 +148,70 @@ class PurchaseFooter extends StatelessWidget {
     );
   }
 
-  Widget _footerTitle(String title) => Padding(padding: const EdgeInsets.only(bottom: 2), child: Text(title, style: const TextStyle(color: Colors.blueAccent, fontSize: 12, fontWeight: FontWeight.bold)));
+  Widget _footerTitle(String title) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: Colors.blueAccent, fontSize: 12, fontWeight: FontWeight.bold),
+            ),
+          ),
+          if (title.contains("Recent")) ...[
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: Colors.green.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.green.shade400, width: 0.6),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 5,
+                    height: 5,
+                    decoration: const BoxDecoration(color: Colors.green, shape: BoxShape.circle),
+                  ),
+                  const SizedBox(width: 3),
+                  Text(
+                    "LIVE",
+                    style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.bold, color: Colors.green.shade800),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 
-  Widget _footerTableHdr(List<Map<String, dynamic>> cols) => Container(height: 22, color: const Color(0xFF334155), child: Row(children: cols.map((c) {
-    Widget cell = Container(padding: const EdgeInsets.symmetric(horizontal: 4), alignment: c['align'] ?? Alignment.centerLeft, child: Text(c['title'], style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold)));
-    return c['width'] != null ? SizedBox(width: (c['width'] as num).toDouble(), child: cell) : Expanded(flex: c['flex'] ?? 1, child: cell);
-  }).toList()));
+  Widget _footerTableHdr(List<Map<String, dynamic>> cols) => Container(
+    height: 22,
+    color: const Color(0xFF334155),
+    child: Row(
+      children: cols.map((c) {
+        Widget cell = Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          alignment: c['align'] ?? Alignment.centerLeft,
+          child: Text(
+            c['title'],
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.bold),
+          ),
+        );
+        return c['width'] != null
+            ? SizedBox(width: (c['width'] as num).toDouble(), child: cell)
+            : Expanded(flex: c['flex'] ?? 1, child: cell);
+      }).toList(),
+    ),
+  );
 }

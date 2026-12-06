@@ -328,14 +328,16 @@ class AppDialogs {
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             elevation: 8,
             child: SizedBox(
-              width: 380,
+              width: 420,
+              height: 180,
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 28),
+                padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     const CircularProgressIndicator(),
-                    const SizedBox(height: 20),
+                    const SizedBox(height: 18),
                     SizedBox(
                       height: 42,
                       child: Center(
@@ -348,7 +350,7 @@ class AppDialogs {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
                     const Text("Press ESC to cancel / go back", style: TextStyle(fontSize: 11, color: Colors.blueGrey)),
                   ],
                 ),
@@ -418,21 +420,24 @@ class AppDialogs {
             ),
             content: pathData != null
                 ? SizedBox(
-                    width: 500,
+                    width: 480,
                     child: PathLinkWidget(
                       message: pathData['message'],
                       path: pathData['path']!,
                     ),
                   )
-                : SizedBox(
-                    width: 440,
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(isSuccess ? "✨" : "❌", style: const TextStyle(fontSize: 20)),
-                        const SizedBox(width: 12),
-                        Expanded(child: Text(cleanContent, style: const TextStyle(fontSize: 14))),
-                      ],
+                : Container(
+                    width: 480,
+                    constraints: const BoxConstraints(minHeight: 80, maxHeight: 280),
+                    child: SingleChildScrollView(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(isSuccess ? "✨" : "❌", style: const TextStyle(fontSize: 20)),
+                          const SizedBox(width: 12),
+                          Expanded(child: Text(cleanContent, style: const TextStyle(fontSize: 14))),
+                        ],
+                      ),
                     ),
                   ),
             actions: [
@@ -518,15 +523,18 @@ class AppDialogs {
                 Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
               ],
             ),
-            content: SizedBox(
-              width: 440,
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text("❓", style: TextStyle(fontSize: 20)),
-                  const SizedBox(width: 12),
-                  Expanded(child: Text(content)),
-                ],
+            content: Container(
+              width: 480,
+              constraints: const BoxConstraints(minHeight: 80, maxHeight: 280),
+              child: SingleChildScrollView(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text("❓", style: TextStyle(fontSize: 20)),
+                    const SizedBox(width: 12),
+                    Expanded(child: Text(content, style: const TextStyle(fontSize: 14))),
+                  ],
+                ),
               ),
             ),
             actions: [

@@ -1448,13 +1448,11 @@ class _ProductRankingScreenState extends State<ProductRankingScreen> {
             width: 25,
             height: 18,
             decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(3)),
-            child: TextField(
-              controller: TextEditingController(text: interval == 0 ? "ALL" : interval.toString()),
-              textAlign: TextAlign.center,
+            child: _RankingMiniInputField(
+              text: interval == 0 ? "ALL" : interval.toString(),
               keyboardType: TextInputType.number,
               inputFormatters: [FilteringTextInputFormatter.digitsOnly],
               style: const TextStyle(fontSize: 8.5, fontWeight: FontWeight.w900, color: Color(0xFFD35400)),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.zero),
               onSubmitted: (v) => onIntervalChanged(int.tryParse(v) ?? 0),
             ),
           ),
@@ -1465,12 +1463,10 @@ class _ProductRankingScreenState extends State<ProductRankingScreen> {
             width: 28,
             height: 18,
             decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(3)),
-            child: TextField(
-              controller: TextEditingController(text: minRank == 0 ? "0" : _cleanFormat(minRank)),
-              textAlign: TextAlign.center,
+            child: _RankingMiniInputField(
+              text: minRank == 0 ? "0" : _cleanFormat(minRank),
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
               style: const TextStyle(fontSize: 8.5, fontWeight: FontWeight.w900, color: Color(0xFF27AE60)),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.zero),
               onSubmitted: (v) => onMinRankChanged(double.tryParse(v) ?? 0.0),
             ),
           ),
@@ -1507,13 +1503,11 @@ class _ProductRankingScreenState extends State<ProductRankingScreen> {
               borderRadius: BorderRadius.circular(4),
               boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.15), blurRadius: 2, offset: const Offset(0, 1))],
             ),
-            child: TextField(
-              controller: TextEditingController(text: val == 0 ? "ALL" : val.toString()),
-              textAlign: TextAlign.center,
+            child: _RankingMiniInputField(
+              text: val == 0 ? "ALL" : val.toString(),
               keyboardType: TextInputType.number,
               inputFormatters: [FilteringTextInputFormatter.digitsOnly],
               style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w900, color: Color(0xFFD35400)),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.zero),
               onSubmitted: (v) {
                 int newVal = int.tryParse(v) ?? 0;
                 onChanged(newVal);
@@ -2283,6 +2277,8 @@ class _RuleBuilderDialog extends StatefulWidget {
 
 class _RuleBuilderDialogState extends State<_RuleBuilderDialog> {
   late List<Map<String, dynamic>> _rules;
+  final List<TextEditingController> _valCtrls = [];
+  final List<TextEditingController> _resCtrls = [];
 
   @override
   void initState() {
@@ -2291,11 +2287,28 @@ class _RuleBuilderDialogState extends State<_RuleBuilderDialog> {
     if (_rules.isEmpty) {
       _rules.add({'var': 'W', 'op': '>=', 'val': '', 'res': ''});
     }
+    for (final r in _rules) {
+      _valCtrls.add(TextEditingController(text: r['val']?.toString() ?? ""));
+      _resCtrls.add(TextEditingController(text: r['res']?.toString() ?? ""));
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final c in _valCtrls) {
+      c.dispose();
+    }
+    for (final c in _resCtrls) {
+      c.dispose();
+    }
+    super.dispose();
   }
 
   void _addRule() {
     setState(() {
       _rules.add({'var': 'W', 'op': '>=', 'val': '', 'res': ''});
+      _valCtrls.add(TextEditingController());
+      _resCtrls.add(TextEditingController());
     });
   }
 
@@ -2397,7 +2410,7 @@ class _RuleBuilderDialogState extends State<_RuleBuilderDialog> {
                             hint: "Number",
                             color: Colors.blue.shade600,
                             borderColor: Colors.blue.shade600,
-                            controller: TextEditingController(text: rule['val']?.toString() ?? "")..selection = TextSelection.collapsed(offset: (rule['val']?.toString() ?? "").length),
+                            controller: _valCtrls[index],
                             onChanged: (v) {
                               _rules[index]['val'] = v;
                             },
@@ -2411,7 +2424,7 @@ class _RuleBuilderDialogState extends State<_RuleBuilderDialog> {
                             hint: "Result",
                             color: const Color(0xFF27AE60),
                             borderColor: const Color(0xFF27AE60),
-                            controller: TextEditingController(text: rule['res']?.toString() ?? "")..selection = TextSelection.collapsed(offset: (rule['res']?.toString() ?? "").length),
+                            controller: _resCtrls[index],
                             onChanged: (v) => _rules[index]['res'] = v,
                           ),
                           
@@ -2419,7 +2432,11 @@ class _RuleBuilderDialogState extends State<_RuleBuilderDialog> {
                           
                           // Delete Action
                           IconButton(
-                            onPressed: () => setState(() => _rules.removeAt(index)),
+                            onPressed: () => setState(() {
+                              _rules.removeAt(index);
+                              _valCtrls.removeAt(index).dispose();
+                              _resCtrls.removeAt(index).dispose();
+                            }),
                             icon: Container(
                               padding: const EdgeInsets.all(4),
                               decoration: BoxDecoration(color: Colors.red.shade50, borderRadius: BorderRadius.circular(6)),
@@ -2833,6 +2850,65 @@ class _AdvancedFilterPopupState extends State<_AdvancedFilterPopup> with SingleT
           ]
         ],
       ),
+    );
+  }
+}
+
+class _RankingMiniInputField extends StatefulWidget {
+  final String text;
+  final TextInputType keyboardType;
+  final List<TextInputFormatter>? inputFormatters;
+  final TextStyle style;
+  final ValueChanged<String> onSubmitted;
+
+  const _RankingMiniInputField({
+    required this.text,
+    required this.keyboardType,
+    this.inputFormatters,
+    required this.style,
+    required this.onSubmitted,
+  });
+
+  @override
+  State<_RankingMiniInputField> createState() => _RankingMiniInputFieldState();
+}
+
+class _RankingMiniInputFieldState extends State<_RankingMiniInputField> {
+  late final TextEditingController _ctrl;
+  final FocusNode _focusNode = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.text);
+  }
+
+  @override
+  void didUpdateWidget(covariant _RankingMiniInputField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_focusNode.hasFocus && oldWidget.text != widget.text && _ctrl.text != widget.text) {
+      _ctrl.text = widget.text;
+    }
+  }
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: _ctrl,
+      focusNode: _focusNode,
+      textAlign: TextAlign.center,
+      keyboardType: widget.keyboardType,
+      inputFormatters: widget.inputFormatters,
+      style: widget.style,
+      decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.zero),
+      onSubmitted: widget.onSubmitted,
     );
   }
 }

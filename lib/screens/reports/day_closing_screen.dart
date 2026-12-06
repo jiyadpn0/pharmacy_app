@@ -8,9 +8,13 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../widgets/app_date_picker.dart';
+import '../../widgets/pin_unlock_dialog.dart';
 import '../../services/daily_snapshot_service.dart';
 import '../../services/day_closing_service.dart';
+import '../../services/report_cache_service.dart';
+import '../../services/sync_event_bus.dart';
 import '../../widgets/owner_mobile_pulse_dialog.dart';
 
 class DayClosingScreen extends StatefulWidget {
@@ -41,14 +45,25 @@ class _DayClosingScreenState extends State<DayClosingScreen> {
     1: TextEditingController(), // Coins
   };
 
+  StreamSubscription? _syncBusSub;
+
   @override
   void initState() {
     super.initState();
     _fetchClosingData();
+
+    _syncBusSub = SyncEventBus.instance.stream.listen((event) {
+      if (!mounted) return;
+      final table = (event is TableChangedEvent) ? event.tableName : event.toString();
+      if (table == 'sales_invoices' || table == 'sales_return_invoices' || table == 'patient_payments' || table == 'supplier_payments' || table == 'purchase_entries' || table == 'day_closing_records') {
+        _fetchClosingData();
+      }
+    });
   }
 
   @override
   void dispose() {
+    _syncBusSub?.cancel();
     _physicalCashCtrl.dispose();
     _openingFloatCtrl.dispose();
     _closingNotesCtrl.dispose();
@@ -130,6 +145,23 @@ class _DayClosingScreenState extends State<DayClosingScreen> {
   }
 
   Future<void> _confirmAndCloseDay() async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'day_closing_lock',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to finalize and lock shift closing records.",
+    );
+    if (!isUnlocked || !mounted) return;
+
     final double opFloat = double.tryParse(_openingFloatCtrl.text) ?? 0.0;
     final double counted = double.tryParse(_physicalCashCtrl.text) ?? 0.0;
     final denoms = _getDenominationsMap();
@@ -195,6 +227,9 @@ class _DayClosingScreenState extends State<DayClosingScreen> {
           _summary = updated;
           _isClosing = false;
         });
+
+        ReportCacheService.instance.invalidate();
+        SyncEventBus.instance.notifyTableChanged('day_closing_records');
 
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -381,16 +416,21 @@ class _DayClosingScreenState extends State<DayClosingScreen> {
       return pdf.save();
     }
 
-    if (targetPrinter != null) {
-      await Printing.directPrintPdf(
-        printer: targetPrinter,
-        onLayout: generatePdf,
-      );
-    } else {
-      await Printing.layoutPdf(
-        name: 'Shift_Settlement_${DateFormat('yyyyMMdd').format(_selectedDate)}',
-        onLayout: generatePdf,
-      );
+    try {
+      if (targetPrinter != null) {
+        final printer = targetPrinter;
+        await Future(() => Printing.directPrintPdf(
+          printer: printer,
+          onLayout: generatePdf,
+        )).timeout(const Duration(seconds: 4), onTimeout: () => false);
+      } else {
+        await Printing.layoutPdf(
+          name: 'Shift_Settlement_${DateFormat('yyyyMMdd').format(_selectedDate)}',
+          onLayout: generatePdf,
+        );
+      }
+    } catch (e) {
+      debugPrint("Shift settlement print error: $e");
     }
   }
 

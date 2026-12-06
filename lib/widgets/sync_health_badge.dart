@@ -4,6 +4,7 @@ import '../services/server_config_service.dart';
 import '../services/stock_outbox_service.dart';
 import '../services/lan_sync_service.dart';
 import '../services/supabase_sync_service.dart';
+import '../services/backup_service.dart';
 import 'lan_terminal_discovery_dialog.dart';
 
 class SyncHealthBadge extends StatefulWidget {
@@ -207,7 +208,59 @@ class SyncHealthDialog extends StatefulWidget {
 class _SyncHealthDialogState extends State<SyncHealthDialog> {
   bool _isTesting = false;
   bool _isFlushing = false;
+  bool _isMirroring = false;
   String? _testResult;
+  PhysicalBackupStatus? _usbStatus;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadUsbStatus();
+  }
+
+  Future<void> _loadUsbStatus() async {
+    try {
+      final status = await BackupService.getPhysicalBackupStatus();
+      if (mounted) setState(() => _usbStatus = status);
+    } catch (_) {}
+  }
+
+  Future<void> _mirrorNow() async {
+    setState(() => _isMirroring = true);
+    try {
+      final backups = await BackupService.getBackupList();
+      if (backups.isNotEmpty) {
+        final res = await BackupService.mirrorBackupToSecondaryDrive(backups.first);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(res.message),
+              backgroundColor: res.success ? Colors.green : Colors.orange,
+            ),
+          );
+        }
+      } else {
+        final created = await BackupService.createDatabaseBackup(mirrorToSecondary: true);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(created != null ? "Backup created and mirrored to USB!" : "Backup creation failed."),
+              backgroundColor: created != null ? Colors.green : Colors.red,
+            ),
+          );
+        }
+      }
+      await _loadUsbStatus();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("Error: $e"), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isMirroring = false);
+    }
+  }
 
   Future<void> _testConnection() async {
     setState(() {
@@ -462,6 +515,72 @@ class _SyncHealthDialogState extends State<SyncHealthDialog> {
                             label: const Text("VIEW PEERS", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                             style: OutlinedButton.styleFrom(
                               foregroundColor: Colors.teal.shade800,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+
+                    // Physical USB Backup Sentinel Section
+                    Text("PHYSICAL USB BACKUP SENTINEL", style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: Colors.grey.shade700)),
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.grey.shade300),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            _usbStatus?.isDriveAccessible == true ? Icons.usb_rounded : Icons.usb_off_rounded,
+                            color: _usbStatus?.isDriveAccessible == true ? Colors.blue.shade700 : Colors.grey.shade500,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    Text(
+                                      _usbStatus?.healthBadge ?? "CHECKING USB...",
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 11,
+                                        color: _usbStatus?.isDriveAccessible == true ? Colors.green.shade800 : Colors.grey.shade700,
+                                      ),
+                                    ),
+                                    if (_usbStatus?.targetPath.isNotEmpty == true) ...[
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        "(${_usbStatus!.targetPath})",
+                                        style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                                Text(
+                                  _usbStatus?.statusMessage ?? "Detecting removable drives...",
+                                  style: TextStyle(fontSize: 10, color: Colors.grey.shade600),
+                                ),
+                              ],
+                            ),
+                          ),
+                          ElevatedButton.icon(
+                            onPressed: (_isMirroring || _usbStatus?.isDriveAccessible != true) ? null : _mirrorNow,
+                            icon: _isMirroring
+                                ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                                : const Icon(Icons.copy_all_rounded, size: 14),
+                            label: const Text("MIRROR NOW", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.blue.shade800,
+                              foregroundColor: Colors.white,
                               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                             ),
                           ),

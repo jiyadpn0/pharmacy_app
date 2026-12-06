@@ -103,12 +103,90 @@ class DbHelper {
     }
   }
 
-  /// Forces SQLite WAL Checkpoint to flush write logs and keep db compact
-  Future<void> checkpointWal() async {
+  /// Returns lowercase column names for [tableName] using PRAGMA table_info.
+  static Future<Set<String>> getTableColumns(DatabaseExecutor db, String tableName) async {
+    try {
+      final cols = await db.rawQuery('PRAGMA table_info($tableName)');
+      return cols
+          .map((c) => (c['name'] as String?)?.toLowerCase() ?? '')
+          .where((n) => n.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return const <String>{};
+    }
+  }
+
+  /// Appends branch_id, optional financial_year, and soft-delete filters only when
+  /// those columns exist on [tableName], returning the SQL condition suffix (empty or starting with ` AND `).
+  static Future<String> buildScopedFilterSuffix(
+    DatabaseExecutor db,
+    String tableName,
+    List<dynamic> args, {
+    required String branchId,
+    String? financialYear,
+    bool filterDeleted = true,
+    String tableAlias = '',
+  }) async {
+    final cols = await getTableColumns(db, tableName);
+    final prefix = tableAlias.isEmpty ? '' : '$tableAlias.';
+    final clauses = <String>[];
+    if (cols.contains('branch_id')) {
+      final b = branchId.trim().isEmpty ? 'MAIN_STORE' : branchId.trim();
+      clauses.add("(${prefix}branch_id = ? OR ${prefix}branch_id IS NULL OR ${prefix}branch_id = '')");
+      args.add(b);
+    }
+    if (financialYear != null && financialYear.trim().isNotEmpty && cols.contains('financial_year')) {
+      clauses.add("(${prefix}financial_year = ? OR ${prefix}financial_year IS NULL OR ${prefix}financial_year = '')");
+      args.add(financialYear.trim());
+    }
+    if (filterDeleted && cols.contains('is_deleted')) {
+      clauses.add('IFNULL(${prefix}is_deleted, 0) = 0');
+    }
+    return clauses.isEmpty ? '' : ' AND ${clauses.join(' AND ')}';
+  }
+
+  /// Stamps sync metadata (`branch_id`, `is_synced`, `updated_at`, `is_deleted`) onto a row
+  /// map safely if the target SQLite table contains those columns.
+  static Future<Map<String, dynamic>> stampSyncMetadata(
+    DatabaseExecutor db,
+    String tableName,
+    Map<String, dynamic> data, {
+    required String branchId,
+    bool markDirty = true,
+    bool includeDeletedDefault = true,
+  }) async {
+    final cols = await getTableColumns(db, tableName);
+    final out = Map<String, dynamic>.from(data);
+    final b = branchId.trim().isEmpty ? 'MAIN_STORE' : branchId.trim();
+    if (cols.contains('branch_id') && !out.containsKey('branch_id')) {
+      out['branch_id'] = b;
+    }
+    if (markDirty && cols.contains('is_synced')) {
+      out['is_synced'] = 0;
+    }
+    if (cols.contains('updated_at')) {
+      out['updated_at'] = DateTime.now().toUtc().toIso8601String();
+    }
+    if (includeDeletedDefault && cols.contains('is_deleted') && !out.containsKey('is_deleted')) {
+      out['is_deleted'] = 0;
+    }
+    return out;
+  }
+
+  /// Forces SQLite WAL Checkpoint to flush write logs and keep db compact.
+  /// When [truncate] is true and billing is not active, executes TRUNCATE checkpoint with PASSIVE fallback.
+  Future<void> checkpointWal({bool truncate = false}) async {
     try {
       final db = await database;
-      await db.rawQuery('PRAGMA wal_checkpoint(PASSIVE);');
-      debugPrint("SQLite WAL Checkpoint completed successfully.");
+      if (truncate && !_isBillingActive) {
+        final res = await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE);');
+        if (res.isNotEmpty && (res.first['busy'] as num?)?.toInt() == 1) {
+          await db.rawQuery('PRAGMA wal_checkpoint(PASSIVE);');
+        }
+      } else {
+        await db.rawQuery('PRAGMA wal_checkpoint(PASSIVE);');
+      }
+      debugPrint("SQLite WAL Checkpoint completed successfully (truncate: $truncate).");
     } catch (e) {
       debugPrint("SQLite WAL Checkpoint Error: $e");
     }
@@ -235,7 +313,7 @@ class DbHelper {
   Future<void> autoBackupOnClose() async {
     try {
       if (kIsWeb) return;
-      await checkpointWal();
+      await checkpointWal(truncate: true);
       final dbPath = await getDatabasesPath();
       final path = join(dbPath, 'pharmacy.db');
       final file = File(path);
@@ -271,26 +349,99 @@ class DbHelper {
     }
   }
 
+  Future<Database?> _attemptAutoRecoveryFromLatestBackup(String targetDbPath) async {
+    try {
+      final docsDir = await getApplicationDocumentsDirectory();
+      final backupDir = Directory(join(docsDir.path, 'backups'));
+      if (!await backupDir.exists()) return null;
+
+      final entities = await backupDir.list().toList();
+      final backups = entities.whereType<File>().where((f) => f.path.endsWith('.db')).toList();
+      if (backups.isEmpty) return null;
+
+      backups.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+
+      // Preserve corrupted files for forensic data recovery
+      final corruptFile = File(targetDbPath);
+      final walFile = File('$targetDbPath-wal');
+      final shmFile = File('$targetDbPath-shm');
+      final timestamp = DateTime.now().millisecondsSinceEpoch;
+
+      if (await corruptFile.exists()) {
+        await corruptFile.copy('$targetDbPath.corrupt_$timestamp');
+        await corruptFile.delete();
+      }
+      if (await walFile.exists()) {
+        await walFile.copy('$targetDbPath-wal.corrupt_$timestamp');
+        await walFile.delete();
+      }
+      if (await shmFile.exists()) {
+        await shmFile.delete();
+      }
+
+      // Restore newest verified backup
+      for (var bFile in backups) {
+        try {
+          await bFile.copy(targetDbPath);
+          final restoredDb = await openDatabase(
+            targetDbPath,
+            version: 80,
+            onConfigure: (db) async {
+              await db.execute('PRAGMA foreign_keys = ON;');
+              await db.execute('PRAGMA journal_mode = WAL;');
+              await db.execute('PRAGMA busy_timeout = 30000;');
+            },
+          );
+          final check = await restoredDb.rawQuery('PRAGMA quick_check;');
+          if (check.isNotEmpty && check.first.values.first.toString().toLowerCase() == 'ok') {
+            debugPrint("CRITICAL RECOVERY SUCCESS: Restored database from verified backup: ${bFile.path}");
+            return restoredDb;
+          }
+          await restoredDb.close();
+        } catch (_) {}
+      }
+    } catch (e) {
+      debugPrint("Disaster recovery note: $e");
+    }
+    return null;
+  }
+
   Future<Database> _initDB(String filePath) async {
     final dbPath = await getDatabasesPath();
     final path = join(dbPath, filePath);
 
-    final db = await openDatabase(
-      path,
-      version: 80, // Incremented to 80 for pending_deletions table and cloud deletion locks
-      onCreate: _createDB,
-      onUpgrade: _onUpgrade,
-      onConfigure: (db) async {
-        await db.execute('PRAGMA foreign_keys = ON;');
-        await db.execute('PRAGMA journal_mode = WAL;');
-        await db.execute('PRAGMA busy_timeout = 30000;'); // 30-second lock tolerance for heavy syncs
-        await db.execute('PRAGMA synchronous = NORMAL;');
-        await db.execute('PRAGMA read_uncommitted = true;'); // Enables instant non-blocking reads during background writes
-        await db.execute('PRAGMA cache_size = -64000;'); // ~64MB Cache
-        await db.execute('PRAGMA temp_store = MEMORY;');
-        await db.execute('PRAGMA mmap_size = 536870912;'); // 512MB memory mapping
-      },
-    );
+    Database db;
+    try {
+      db = await openDatabase(
+        path,
+        version: 80, // Incremented to 80 for pending_deletions table and cloud deletion locks
+        onCreate: _createDB,
+        onUpgrade: _onUpgrade,
+        onConfigure: (db) async {
+          await db.execute('PRAGMA foreign_keys = ON;');
+          await db.execute('PRAGMA journal_mode = WAL;');
+          await db.execute('PRAGMA busy_timeout = 30000;'); // 30-second lock tolerance for heavy syncs
+          await db.execute('PRAGMA synchronous = NORMAL;');
+          await db.execute('PRAGMA read_uncommitted = true;'); // Enables instant non-blocking reads during background writes
+          await db.execute('PRAGMA cache_size = -64000;'); // ~64MB Cache
+          await db.execute('PRAGMA temp_store = MEMORY;');
+          await db.execute('PRAGMA mmap_size = 536870912;'); // 512MB memory mapping
+        },
+      );
+    } catch (openErr) {
+      final errStr = openErr.toString().toLowerCase();
+      if (errStr.contains('corrupt') || errStr.contains('malformed') || errStr.contains('not a database')) {
+        debugPrint("CRITICAL: SQLite database corruption detected on open: $openErr. Attempting automatic backup restoration...");
+        final recoveredDb = await _attemptAutoRecoveryFromLatestBackup(path);
+        if (recoveredDb != null) {
+          db = recoveredDb;
+        } else {
+          rethrow;
+        }
+      } else {
+        rethrow;
+      }
+    }
 
     try {
       await db.execute('PRAGMA journal_mode = WAL;');
@@ -303,6 +454,7 @@ class DbHelper {
     await _ensureFtsSearch(db);
     await ensureStockConvergenceTables(db);
     await _ensurePerformanceIndexes(db);
+    await sanitizeLegacyEntryNumbers(db);
     unawaited(cleanDuplicateLineItems(db));
     return db;
   }
@@ -373,6 +525,128 @@ class DbHelper {
       await prefs.setBool('db_line_items_cleaned_v1', true);
     } catch (e) {
       debugPrint('cleanDuplicateLineItems error: $e');
+    }
+  }
+
+  /// Data Sanitization Migration: Converts legacy entry numbers (e.g. T1-15, POS-15, 2026-27_15)
+  /// into pure integer sequence strings ("15") across header tables, child items, and ledger tables.
+  Future<void> sanitizeLegacyEntryNumbers(Database db) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool('db_entry_numbers_sanitized_v81') == true) {
+        return; // Skip if already sanitized
+      }
+
+      await db.transaction((txn) async {
+        await txn.execute('''
+          CREATE TABLE IF NOT EXISTS voucher_sequences (
+            voucher_type TEXT,
+            financial_year TEXT,
+            last_sequence INTEGER DEFAULT 0,
+            PRIMARY KEY (voucher_type, financial_year)
+          );
+        ''');
+
+        final tablesToClean = [
+          {'table': 'sales_invoices', 'pkCol': 'entry_no', 'extraCol': 'invoice_no', 'itemsTable': 'sales_items', 'itemsFk': 'invoice_no', 'refType': ['SALE', 'SALES_INVOICE'], 'ledgerTable': 'customer_ledger'},
+          {'table': 'purchase_entries', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'purchase_items', 'itemsFk': 'entry_no', 'refType': ['PURCHASE'], 'ledgerTable': 'supplier_ledger'},
+          {'table': 'sales_return_invoices', 'pkCol': 'entry_no', 'extraCol': 'return_no', 'itemsTable': 'sales_return_items', 'itemsFk': 'return_no', 'refType': ['SALES_RETURN'], 'ledgerTable': 'customer_ledger'},
+          {'table': 'purchase_return_entries', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'purchase_return_items', 'itemsFk': 'entry_no', 'refType': ['PURCHASE_RETURN'], 'ledgerTable': 'supplier_ledger'},
+          {'table': 'stock_adjustments', 'pkCol': 'entry_no', 'extraCol': null, 'itemsTable': 'stock_adjustment_items', 'itemsFk': 'adjustment_no', 'refType': ['STOCK_ADJUSTMENT'], 'ledgerTable': null},
+        ];
+
+        for (var t in tablesToClean) {
+          String tableName = t['table']! as String;
+          String pkCol = t['pkCol']! as String;
+          String? extraCol = t['extraCol'] as String?;
+          String itemsTable = t['itemsTable']! as String;
+          String itemsFk = t['itemsFk']! as String;
+          List<String> refTypes = t['refType'] as List<String>;
+          String? ledgerTable = t['ledgerTable'] as String?;
+
+          final dirtyRows = await txn.rawQuery(
+            "SELECT rowid, $pkCol, financial_year FROM $tableName WHERE $pkCol NOT GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
+          );
+
+          for (var r in dirtyRows) {
+            String oldVal = r[pkCol]?.toString() ?? '';
+            String fy = r['financial_year']?.toString() ?? '';
+            if (oldVal.isEmpty) continue;
+
+            final match = RegExp(r'(\d+)$').firstMatch(oldVal.trim());
+            String cleanNo = match != null ? match.group(1)! : oldVal.trim();
+            if (cleanNo.isEmpty || cleanNo == oldVal) continue;
+
+            while (true) {
+              final exists = await txn.rawQuery(
+                "SELECT 1 FROM $tableName WHERE $pkCol = ? AND (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0 LIMIT 1",
+                [cleanNo, fy],
+              );
+              if (exists.isEmpty) break;
+              int num = int.tryParse(cleanNo) ?? 0;
+              cleanNo = (num + 1).toString();
+            }
+
+            if (extraCol != null) {
+              await txn.rawUpdate(
+                "UPDATE $tableName SET $pkCol = ?, $extraCol = ? WHERE $pkCol = ?",
+                [cleanNo, cleanNo, oldVal],
+              );
+            } else {
+              await txn.rawUpdate(
+                "UPDATE $tableName SET $pkCol = ? WHERE $pkCol = ?",
+                [cleanNo, oldVal],
+              );
+            }
+
+            await txn.rawUpdate(
+              "UPDATE $itemsTable SET $itemsFk = ? WHERE $itemsFk = ?",
+              [cleanNo, oldVal],
+            );
+
+            for (String rt in refTypes) {
+              await txn.rawUpdate(
+                "UPDATE stock_ledger SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
+                [cleanNo, oldVal, rt],
+              );
+            }
+
+            if (ledgerTable != null) {
+              for (String rt in refTypes) {
+                await txn.rawUpdate(
+                  "UPDATE $ledgerTable SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
+                  [cleanNo, oldVal, rt],
+                );
+              }
+            }
+          }
+        }
+
+        await txn.rawDelete("DELETE FROM voucher_sequences WHERE voucher_type LIKE '%\\_%' ESCAPE '\\';");
+
+        final tables = ['sales_invoices', 'purchase_entries', 'sales_return_invoices', 'purchase_return_entries', 'stock_adjustments'];
+        for (String table in tables) {
+          final fyList = await txn.rawQuery("SELECT DISTINCT financial_year FROM $table WHERE financial_year IS NOT NULL AND financial_year != ''");
+          for (var fyRow in fyList) {
+            String fy = fyRow['financial_year'] as String;
+            final maxRes = await txn.rawQuery(
+              "SELECT MAX(CAST(entry_no AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
+              [fy],
+            );
+            int maxSeq = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
+            await txn.rawInsert('''
+              INSERT INTO voucher_sequences (voucher_type, financial_year, last_sequence)
+              VALUES (?, ?, ?)
+              ON CONFLICT(voucher_type, financial_year) DO UPDATE SET
+              last_sequence = MAX(last_sequence, excluded.last_sequence)
+            ''', [table, fy, maxSeq]);
+          }
+        }
+      });
+
+      await prefs.setBool('db_entry_numbers_sanitized_v81', true);
+    } catch (e) {
+      debugPrint("sanitizeLegacyEntryNumbers error: $e");
     }
   }
 
@@ -488,10 +762,18 @@ class DbHelper {
       } catch (_) {}
 
       // Enforce composite uniqueness to prevent cross-terminal duplicate entry insertions
-      await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no);');
-      await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_entries_fy_entry ON purchase_entries(financial_year, entry_no);');
-      await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_ret_fy_entry ON sales_return_invoices(financial_year, entry_no);');
-      await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_ret_fy_entry ON purchase_return_entries(financial_year, entry_no);');
+      try {
+        await db.execute('DROP INDEX IF EXISTS uq_sales_inv_fy_entry;');
+        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+        await db.execute('DROP INDEX IF EXISTS uq_pur_entries_fy_entry;');
+        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_entries_fy_entry ON purchase_entries(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+        await db.execute('DROP INDEX IF EXISTS uq_sales_ret_fy_entry;');
+        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_ret_fy_entry ON sales_return_invoices(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+        await db.execute('DROP INDEX IF EXISTS uq_pur_ret_fy_entry;');
+        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_pur_ret_fy_entry ON purchase_return_entries(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+        await db.execute('DROP INDEX IF EXISTS uq_stock_adj_fy_entry;');
+        await db.execute('CREATE UNIQUE INDEX IF NOT EXISTS uq_stock_adj_fy_entry ON stock_adjustments(financial_year, entry_no) WHERE IFNULL(is_deleted, 0) = 0;');
+      } catch (_) {}
 
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_entry_fy ON sales_invoices(entry_no, financial_year);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_fy_entry ON sales_invoices(financial_year, entry_no);');
@@ -519,11 +801,19 @@ class DbHelper {
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_prod_batch ON sales_items(product_id, batch_number);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_prod_batch ON purchase_items(product_id, batch);');
 
-      // High-performance Date Range Indexes for Analysis Reports
+      // High-performance Date Range & History Lookup Indexes for Analysis & Entry Pages
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_date_clean ON sales_invoices(date, is_deleted, customer_acc);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_date_clean ON purchase_entries(date, is_deleted);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_ret_date_clean ON sales_return_invoices(date, is_deleted);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_ret_date_clean ON purchase_return_entries(date, is_deleted);');
+
+      // Ultra-Fast History Lookup Indexes
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_hist_fast ON purchase_items(product_name COLLATE NOCASE, entry_no);');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_items_pid_fast ON purchase_items(product_id, entry_no);');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_pur_entries_rowid_date ON purchase_entries(date DESC, rowid DESC);');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_hist_fast ON sales_items(product_name COLLATE NOCASE, invoice_no);');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_items_pid_fast ON sales_items(product_id, invoice_no);');
+      await db.execute('CREATE INDEX IF NOT EXISTS idx_sales_inv_rowid_date ON sales_invoices(date DESC, rowid DESC);');
 
       // One-time startup standardization for dates and financial years (offloaded from reporting queries)
       await db.rawUpdate('''
@@ -3079,6 +3369,69 @@ class DbHelper {
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sl_idemp ON stock_ledger(idempotency_key);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_sl_branch ON stock_ledger(branch_id, product_id);');
       await db.execute('CREATE INDEX IF NOT EXISTS idx_ledger_branch_batch ON stock_ledger(branch_id, batch_number, created_at DESC);');
+
+      // 4. Guarantee multi-terminal convergence columns across ALL transaction & item tables
+      const convergenceTables = [
+        'sales_invoices',
+        'sales_items',
+        'purchase_entries',
+        'purchase_items',
+        'sales_return_invoices',
+        'sales_return_items',
+        'purchase_return_entries',
+        'purchase_return_items',
+        'stock_adjustments',
+        'stock_adjustment_items',
+        'stock_write_offs',
+      ];
+      for (final tbl in convergenceTables) {
+        try {
+          final info = await db.rawQuery('PRAGMA table_info($tbl)');
+          final existing = info.map((c) => c['name']?.toString()).whereType<String>().toSet();
+          if (!existing.contains('terminal_id')) {
+            await db.execute("ALTER TABLE $tbl ADD COLUMN terminal_id TEXT DEFAULT 'POS-01'");
+          }
+          if (!existing.contains('branch_id')) {
+            await db.execute("ALTER TABLE $tbl ADD COLUMN branch_id TEXT DEFAULT 'MAIN_STORE'");
+          }
+          if (!existing.contains('updated_at')) {
+            await db.execute('ALTER TABLE $tbl ADD COLUMN updated_at TEXT');
+          }
+          if (!existing.contains('is_deleted')) {
+            await db.execute('ALTER TABLE $tbl ADD COLUMN is_deleted INTEGER DEFAULT 0');
+          }
+          if (tbl == 'purchase_return_items' && !existing.contains('product_id')) {
+            await db.execute("ALTER TABLE purchase_return_items ADD COLUMN product_id TEXT DEFAULT ''");
+          }
+        } catch (_) {}
+      }
+
+      const branchMasterTables = [
+        'supplier_payments',
+        'patient_payments',
+        'supplier_credit_notes',
+        'categories',
+        'racks',
+        'accounts',
+      ];
+      for (final tbl in branchMasterTables) {
+        try {
+          final info = await db.rawQuery('PRAGMA table_info($tbl)');
+          final existing = info.map((c) => c['name']?.toString()).whereType<String>().toSet();
+          if (!existing.contains('branch_id')) {
+            await db.execute("ALTER TABLE $tbl ADD COLUMN branch_id TEXT DEFAULT 'MAIN_STORE'");
+          }
+          if (!existing.contains('is_synced')) {
+            await db.execute('ALTER TABLE $tbl ADD COLUMN is_synced INTEGER DEFAULT 0');
+          }
+          if (!existing.contains('updated_at')) {
+            await db.execute('ALTER TABLE $tbl ADD COLUMN updated_at TEXT');
+          }
+          if (!existing.contains('is_deleted')) {
+            await db.execute('ALTER TABLE $tbl ADD COLUMN is_deleted INTEGER DEFAULT 0');
+          }
+        } catch (_) {}
+      }
     } catch (e) {
       debugPrint("ensureStockConvergenceTables error: $e");
     }
@@ -3088,8 +3441,8 @@ class DbHelper {
   Future<bool> isEventAlreadyProcessed(String eventId, [DatabaseExecutor? executor]) async {
     final clean = eventId.trim();
     if (clean.isEmpty) return false;
-    final db = executor ?? await database;
     try {
+      final db = executor ?? await database;
       final res = await db.query(
         'processed_sync_events',
         where: 'event_id = ?',
@@ -3106,8 +3459,8 @@ class DbHelper {
   Future<void> markEventProcessed(String eventId, [String source = 'LAN', DatabaseExecutor? executor]) async {
     final clean = eventId.trim();
     if (clean.isEmpty) return;
-    final db = executor ?? await database;
     try {
+      final db = executor ?? await database;
       await db.insert(
         'processed_sync_events',
         {
@@ -3183,7 +3536,7 @@ class _AsyncWriteQueue {
 
     if (previous != null) {
       try {
-        await previous.timeout(const Duration(seconds: 5));
+        await previous.timeout(const Duration(seconds: 30));
       } catch (_) {}
     }
 

@@ -660,8 +660,8 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
       final localCounts = await Future.wait([
         _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM product_master'),
         _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM stock_batches'),
-        _fetchLocalCount(db, "SELECT COUNT(DISTINCT CASE WHEN instr(entry_no, '_') > 0 THEN substr(entry_no, instr(entry_no, '_') + 1) ELSE entry_no END) as cnt FROM sales_invoices WHERE (customer_acc IS NULL OR customer_acc != 'Special Order') AND (entry_no IS NOT NULL AND entry_no != '') AND (is_deleted = 1 OR grand_total > 0 OR sub_total > 0 OR total_amount > 0)"),
-        _fetchLocalCount(db, "SELECT COUNT(DISTINCT CASE WHEN instr(entry_no, '_') > 0 THEN substr(entry_no, instr(entry_no, '_') + 1) ELSE entry_no END) as cnt FROM purchase_entries WHERE (entry_no IS NOT NULL AND entry_no != '') AND (is_deleted = 1 OR grand_total > 0 OR inv_total > 0 OR sub_total > 0)"),
+        _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM sales_invoices WHERE (is_deleted = 0 OR is_deleted IS NULL)'),
+        _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM purchase_entries WHERE (is_deleted = 0 OR is_deleted IS NULL)'),
         _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM sales_return_invoices WHERE (is_deleted = 0 OR is_deleted IS NULL)'),
         _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM purchase_return_entries WHERE (is_deleted = 0 OR is_deleted IS NULL)'),
         _fetchLocalCount(db, 'SELECT COUNT(*) as cnt FROM stock_adjustments'),
@@ -696,18 +696,18 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
       final serverCounts = await Future.wait([
         _fetchServerCount('product_master'),
         _fetchServerCount('stock_batches'),
-        _fetchServerCount('sales_invoices', queryFilter: 'entry_no=not.is.null&customer_acc=not.eq.Special%20Order'),
-        _fetchServerCount('purchase_entries', queryFilter: 'entry_no=not.is.null'),
-        _fetchServerCount('sales_return_invoices'),
-        _fetchServerCount('purchase_return_entries'),
+        _fetchServerCount('sales_invoices', queryFilter: 'entry_no=not.is.null&is_deleted=eq.0'),
+        _fetchServerCount('purchase_entries', queryFilter: 'entry_no=not.is.null&is_deleted=eq.0'),
+        _fetchServerCount('sales_return_invoices', queryFilter: 'is_deleted=eq.0'),
+        _fetchServerCount('purchase_return_entries', queryFilter: 'is_deleted=eq.0'),
         _fetchServerCount('stock_adjustments'),
         _fetchServerCount('stock_write_offs'),
         _fetchServerCount('patients'),
         _fetchServerCount('suppliers'),
         _fetchServerCount('doctors'),
-        _fetchServerCount('patient_payments'),
-        _fetchServerCount('supplier_payments'),
-        _fetchServerCount('supplier_credit_notes'),
+        _fetchServerCount('patient_payments', queryFilter: 'is_deleted=eq.0'),
+        _fetchServerCount('supplier_payments', queryFilter: 'is_deleted=eq.0'),
+        _fetchServerCount('supplier_credit_notes', queryFilter: 'is_deleted=eq.0'),
       ]).timeout(
         const Duration(seconds: 15),
         onTimeout: () => List.filled(14, -1),
@@ -1632,7 +1632,9 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                                   );
                                   if (!context.mounted) return;
                                   if (success) {
-                                    await Provider.of<PharmacyProvider>(context, listen: false).loadFromDatabase();
+                                    final p = Provider.of<PharmacyProvider>(context, listen: false);
+                                    await p.loadFromDatabase();
+                                    await p.syncInventoryFromDb();
                                   }
                                   if (!context.mounted) return;
                                   _showSyncCompletionNotification(context, syncService, isExport: false);
@@ -1739,6 +1741,11 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                                         );
                                       }
 
+                                      if (syncService.isSyncing) {
+                                        syncService.cancelSync();
+                                        await Future.delayed(const Duration(milliseconds: 150));
+                                      }
+
                                       final selected = await _showCategorySelectionDialog(isExport: true);
                                       if (selected == null || selected.isEmpty) return;
 
@@ -1829,6 +1836,11 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                                         );
                                       }
 
+                                      if (syncService.isSyncing) {
+                                        syncService.cancelSync();
+                                        await Future.delayed(const Duration(milliseconds: 150));
+                                      }
+
                                       final selected = await _showCategorySelectionDialog(isExport: false);
                                       if (selected == null || selected.isEmpty) return;
 
@@ -1840,7 +1852,9 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                                       );
                                       if (!context.mounted) return;
                                       if (success) {
-                                        await Provider.of<PharmacyProvider>(context, listen: false).loadFromDatabase();
+                                        final p = Provider.of<PharmacyProvider>(context, listen: false);
+                                        await p.loadFromDatabase();
+                                        await p.syncInventoryFromDb();
                                       }
                                       if (!context.mounted) return;
                                       _showSyncCompletionNotification(context, syncService, isExport: false);

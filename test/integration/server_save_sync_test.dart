@@ -16,7 +16,7 @@ void main() {
   group('Server-Based Saving & Outbox Export Verification', () {
     test('Simultaneous Sales Invoice Save from 2 Counters', () async {
       final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final testInvNo = 'TEST_SALE_$timestamp';
+      final int testInvNo = 900000000 + (timestamp % 99999999);
 
       final pos1Payload = jsonEncode({
         'invoice_no': testInvNo,
@@ -52,9 +52,9 @@ void main() {
       ]);
 
       // ignore: avoid_print
-      print('POS-01 Sale Status: ${results[0].statusCode}');
+      print('POS-01 Sale Status: ${results[0].statusCode} | ${results[0].body}');
       // ignore: avoid_print
-      print('POS-02 Sale Status: ${results[1].statusCode}');
+      print('POS-02 Sale Status: ${results[1].statusCode} | ${results[1].body}');
 
       final has201 = results[0].statusCode == 201 || results[1].statusCode == 201;
       expect(has201, isTrue, reason: 'At least one sale invoice POST must succeed.');
@@ -68,7 +68,7 @@ void main() {
 
     test('Simultaneous Stock Adjustment Save from 2 Counters', () async {
       final timestamp = DateTime.now().millisecondsSinceEpoch;
-      final testAdjNo = 'TEST_ADJ_$timestamp';
+      final int testAdjNo = 900000000 + ((timestamp + 137) % 99999999);
 
       final payload1 = jsonEncode({
         'entry_no': testAdjNo,
@@ -92,9 +92,9 @@ void main() {
       ]);
 
       // ignore: avoid_print
-      print('POS-01 Adj Status: ${results[0].statusCode}');
+      print('POS-01 Adj Status: ${results[0].statusCode} | ${results[0].body}');
       // ignore: avoid_print
-      print('POS-02 Adj Status: ${results[1].statusCode}');
+      print('POS-02 Adj Status: ${results[1].statusCode} | ${results[1].body}');
 
       final has201 = results[0].statusCode == 201 || results[1].statusCode == 201;
       expect(has201, isTrue, reason: 'At least one stock adjustment POST must succeed.');

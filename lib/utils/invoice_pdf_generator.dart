@@ -43,9 +43,8 @@ class InvoicePdfGenerator {
                   crossAxisAlignment: pw.CrossAxisAlignment.end,
                   children: [
                     pw.Text("TAX INVOICE", style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold, color: PdfColors.blue900)),
-                    pw.Text("Invoice No: ${formatSaleDisplayNo(invoice.entryNo)}", style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+                    pw.Text("Invoice No: ${formatSaleDisplayNo(invoice.entryNo)}", style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),
                     pw.Text("Date: ${DateFormat('dd/MM/yyyy').format(invoice.date)}", style: const pw.TextStyle(fontSize: 9)),
-                    pw.Text("Ref: ${invoice.entryNo}", style: const pw.TextStyle(fontSize: 7, color: PdfColors.grey600)),
                   ],
                 ),
               ],
@@ -409,7 +408,7 @@ class InvoicePdfGenerator {
                   crossAxisAlignment: pw.CrossAxisAlignment.end,
                   children: [
                     pw.Text("SALES RETURN", style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold, color: PdfColors.red900)),
-                    pw.Text("Return No: ${invoice.entryNo}", style: const pw.TextStyle(fontSize: 9)),
+                    pw.Text("Return No: ${formatSaleDisplayNo(invoice.entryNo)}", style: const pw.TextStyle(fontSize: 9)),
                     pw.Text("Date: ${DateFormat('dd/MM/yyyy').format(invoice.date)}", style: const pw.TextStyle(fontSize: 9)),
                     pw.Text("Ref Invoice: ${invoice.originalInvoiceNo}", style: const pw.TextStyle(fontSize: 9)),
                   ],
@@ -522,7 +521,7 @@ class InvoicePdfGenerator {
                   crossAxisAlignment: pw.CrossAxisAlignment.end,
                   children: [
                     pw.Text("PURCHASE RETURN", style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold, color: PdfColors.orange900)),
-                    pw.Text("Return No: $entryNo", style: const pw.TextStyle(fontSize: 9)),
+                    pw.Text("Return No: ${formatSaleDisplayNo(entryNo)}", style: const pw.TextStyle(fontSize: 9)),
                     pw.Text("Date: ${DateFormat('dd/MM/yyyy').format(date)}", style: const pw.TextStyle(fontSize: 9)),
                     if (originalInv.isNotEmpty) pw.Text("Orig Pur No: $originalInv", style: const pw.TextStyle(fontSize: 9)),
                   ],

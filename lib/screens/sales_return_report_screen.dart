@@ -6,14 +6,19 @@ import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:excel/excel.dart' as ex;
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../providers/pharmacy_report_queries.dart';
 import '../providers/app_provider.dart';
+import '../services/blocking_dependency_service.dart';
 import '../widgets/app_date_picker.dart';
 import 'package:intl/intl.dart';
 import '../widgets/erp_tooltip.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../utils/report_pdf_generator.dart';
 import '../utils/printer_service.dart';
 import '../utils/theme_constants.dart';
 import '../utils/pack_unit_converter.dart';
+import '../utils/app_formatters.dart';
 import '../widgets/server_discrepancy_dialog.dart';
 
 class SalesReturnReportScreen extends StatefulWidget {
@@ -43,6 +48,7 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
   DateTime _to = DateTime.now();
   ReportType _reportType = ReportType.detailed;
   double _headerHeight = 52.0;
+  bool _hideDeletedEntries = false;
 
   // Column header sorting
   String? _sortColumnKey;
@@ -98,7 +104,15 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
     });
 
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
-    final filteredReturns = await provider.fetchSaleReturnsInDateRange(_from, _to, loadItems: true, limit: _pageSize, offset: 0);
+    final filteredReturns = await PharmacyReportQueries.fetchSaleReturnsInDateRange(
+      provider,
+      _from,
+      _to,
+      loadItems: true,
+      includeDeleted: true,
+      limit: _pageSize,
+      offset: 0,
+    );
 
     if (!mounted) return;
     setState(() {
@@ -116,7 +130,15 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
     setState(() => _isLoading = true);
 
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
-    final nextReturns = await provider.fetchSaleReturnsInDateRange(_from, _to, loadItems: true, limit: _pageSize, offset: _offset);
+    final nextReturns = await PharmacyReportQueries.fetchSaleReturnsInDateRange(
+      provider,
+      _from,
+      _to,
+      loadItems: true,
+      includeDeleted: true,
+      limit: _pageSize,
+      offset: _offset,
+    );
 
     if (!mounted) return;
     setState(() {
@@ -132,6 +154,9 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
 
   void _applyFilters() {
     List<dynamic> filtered = _masterData.where((row) {
+      if (_hideDeletedEntries && (row['is_deleted'] == true || row['status'] == 'DELETED ENTRY')) {
+        return false;
+      }
       if (_activeFilters.isEmpty) return true;
       bool match = true;
       _activeFilters.forEach((colKey, filter) {
@@ -232,16 +257,24 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       case ReportType.detailed:
         return returns.map((s) => {
           'date': DateFormat('dd/MM/yyyy').format(s.date),
-          'entry_no': s.entryNo,
+          'raw_date': s.date,
+          'entry_no': formatSaleDisplayNo(s.entryNo),
+          'raw_entry_no': s.entryNo,
+          'terminal_id': s.terminalId,
+          'updated_at': s.updatedAt,
+          'product_name_hint': s.items.isNotEmpty ? s.items.first.product.name : '',
           'customer': s.customerAcc,
           'patient': s.patient,
           'doctor': s.doctor,
-          'original_invoice': s.originalInvoiceNo,
+          'original_invoice': formatSaleDisplayNo(s.originalInvoiceNo),
+          'status': s.isDeleted ? 'DELETED ENTRY' : 'Active',
           'total': s.grandTotal,
+          'is_deleted': s.isDeleted,
         }).toList();
       case ReportType.summary:
         Map<String, Map<String, dynamic>> daily = {};
         for (var s in returns) {
+          if (s.isDeleted) continue;
           String day = DateFormat('dd/MM/yyyy').format(s.date);
           daily.putIfAbsent(day, () => {'date': day, 'total': 0.0, 'count': 0});
           daily[day]!['total'] += s.grandTotal;
@@ -254,11 +287,15 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
           for (var item in s.items) {
             items.add({
               'date': DateFormat('dd/MM/yyyy').format(s.date),
-              'entry_no': s.entryNo,
+              'entry_no': formatSaleDisplayNo(s.entryNo),
+              'raw_entry_no': s.entryNo,
+              'terminal_id': s.terminalId,
               'patient': s.patient,
               'product': item.product.name,
               'qty': item.qty,
+              'status': s.isDeleted ? 'DELETED ENTRY' : 'Active',
               'total': item.total,
+              'is_deleted': s.isDeleted,
             });
           }
         }
@@ -266,6 +303,7 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       case ReportType.productVsSummary:
         Map<String, Map<String, dynamic>> prodSum = {};
         for (var s in returns) {
+          if (s.isDeleted) continue;
           for (var item in s.items) {
             String pName = item.product.name;
             prodSum.putIfAbsent(pName, () => {'product': pName, 'qty': 0, 'total': 0.0});
@@ -289,12 +327,15 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       case ReportType.detailed:
         return [
           _ColInfo("date", "Date", flex: 1.1, type: ColumnType.date),
-          _ColInfo("entry_no", "Return No", flex: 1.0),
-          _ColInfo("original_invoice", "Original Inv", flex: 1.0),
+          _ColInfo("entry_no", "Return No", flex: 0.9, type: ColumnType.numeric),
+          _ColInfo("terminal_id", "PC", width: 70),
+          _ColInfo("original_invoice", "Original Inv", flex: 0.9),
           _ColInfo("customer", "Customer", flex: 1.4),
           _ColInfo("patient", "Patient", flex: 1.1),
-          _ColInfo("doctor", "Doctor", flex: 1.1),
+          _ColInfo("doctor", "Doctor", flex: 1.0),
+          _ColInfo("status", "Status", width: 85),
           _ColInfo("total", "Total", flex: 1.0, align: TextAlign.right, type: ColumnType.numeric),
+          _ColInfo("actions", "Act", width: 55, align: TextAlign.center),
         ];
       case ReportType.summary:
         return [
@@ -305,10 +346,12 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       case ReportType.productVs:
         return [
           _ColInfo("date", "Date", flex: 1.1, type: ColumnType.date),
-          _ColInfo("entry_no", "Return No", flex: 1.0),
+          _ColInfo("entry_no", "Return No", flex: 0.9, type: ColumnType.numeric),
+          _ColInfo("terminal_id", "PC", width: 70),
           _ColInfo("patient", "Patient", flex: 1.1),
-          _ColInfo("product", "Product", flex: 2.2),
+          _ColInfo("product", "Product", flex: 2.1),
           _ColInfo("qty", "Qty", flex: 0.8, align: TextAlign.right, type: ColumnType.numeric),
+          _ColInfo("status", "Status", width: 85),
           _ColInfo("total", "Total", flex: 1.1, align: TextAlign.right, type: ColumnType.numeric),
         ];
       case ReportType.productVsSummary:
@@ -398,6 +441,40 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
           _reportTypeRadio(ReportType.summary, "Summary"),
           _reportTypeRadio(ReportType.productVs, "Product v/s"),
           _reportTypeRadio(ReportType.productVsSummary, "Product v/s Summary"),
+          const Divider(height: 20),
+          InkWell(
+            onTap: () {
+              setState(() => _hideDeletedEntries = !_hideDeletedEntries);
+              _applyFilters();
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 22,
+                    height: 22,
+                    child: Checkbox(
+                      value: _hideDeletedEntries,
+                      onChanged: (v) {
+                        setState(() => _hideDeletedEntries = v ?? false);
+                        _applyFilters();
+                      },
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Text(
+                      "Hide Deleted Entries",
+                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
           const Spacer(),
           Row(
             children: [
@@ -425,7 +502,7 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       final sheet = excel['Report'];
       excel.delete('Sheet1');
 
-      final columns = _getColumns();
+      final columns = _getColumns().where((c) => c.key != "actions").toList();
       sheet.appendRow(columns.map((c) => ex.TextCellValue(c.label)).toList());
 
       for (var row in _displayData) {
@@ -492,9 +569,25 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       height: 28,
       child: RadioGroup<ReportType>(
         groupValue: _reportType,
-        onChanged: (v) { if (v != null) { setState(() => _reportType = v); _search(); } },
+        onChanged: (v) {
+          if (v != null) {
+            setState(() {
+              _reportType = v;
+              _cachedCols = _getColumns();
+              _selectedIndex = null;
+            });
+            _search();
+          }
+        },
         child: InkWell(
-          onTap: () { setState(() => _reportType = type); _search(); },
+          onTap: () {
+            setState(() {
+              _reportType = type;
+              _cachedCols = _getColumns();
+              _selectedIndex = null;
+            });
+            _search();
+          },
           child: Row(
             children: [
               Radio<ReportType>(
@@ -519,7 +612,7 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
   void _printReport() async {
     if (_displayData.isEmpty) return;
     final pharma = Provider.of<PharmacyProvider>(context, listen: false);
-    final columns = _getColumns();
+    final columns = _getColumns().where((c) => c.key != "actions").toList();
     final headers = columns.map((c) => c.label).toList();
     final data = _displayData.map((row) {
       return columns.map((col) {
@@ -731,7 +824,8 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
   }
 
   Widget _buildGridRow(Map<String, dynamic> row, List<_ColInfo> columns, List<double> scaledWidths, int index) {
-    bool isSelected = (index == _selectedIndex);
+    final bool isSelected = (index == _selectedIndex);
+    final bool isDeleted = row['is_deleted'] == true || row['status'] == 'DELETED ENTRY';
     return InkWell(
       onTap: () {
         final now = DateTime.now();
@@ -739,7 +833,7 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
         if (_lastTapIndex == index && _lastTapTime != null && now.difference(_lastTapTime!) < const Duration(milliseconds: 350)) {
           _lastTapTime = null;
           _lastTapIndex = null;
-          final entryNo = row['entry_no']?.toString();
+          final entryNo = (row['raw_entry_no'] ?? row['entry_no'])?.toString();
           if (entryNo != null && entryNo.isNotEmpty) {
             Provider.of<AppProvider>(context, listen: false).openSalesReturn(entryNo: entryNo);
           }
@@ -748,27 +842,90 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
           _lastTapTime = now;
         }
       },
-      child: Container(
-        height: 25,
-        color: isSelected ? const Color(0xFFBAE6FD) : (index % 2 == 0 ? Colors.white : const Color(0xFFF9F9F9)),
-        child: ClipRect(
-          child: Row(
-            children: List.generate(columns.length, (colIdx) {
-              final col = columns[colIdx];
-              final cellWidth = scaledWidths[colIdx];
-              final val = row[col.key];
-              String text = val is double ? val.toStringAsFixed(2) : (val?.toString() ?? "");
-              return ERPTooltip(
-                message: text,
-                child: Container(
-                  width: cellWidth,
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade200, width: 0.5)),
-                  alignment: col.align == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
-                  child: Text(text, style: const TextStyle(fontSize: 10, color: Colors.black87), overflow: TextOverflow.ellipsis),
-                ),
-              );
-            }),
+      child: DeletedEntryStyle.strikethroughRow(
+        isDeleted: isDeleted,
+        child: Container(
+          height: 25,
+          color: isDeleted
+              ? (isSelected ? const Color(0xFFFECACA).withValues(alpha: 0.65) : Colors.transparent)
+              : (isSelected ? const Color(0xFFBAE6FD) : (index % 2 == 0 ? Colors.white : const Color(0xFFF9F9F9))),
+          child: ClipRect(
+            child: Row(
+              children: List.generate(columns.length, (colIdx) {
+                final col = columns[colIdx];
+                final cellWidth = scaledWidths[colIdx];
+                final val = row[col.key];
+                final String text = val is double ? val.toStringAsFixed(2) : (val?.toString() ?? "");
+
+                Widget cellChild;
+                if (col.key == 'actions') {
+                  final targetEntryNo = (row['raw_entry_no'] ?? row['entry_no'])?.toString() ?? '';
+                  return Container(
+                    width: cellWidth,
+                    padding: const EdgeInsets.symmetric(horizontal: 2),
+                    decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade200, width: 0.5)),
+                    alignment: Alignment.center,
+                    child: isDeleted
+                        ? const Text("LOCKED", style: TextStyle(fontSize: 8, color: Colors.grey, fontWeight: FontWeight.bold))
+                        : Tooltip(
+                            message: "Delete",
+                            child: InkWell(
+                              onTap: () => _handleDelete(
+                                targetEntryNo,
+                                row['raw_date'] is DateTime ? row['raw_date'] as DateTime : DateTime.now(),
+                                isDeleted: isDeleted,
+                                expectedUpdatedAt: row['updated_at']?.toString(),
+                                productNameHint: row['product_name_hint']?.toString() ?? '',
+                              ),
+                              child: const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+                                child: Icon(Icons.delete_forever_rounded, color: Colors.redAccent, size: 14),
+                              ),
+                            ),
+                          ),
+                  );
+                } else if (col.key == 'terminal_id') {
+                  cellChild = DeletedEntryStyle.terminalBadge(val?.toString(), isDeleted: isDeleted);
+                } else if (col.key == 'status') {
+                  cellChild = isDeleted
+                      ? DeletedEntryStyle.deletedBadge()
+                      : Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: Colors.green.shade50,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: Colors.green.shade300, width: 0.6),
+                          ),
+                          child: Text(
+                            text,
+                            style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.green.shade800),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        );
+                } else {
+                  cellChild = Text(
+                    text,
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: isDeleted,
+                      fontSize: 10,
+                      fontWeight: isDeleted ? FontWeight.bold : FontWeight.normal,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  );
+                }
+
+                return ERPTooltip(
+                  message: text,
+                  child: Container(
+                    width: cellWidth,
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade200, width: 0.5)),
+                    alignment: col.align == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
+                    child: cellChild,
+                  ),
+                );
+              }),
+            ),
           ),
         ),
       ),
@@ -813,10 +970,11 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
   }
 
   String _calculateAggregation(String colKey, AggregationType type) {
-    if (type == AggregationType.none || _displayData.isEmpty) return "";
+    final activeRows = _displayData.where((r) => r['is_deleted'] != true && r['status'] != 'DELETED ENTRY').toList();
+    if (type == AggregationType.none || activeRows.isEmpty) return "";
 
     List<double> values = [];
-    for (var row in _displayData) {
+    for (var row in activeRows) {
       final val = row[colKey];
       if (val is num) {
         values.add(val.toDouble());
@@ -826,7 +984,7 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
       }
     }
 
-    if (type == AggregationType.count) return _displayData.length.toString();
+    if (type == AggregationType.count) return activeRows.length.toString();
     if (values.isEmpty && type != AggregationType.count) return "";
 
     switch (type) {
@@ -909,6 +1067,81 @@ class _SalesReturnReportScreenState extends State<SalesReturnReportScreen> {
         ],
       ),
     );
+  }
+
+  void _handleDelete(
+    String entryNo,
+    DateTime date, {
+    bool isDeleted = false,
+    String? expectedUpdatedAt,
+    String productNameHint = '',
+  }) async {
+    if (isDeleted || entryNo.isEmpty) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final displayNo = formatSaleDisplayNo(entryNo);
+
+    final hasPerm = await PharmacyConvergenceHelper.verifyDeletePermission(
+      context,
+      provider,
+      entryDate: date,
+      fromAnalysisOrReport: true,
+      entryLabel: 'Sales Return #$displayNo',
+    );
+    if (!hasPerm || !mounted) return;
+
+    final bool? confirm = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Delete Sales Return"),
+        content: Text(
+          "Are you sure you want to delete Sales Return #$displayNo?\nOriginal totals & items will remain visible as DELETED ENTRY and stock will be reverted.",
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("CANCEL")),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text("DELETE"),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm == true && mounted) {
+      try {
+        await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+          context,
+          provider,
+          table: 'sales_return_invoices',
+          entryNo: entryNo,
+          expectedUpdatedAt: expectedUpdatedAt,
+          productNameHint: productNameHint,
+        );
+        _search();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text("Sales Return #$displayNo marked as DELETED ENTRY and stock reverted."),
+              backgroundColor: Colors.green.shade700,
+            ),
+          );
+        }
+      } on BlockingEntriesException catch (blk) {
+        if (mounted) {
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Error deleting Sales Return #$displayNo: $e"), backgroundColor: Colors.red),
+          );
+        }
+      }
+    }
   }
 }
 

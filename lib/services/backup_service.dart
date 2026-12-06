@@ -91,11 +91,21 @@ class BackupService {
     }
 
     if (Platform.isWindows) {
-      for (final letter in ['D', 'E', 'F', 'G', 'H', 'U']) {
+      final currentRoot = Directory.current.path.substring(0, 1).toUpperCase();
+      for (final letter in ['D', 'E', 'F', 'G', 'H', 'I', 'K', 'U']) {
+        if (letter == currentRoot || letter == 'C') continue; // Skip system C: and current project drive
         try {
-          final testDir = Directory('$letter:\\Pharmacy_Backups');
-          if (await testDir.exists()) {
-            return testDir.path;
+          final driveDir = Directory('$letter:\\');
+          if (await driveDir.exists()) {
+            final testDir = Directory('$letter:\\Pharmacy_Backups');
+            if (!await testDir.exists()) {
+              try {
+                await testDir.create(recursive: true);
+              } catch (_) {}
+            }
+            if (await testDir.exists()) {
+              return testDir.path;
+            }
           }
         } catch (_) {}
       }

@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/mdi_controller.dart';
 import '../utils/theme_constants.dart';
 import '../widgets/pin_unlock_dialog.dart';
@@ -2172,6 +2173,13 @@ class _AdminAdjustmentPanelState extends State<AdminAdjustmentPanel> {
 
   Future<void> _confirmAndSync() async {
     if (_isSyncing || _isLoading) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'stock_checking_sync',
+    )) {
+      return;
+    }
+    if (!mounted) return;
     _isSyncing = true;
     try {
       bool? confirm = await showDialog<bool>(
@@ -2426,6 +2434,10 @@ class _AdminAdjustmentPanelState extends State<AdminAdjustmentPanel> {
         );
 
         await pharma.saveStockAdjustment(adj);
+        PharmacyConvergenceHelper.notifyBulkImportCompleted(
+          pharma,
+          categories: {'batches', 'prescriptions_adjustments'},
+        );
       }
 
       // Notify parent to sync keys and cleanup

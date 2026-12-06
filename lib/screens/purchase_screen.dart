@@ -10,15 +10,18 @@ import 'package:file_picker/file_picker.dart';
 import 'dart:async';
 import '../database/db_helper.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/app_provider.dart';
 import '../services/supabase_sync_service.dart';
 import '../services/delta_sync_service.dart';
 import '../services/server_config_service.dart';
 import '../services/app_notification_service.dart';
 import '../services/pure_cloud_service.dart';
+import '../services/blocking_dependency_service.dart';
+import '../services/product_history_cache.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../providers/mdi_controller.dart';
 import '../utils/app_dialogs.dart';
-import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/import_widgets.dart';
 import '../widgets/dynamic_excel_mapping_dialog.dart';
 import '../widgets/pdf_visual_mapper_dialog.dart';
@@ -38,8 +41,11 @@ import '../utils/unsaved_handler.dart';
 import '../widgets/purchase/purchase_header.dart';
 import '../widgets/purchase/purchase_footer.dart';
 import '../windows/window_spawner.dart';
+import '../services/sync_event_bus.dart';
+import '../services/catalog_search_service.dart';
 import 'master/product_registration_screen.dart';
 import '../widgets/erp_grid_text_field.dart';
+import '../widgets/sync_health_badge.dart';
 
 class VisualWord {
   final String text;
@@ -566,11 +572,14 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   final Map<PurchaseItemData, Map<int, TextEditingController>> _gridCtrls = {};
   final Map<PurchaseItemData, Map<int, FocusNode>> _gridFocusNodes = {};
   PurchaseEntry? _originalLoadedEntry; // NEW: To capture pre-edit state
+  String _loadedEntryUpdatedAt = "";
+  String _entryTerminalId = "";
+  List<PurchaseEntry> _recentPurchasesIncludingDeleted = [];
   bool _isLoading = false;
   bool _isNavigating = false; // Multi-tap and rapid navigation debounce lock
   bool _isSaving = false; // Multi-tap and rapid shortcut guard
   bool _isDeleting = false;
-  final bool _isProcessing = false;
+  bool _isProcessing = false;
 
   int _paymentMode = 1;
   int _gstMode = 1;
@@ -694,6 +703,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   final SearchDebouncer _searchDebouncer = SearchDebouncer(milliseconds: 150);
   final SearchDebouncer _historyDebouncer = SearchDebouncer(milliseconds: 250);
   final SearchDebouncer _footerDebouncer = SearchDebouncer(milliseconds: 100);
+
+  // Headless Barcode Scanning state
+  String _barcodeBuffer = "";
+  DateTime _lastKeyPress = DateTime.now();
+  final SearchDebouncer _barcodeDebouncer = SearchDebouncer(milliseconds: 80);
   bool _isSelectingBatch = false;
   bool _isDialogOpen = false;
   bool _isSelectingFromDropdown = false;
@@ -766,6 +780,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   PharmacyProvider? _pharmacyProvider;
   Timer? _draftTimer;
   StreamSubscription<AppNotification>? _watchdogSub;
+  StreamSubscription<dynamic>? _syncBusSub;
 
   @override
   void initState() {
@@ -784,8 +799,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     } else {
       _entryNoCtrl.text = formatSaleDisplayNo(_pharmacyProvider!.getNextPurchaseEntryNoSync());
       Future.microtask(() async {
-        final next = await _pharmacyProvider!.getNextPurchaseEntryNo();
-        if (mounted && !_isExistingEntry && _entryNoCtrl.text != formatSaleDisplayNo(next)) {
+        String next = await _pharmacyProvider!.getNextPurchaseEntryNo();
+        if (mounted && !_isExistingEntry && next.isNotEmpty && _entryNoCtrl.text != formatSaleDisplayNo(next)) {
           setState(() => _entryNoCtrl.text = formatSaleDisplayNo(next));
         }
       });
@@ -797,43 +812,22 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       if (cat == 'STOCK' || cat == 'CATALOG') {
         _pharmacyProvider?.refreshLiveStock();
       }
+    });
 
-      final curEntry = _entryNoCtrl.text.trim();
-      // Only show banner if user has already loaded an existing saved entry from database,
-      // it matches the remote update, AND the user has unsaved modifications on screen.
-      // For blank / new entries, do NOT show any banner.
-      if (_isExistingEntry && _isDirty && curEntry.isNotEmpty) {
-        final bool matchesCurrentEntry = notif.message.contains('#$curEntry') ||
-            (notif.actionPayload != null &&
-                notif.actionPayload!['entryNo'].toString().trim() == curEntry);
-
-        if (matchesCurrentEntry) {
-          ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
-          ScaffoldMessenger.of(context).showMaterialBanner(
-            MaterialBanner(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              content: Text(
-                "⚡ Live Notice: Purchase Entry #$curEntry was updated on another PC (${notif.terminalName ?? 'Cloud Server'}).",
-                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-              ),
-              leading: const Icon(Icons.bolt_rounded, color: Colors.amberAccent),
-              backgroundColor: Colors.purple.shade900,
-              actions: [
-                TextButton(
-                  onPressed: () {
-                    ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
-                    _loadPurchaseData(curEntry, skipUnsavedCheck: true);
-                  },
-                  child: const Text("RELOAD PURCHASE", style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.close_rounded, color: Colors.white, size: 16),
-                  onPressed: () => ScaffoldMessenger.of(context).hideCurrentMaterialBanner(),
-                ),
-              ],
-            ),
-          );
-        }
+    _syncBusSub = SyncEventBus.instance.stream.listen((event) {
+      if (!mounted || _isDisposed) return;
+      final String? table = event is TableChangedEvent ? event.tableName : (event is String ? event : null);
+      if (table == 'purchase_entries' || table == 'purchase_items' || table == 'stock_batches' || table == 'voucher_sequences') {
+        final p = Provider.of<PharmacyProvider>(context, listen: false);
+        DbHelper.instance.database.then((db) {
+          if (mounted && !_isDisposed) {
+            p.loadRecentDocumentsFromDb(db).then((_) {
+              if (mounted) setState(() {});
+            });
+          }
+        });
+        _refreshRecentPurchasesList();
+        _checkAndRefreshEntryNo();
       }
     });
 
@@ -919,6 +913,18 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       } else {
         _moveFocus(-1, 0);
       }
+      // Revalidate recent purchases against server in the background for zero-lag live accuracy
+      if (ServerConfigService.instance.isConnected) {
+        final p = _pharmacyProvider;
+        if (p != null) {
+          DbHelper.instance.database.then((db) {
+            if (mounted && !_isDisposed) {
+              p.loadRecentDocumentsFromDb(db);
+            }
+          });
+        }
+      }
+      _refreshRecentPurchasesList();
     });
   }
 
@@ -927,6 +933,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   @override
   void dispose() {
     _isDisposed = true;
+    _syncBusSub?.cancel();
     _watchdogSub?.cancel();
     _saveColWidthsTimer?.cancel();
     DbHelper.setBillingActive(false);
@@ -949,6 +956,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     _searchDebouncer.dispose();
     _historyDebouncer.dispose();
     _footerDebouncer.dispose();
+    _barcodeDebouncer.dispose();
     _gridScrollCtrl.dispose();
     _verticalGridScrollCtrl.dispose();
     _dropdownScrollCtrl.dispose();
@@ -1875,8 +1883,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
     void updateCtrl(int col, String val) {
       final c = _getGridCtrl(row, col);
-      final displayVal = _isDeleted ? "" : val;
-      if (c.text != displayVal) c.text = displayVal;
+      if (c.text != val) c.text = val;
     }
 
     if (!_getGridFocusNode(row, 1).hasFocus) updateCtrl(1, it.productName);
@@ -1959,6 +1966,19 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     });
   }
 
+  Future<void> _refreshRecentPurchasesList() async {
+    final p = _pharmacyProvider ?? Provider.of<PharmacyProvider>(context, listen: false);
+    try {
+      final list = await PharmacyConvergenceHelper.loadRecentPurchasesIncludingDeleted(
+        p.selectedFinancialYear,
+        limit: 30,
+      );
+      if (mounted && !_isDisposed) {
+        setState(() => _recentPurchasesIncludingDeleted = list);
+      }
+    } catch (_) {}
+  }
+
   void _moveFocus(int row, int col, {bool autoOpen = false}) {
     int safeRow = row.clamp(-1, _items.length);
 
@@ -2038,20 +2058,230 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     });
   }
 
+  Map<String, String>? _parseGs1Barcode(String rawBarcode) {
+    try {
+      String code = rawBarcode;
+      String? gtin;
+      String? expiry;
+      String? batch;
+
+      if (code.contains('(01)')) {
+        int idx = code.indexOf('(01)');
+        int start = idx + 4;
+        if (code.length >= start + 14) {
+          gtin = code.substring(start, start + 14);
+        }
+      }
+      if (code.contains('(17)')) {
+        int idx = code.indexOf('(17)');
+        int start = idx + 4;
+        if (code.length >= start + 6) {
+          final rawExp = code.substring(start, start + 6);
+          if (rawExp.length >= 4) {
+            expiry = '${rawExp.substring(2, 4)}/${rawExp.substring(0, 2)}';
+          } else {
+            expiry = rawExp;
+          }
+        }
+      }
+      if (code.contains('(10)')) {
+        int idx = code.indexOf('(10)');
+        int start = idx + 4;
+        batch = code.substring(start).replaceAll(RegExp(r'[^a-zA-Z0-9_-]'), '');
+      }
+
+      if (gtin != null || batch != null || expiry != null) {
+        return {'gtin': gtin ?? '', 'expiry': expiry ?? '', 'batch': batch ?? ''};
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  void _processBarcode(String barcode) async {
+    final p = Provider.of<PharmacyProvider>(context, listen: false);
+    final cleanCode = barcode.trim().toUpperCase();
+    Product? found;
+    String? scannedBatch;
+    String? scannedExpiry;
+
+    // 1. Check GS1 / DataMatrix parsing ((01)GTIN(17)EXP(10)BATCH)
+    final gs1 = _parseGs1Barcode(barcode);
+    if (gs1 != null && (gs1['gtin']!.isNotEmpty || gs1['batch']!.isNotEmpty)) {
+      final targetBatch = gs1['batch']!.trim().toUpperCase();
+      final targetGtin = gs1['gtin']!.trim();
+      scannedBatch = targetBatch.isNotEmpty ? targetBatch : null;
+      scannedExpiry = gs1['expiry']!.isNotEmpty ? gs1['expiry'] : null;
+
+      try {
+        found = p.products.firstWhere(
+          (it) => (targetBatch.isNotEmpty && it.batch.trim().toUpperCase() == targetBatch) ||
+                  (targetGtin.isNotEmpty && it.id == targetGtin),
+        );
+      } catch (_) {}
+
+      if (found == null && targetGtin.isNotEmpty) {
+        try {
+          found = p.productMaster.firstWhere(
+            (pm) => pm.id == targetGtin || pm.hsnCode == targetGtin,
+          );
+        } catch (_) {}
+      }
+    }
+
+    // 2. PRIORITY: Check if barcode identifies a specific existing batch in inventory
+    if (found == null) {
+      try {
+        final bMatch = p.products.firstWhere(
+          (it) => it.batch.trim().toUpperCase() == cleanCode || it.id.trim().toUpperCase() == cleanCode,
+        );
+        found = bMatch;
+        scannedBatch = bMatch.batch;
+        scannedExpiry = bMatch.expiry;
+      } catch (_) {}
+    }
+
+    // 3. Fallback: Check if barcode matches a Product Master item (by ID or HSN)
+    if (found == null) {
+      try {
+        found = p.productMaster.firstWhere(
+          (pm) => pm.id.trim().toUpperCase() == cleanCode || pm.hsnCode.trim().toUpperCase() == cleanCode,
+        );
+      } catch (_) {}
+    }
+
+    // 4. Fallback 2: Check active batches matching product name
+    if (found == null) {
+      try {
+        final matches = p.searchProducts(cleanCode, includeGenerics: false);
+        if (matches.isNotEmpty) {
+          found = matches.first;
+        }
+      } catch (_) {}
+    }
+
+    if (found != null) {
+      // Isolate and clean up any text fields that caught rapid scanner keystrokes
+      if (_supplierCtrl.text.endsWith(cleanCode)) {
+        _supplierCtrl.text = _supplierCtrl.text.substring(0, _supplierCtrl.text.length - cleanCode.length).trim();
+      }
+      if (_remarksCtrl.text.endsWith(cleanCode)) {
+        _remarksCtrl.text = _remarksCtrl.text.substring(0, _remarksCtrl.text.length - cleanCode.length).trim();
+      }
+      if (_focusedRowIndex >= 0 && _focusedColIndex == 1) {
+        final ctrl = _getGridCtrl(_focusedRowIndex, 1);
+        if (ctrl.text.trim().toUpperCase() == cleanCode || cleanCode.contains(ctrl.text.trim().toUpperCase())) {
+          ctrl.clear();
+        }
+      }
+
+      // Check if this product is already in the purchase grid with the same batch
+      int targetRow = _focusedRowIndex;
+      if (targetRow < 0 || (targetRow < _items.length && _items[targetRow].productName.isNotEmpty && _focusedColIndex != 1)) {
+        final existingIdx = _items.indexWhere(
+          (it) => it.productId == found!.id && (scannedBatch == null || it.batch.trim().toUpperCase() == scannedBatch.trim().toUpperCase()),
+        );
+        if (existingIdx != -1) {
+          setState(() {
+            _items[existingIdx].qty += 1;
+            _getGridCtrl(existingIdx, 7).text = _items[existingIdx].qty.toString();
+            _calculateItem(existingIdx);
+          });
+          _moveFocus(existingIdx, 7);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text("PURCHASE QTY INCREMENTED: ${found.name} (Qty: ${_items[existingIdx].qty})"),
+              backgroundColor: Colors.blue.shade800,
+              duration: const Duration(milliseconds: 900),
+            ),
+          );
+          return;
+        }
+        targetRow = _items.length;
+      }
+
+      _focusNotifier.value = IntPair(targetRow, 1);
+      _onProductSelected(found);
+
+      final activeRow = targetRow < _items.length ? targetRow : _items.length - 1;
+      if (activeRow >= 0 && activeRow < _items.length) {
+        if (scannedBatch != null && scannedBatch.isNotEmpty) {
+          _items[activeRow].batch = scannedBatch;
+          _getGridCtrl(activeRow, 2).text = scannedBatch;
+        }
+        if (scannedExpiry != null && scannedExpiry.isNotEmpty) {
+          final normExp = normalizeExpiry(scannedExpiry);
+          _items[activeRow].expiry = normExp;
+          _getGridCtrl(activeRow, 5).text = normExp;
+        }
+        _calculateItem(activeRow);
+
+        if (scannedBatch != null && scannedBatch.isNotEmpty) {
+          _moveFocus(activeRow, 7);
+        } else {
+          _moveFocus(activeRow, 2);
+        }
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("BARCODE SCANNED: ${found.name}${scannedBatch != null ? ' (Batch: $scannedBatch)' : ''}"),
+          backgroundColor: Colors.green.shade800,
+          duration: const Duration(milliseconds: 900),
+        ),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("Barcode Not Found: $barcode"),
+          backgroundColor: Colors.red.shade700,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
   bool _handleKeyEvent(KeyEvent event) {
     if (_isDialogOpen) return true;
     if (event is KeyUpEvent) return false;
     final key = event.logicalKey;
 
+    // Headless Barcode Scanner handling
+    final now = DateTime.now();
+    if (now.difference(_lastKeyPress).inMilliseconds > 60) {
+      _barcodeBuffer = "";
+    }
+    _lastKeyPress = now;
+
+    if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) && _barcodeBuffer.length >= 5) {
+      final codeToProcess = _barcodeBuffer;
+      _barcodeBuffer = "";
+      _barcodeDebouncer.run(() {
+        _processBarcode(codeToProcess);
+      });
+      return true; // Stop event from leaking to grid submission or navigation
+    }
+
+    if (event.character != null && event.character!.isNotEmpty) {
+      _barcodeBuffer += event.character!;
+    }
+
     if (_footerDiscPctFocus.hasFocus) {
       if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter || key == LogicalKeyboardKey.tab) {
-        _promptSave();
+        if (!_isExistingEntry) {
+          _promptSave();
+        }
         return true;
       }
     }
 
     if (key == LogicalKeyboardKey.f6) {
-      _promptSave();
+      if (!_isExistingEntry && !_isDeleted && !_isImported) {
+        _savePurchase(isEdit: false);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Save (F6) is for NEW entries only. Click Edit to update this entry.")),
+        );
+      }
       return true;
     }
 
@@ -2078,8 +2308,25 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       return true;
     }
 
-    if (key == LogicalKeyboardKey.f7 || key == LogicalKeyboardKey.f10 || key == LogicalKeyboardKey.f12) {
-      _promptSave();
+    if (key == LogicalKeyboardKey.f7 || key == LogicalKeyboardKey.f10) {
+      if (!_isExistingEntry && !_isDeleted && !_isImported) {
+        _savePurchase(isEdit: false);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Save shortcut is for NEW entries only. Click Edit to update this entry.")),
+        );
+      }
+      return true;
+    }
+
+    if (key == LogicalKeyboardKey.f12) {
+      if (_isDeleted) {
+        _showFastDialog(title: "Print Locked", content: "Cannot print a deleted purchase entry. Click Edit to modify & restore it first.");
+      } else if (_isExistingEntry) {
+        _printPurchase();
+      } else {
+        _promptSave();
+      }
       return true;
     }
 
@@ -2158,6 +2405,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     final bool isOverlayOpen = isSupplierActive || isDoneByActive || isBatchActive || isSearchActive;
 
     if (isOverlayOpen) {
+      if (key == LogicalKeyboardKey.escape) {
+        _closeAllDropdowns();
+        return true;
+      }
+
       final List list = isSupplierActive ? _supplierSearchList.value
                       : isDoneByActive ? _doneBySearchList.value
                       : isBatchActive ? _batchList.value
@@ -2327,40 +2579,72 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     _scrollTimer?.cancel();
   }
 
-  // CODE MASTER FIX: Debounced Database queries to prevent UI freezing
+  void _applyHistoryToItems(String productName, List<Map<String, dynamic>> history) {
+    final cleanReqName = productName.trim().toLowerCase();
+    for (var it in _items) {
+      final cleanItName = it.productName.trim().toLowerCase();
+      if (cleanItName == cleanReqName && cleanItName.isNotEmpty) {
+        if (history.isNotEmpty) {
+          it.hasPrevPurchase = true;
+          it.prevPRate = (history.first['p_rate'] as num?)?.toDouble();
+          it.prevMrp = (history.first['mrp'] as num?)?.toDouble();
+          it.prevPack = (history.first['packin'] as num?)?.toInt();
+        } else {
+          it.hasPrevPurchase = false;
+          it.prevPRate = null;
+          it.prevMrp = null;
+          it.prevPack = null;
+        }
+      }
+    }
+  }
+
+  List<Map<String, dynamic>> _sortHistoryNewestFirst(List<Map<String, dynamic>> raw) {
+    final list = List<Map<String, dynamic>>.from(raw);
+    list.sort((a, b) {
+      final dtA = a['date']?.toString() ?? '';
+      final dtB = b['date']?.toString() ?? '';
+      final cmp = dtB.compareTo(dtA);
+      if (cmp != 0) return cmp;
+
+      final eNoA = int.tryParse(a['entry_no']?.toString().replaceAll(RegExp(r'\D'), '') ?? '0') ?? 0;
+      final eNoB = int.tryParse(b['entry_no']?.toString().replaceAll(RegExp(r'\D'), '') ?? '0') ?? 0;
+      return eNoB.compareTo(eNoA);
+    });
+    return list;
+  }
+
+  // CODE MASTER FIX: Instant RAM-Cached History Lookup for zero-latency UI response
   void _updateHistory(String productName) {
     if (productName.isEmpty) {
       setState(() { _productHistory = []; _historyProductName = ""; });
       return;
     }
 
-    // CODE MASTER FIX: Safely reads the provider before the async gap
+    // 1. Instant RAM Cache hit (< 1ms)
+    final cached = ProductHistoryCache.instance.getPurchaseHistory(productName);
+    if (cached != null) {
+      final sorted = _sortHistoryNewestFirst(cached);
+      setState(() {
+        _productHistory = sorted;
+        _historyProductName = productName;
+        _applyHistoryToItems(productName, sorted);
+      });
+      return;
+    }
+
     final p = Provider.of<PharmacyProvider>(context, listen: false);
 
+    // 2. Async database query if not in cache
     _historyDebouncer.run(() async {
       final history = await p.getProductPurchaseHistory(productName);
+      final sorted = _sortHistoryNewestFirst(history);
+      ProductHistoryCache.instance.putPurchaseHistory(productName, sorted);
       if (mounted) {
         setState(() {
-          _productHistory = history;
+          _productHistory = sorted;
           _historyProductName = productName;
-
-          final cleanReqName = productName.trim().toLowerCase();
-          for (var it in _items) {
-            final cleanItName = it.productName.trim().toLowerCase();
-            if (cleanItName == cleanReqName && cleanItName.isNotEmpty) {
-              if (history.isNotEmpty) {
-                it.hasPrevPurchase = true;
-                it.prevPRate = (history.first['p_rate'] as num?)?.toDouble();
-                it.prevMrp = (history.first['mrp'] as num?)?.toDouble();
-                it.prevPack = (history.first['packin'] as num?)?.toInt();
-              } else {
-                it.hasPrevPurchase = false;
-                it.prevPRate = null;
-                it.prevMrp = null;
-                it.prevPack = null;
-              }
-            }
-          }
+          _applyHistoryToItems(productName, sorted);
         });
       }
     });
@@ -2450,6 +2734,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     }
   }
 
+  int _productSearchRequestId = 0;
+
   void _startProductSearch(String q) {
     if (_isSelectingBatch) {
       setState(() => _isSelectingBatch = false);
@@ -2464,6 +2750,9 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       return;
     }
 
+    final currentReqId = ++_productSearchRequestId;
+
+    // 1. Instant RAM stock matches (< 1ms)
     List<Product> matches = provider.searchProducts(query);
     if (matches.isEmpty) {
       matches = [Product(id: "NEW", name: query.toUpperCase())];
@@ -2471,6 +2760,43 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
     _searchList.value = matches.take(50).toList();
     _searchIdx.value = 0;
+
+    // 2. Query full 117,000+ registered product master catalog in SQLite (< 5ms)
+    CatalogSearchService.instance.searchMasterCatalog(
+      query,
+      limit: 50,
+      provider: provider,
+    ).then((catalogMatches) {
+      if (!mounted || currentReqId != _productSearchRequestId) return;
+      if (catalogMatches.isEmpty) return;
+
+      final Map<String, Product> merged = {};
+      // Prioritize RAM products (which have batch/stock details)
+      for (var prod in matches) {
+        if (prod.id != "NEW") {
+          merged[prod.id] = prod;
+        }
+      }
+      // Augment with full catalog registered products
+      for (var cp in catalogMatches) {
+        if (!merged.containsKey(cp.id)) {
+          merged[cp.id] = cp;
+        }
+      }
+
+      final list = merged.values.take(50).toList();
+      final cleanQ = Product.cleanProductName(query).toLowerCase();
+      final bool hasExact = list.any((p) =>
+          p.id != "NEW" && Product.cleanProductName(p.name).toLowerCase() == cleanQ);
+
+      if (!hasExact) {
+        list.add(Product(id: "NEW", name: query.toUpperCase()));
+      }
+
+      _searchList.value = list;
+    }).catchError((e) {
+      debugPrint("Purchase product master catalog search error: $e");
+    });
   }
 
   void _startBatchSearch(int row, String q) {
@@ -2592,6 +2918,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       return;
     }
 
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!provider.productMaster.any((m) => m.id == p.id)) {
+      provider.productMaster.add(p);
+    }
+
     setState(() {
       _getGridCtrl(row, 1, p.name).text = p.name;
       String bestExp = (p.expiry.isNotEmpty && p.expiry != "--/--")
@@ -2689,6 +3020,45 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     _batchList.value = [];
     _moveFocus(_focusedRowIndex, 4);
     Future.delayed(const Duration(milliseconds: 100), () => _isSelectingFromDropdown = false);
+  }
+
+  Future<void> _promptBulkExpiryUpdate() async {
+    final validItems = _items.where((it) => it.productName.trim().isNotEmpty).toList();
+    if (validItems.isEmpty) {
+      _showFastDialog(title: "No Items", content: "Please add or import line items into the grid first.");
+      return;
+    }
+
+    final DateTime? selectedDate = await showDatePicker(
+      context: context,
+      initialDate: DateTime.now().add(const Duration(days: 365 * 2)),
+      firstDate: DateTime.now(),
+      lastDate: DateTime.now().add(const Duration(days: 365 * 10)),
+      helpText: "SELECT EXPIRY DATE FOR ALL LINE ITEMS",
+    );
+
+    if (selectedDate == null || !mounted) return;
+
+    final String formattedExp = DateFormat('MM/yy').format(selectedDate);
+
+    setState(() {
+      for (int i = 0; i < _items.length; i++) {
+        if (_items[i].productName.trim().isNotEmpty) {
+          _items[i].expiry = formattedExp;
+          _getGridCtrl(i, 5, formattedExp).text = formattedExp;
+        }
+      }
+      _isDirty = true;
+    });
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("BULK EXPIRY UPDATED: Set Expiry to '$formattedExp' for ${validItems.length} items!"),
+          backgroundColor: Colors.green.shade800,
+        ),
+      );
+    }
   }
 
   void _readPdfDirectly() async {
@@ -2789,15 +3159,32 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           // 3. Read PDF Button
           InkWell(
             onTap: _readPdfDirectly,
-            borderRadius: const BorderRadius.only(topRight: Radius.circular(5), bottomRight: Radius.circular(5)),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
               child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Icon(Icons.picture_as_pdf_rounded, size: 18, color: Colors.red.shade700),
                   const SizedBox(height: 2),
                   Text("Read PDF", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade800)),
+                ],
+              ),
+            ),
+          ),
+          Container(width: 1, height: 32, color: Colors.blue.shade200),
+
+          // 4. Bulk Expiry Date Updater Tool
+          InkWell(
+            onTap: _promptBulkExpiryUpdate,
+            borderRadius: const BorderRadius.only(topRight: Radius.circular(5), bottomRight: Radius.circular(5)),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(Icons.edit_calendar_rounded, size: 18, color: Colors.purple.shade700),
+                  const SizedBox(height: 2),
+                  Text("Bulk Expiry", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.purple.shade900)),
                 ],
               ),
             ),
@@ -2988,40 +3375,42 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         Color totalLockedBg = isHighlightedProduct ? const Color(0xFFFFF9C4) : const Color(0xFFEFF6FF);
         Color slnoBg = isHighlightedProduct ? const Color(0xFFFFF9C4) : const Color(0xFFF8FAFC);
 
-        return Container(
-          height: 28,
-          decoration: BoxDecoration(
-            color: rowBg,
-            border: Border(bottom: BorderSide(color: Colors.grey.shade300, width: 0.5)),
-          ),
-          child: Row(
-            children: [
-              _GridCell(_isDeleted ? "" : "${row + 1}", width: _colWidths[0], align: TextAlign.center, bgColor: slnoBg),
-              _buildEditableCell(row, 1),
-              _buildEditableCell(row, 2),
-              _GridCell(_isDeleted ? "" : it.rack.toUpperCase(), width: _colWidths[3], bgColor: lockedBg),
-              _buildEditableCell(row, 4),
-              _buildEditableCell(row, 5, formatter: _ExpiryFormatter()),
-              _buildEditableCell(row, 6, isNumeric: true),
-              _buildEditableCell(row, 7, isNumeric: true),
-              _buildEditableCell(row, 8, isNumeric: true),
-              _buildEditableCell(row, 9, isNumeric: true),
-              _buildEditableCell(row, 10, isNumeric: true),
-              _GridCell(_isDeleted ? "" : _fmt(it.gross), width: _colWidths[11], align: TextAlign.right, bgColor: lockedBg),
-              _buildEditableCell(row, 12, isNumeric: true),
-              _buildEditableCell(row, 13, isNumeric: true),
-              _GridCell(_isDeleted ? "" : _fmt(it.net), width: _colWidths[14], align: TextAlign.right, bgColor: lockedBg),
-              _buildEditableCell(row, 15, isNumeric: true),
-              _GridCell(_isDeleted ? "" : _fmt(it.gstAmt), width: _colWidths[16], align: TextAlign.right, bgColor: lockedBg),
-              _GridCell(_isDeleted ? "" : _fmt(it.total), width: _colWidths[17], align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blue.shade900, bgColor: totalLockedBg),
-              _buildEditableCell(row, 18, isNumeric: true),
-              _buildEditableCell(row, 19, isNumeric: true),
-              _GridCell(_isDeleted ? "" : _fmt(it.sRate), width: _colWidths[20], align: TextAlign.right, bgColor: lockedBg),
-              _GridCell(_isDeleted ? "" : _fmt(it.lCost), width: _colWidths[21], align: TextAlign.right, bgColor: lockedBg),
-              Container(
-                width: _colWidths[22],
-                alignment: Alignment.center,
-                child: isNewRow ? null : Row(
+        return DeletedEntryStyle.strikethroughRow(
+          isDeleted: _isDeleted,
+          child: Container(
+            height: 28,
+            decoration: BoxDecoration(
+              color: _isDeleted ? Colors.transparent : rowBg,
+              border: Border(bottom: BorderSide(color: Colors.grey.shade300, width: 0.5)),
+            ),
+            child: Row(
+              children: [
+                _GridCell("${row + 1}", width: _colWidths[0], align: TextAlign.center, bgColor: _isDeleted ? Colors.transparent : slnoBg, isDeleted: _isDeleted),
+                _buildEditableCell(row, 1),
+                _buildEditableCell(row, 2),
+                _GridCell(it.rack.toUpperCase(), width: _colWidths[3], bgColor: _isDeleted ? Colors.transparent : lockedBg, isDeleted: _isDeleted),
+                _buildEditableCell(row, 4),
+                _buildEditableCell(row, 5, formatter: _ExpiryFormatter()),
+                _buildEditableCell(row, 6, isNumeric: true),
+                _buildEditableCell(row, 7, isNumeric: true),
+                _buildEditableCell(row, 8, isNumeric: true),
+                _buildEditableCell(row, 9, isNumeric: true),
+                _buildEditableCell(row, 10, isNumeric: true),
+                _GridCell(_fmt(it.gross), width: _colWidths[11], align: TextAlign.right, bgColor: _isDeleted ? Colors.transparent : lockedBg, isDeleted: _isDeleted),
+                _buildEditableCell(row, 12, isNumeric: true),
+                _buildEditableCell(row, 13, isNumeric: true),
+                _GridCell(_fmt(it.net), width: _colWidths[14], align: TextAlign.right, bgColor: _isDeleted ? Colors.transparent : lockedBg, isDeleted: _isDeleted),
+                _buildEditableCell(row, 15, isNumeric: true),
+                _GridCell(_fmt(it.gstAmt), width: _colWidths[16], align: TextAlign.right, bgColor: _isDeleted ? Colors.transparent : lockedBg, isDeleted: _isDeleted),
+                _GridCell(_fmt(it.total), width: _colWidths[17], align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blue.shade900, bgColor: _isDeleted ? Colors.transparent : totalLockedBg, isDeleted: _isDeleted),
+                _buildEditableCell(row, 18, isNumeric: true),
+                _buildEditableCell(row, 19, isNumeric: true),
+                _GridCell(_fmt(it.sRate), width: _colWidths[20], align: TextAlign.right, bgColor: _isDeleted ? Colors.transparent : lockedBg, isDeleted: _isDeleted),
+                _GridCell(_fmt(it.lCost), width: _colWidths[21], align: TextAlign.right, bgColor: _isDeleted ? Colors.transparent : lockedBg, isDeleted: _isDeleted),
+                Container(
+                  width: _colWidths[22],
+                  alignment: Alignment.center,
+                  child: isNewRow ? null : Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     IconButton(
@@ -3049,6 +3438,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
               ),
             ],
           ),
+        ),
         );
       }
     );
@@ -3246,7 +3636,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
               if (isNumeric) FilteringTextInputFormatter.allow(RegExp(r'[0-9.]')),
               if (!isNumeric && formatter == null && col != 1 && col != 4) UpperCaseTextFormatter(),
             ],
-            style: TextStyle(
+            style: DeletedEntryStyle.textStyle(
+              isDeleted: _isDeleted,
               fontSize: 12,
               fontWeight: FontWeight.bold,
               color: customCellBg != null ? textColor : const Color(0xFF0F172A),
@@ -3307,12 +3698,12 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
               overflow: TextOverflow.ellipsis,
               maxLines: 1,
               text: TextSpan(
-                style: TextStyle(
+                style: DeletedEntryStyle.textStyle(
+                  isDeleted: _isDeleted,
                   fontSize: 12,
                   fontWeight: FontWeight.bold,
                   color: isHint ? Colors.grey : textColor,
-                  fontFamily: DefaultTextStyle.of(context).style.fontFamily,
-                ),
+                ).copyWith(fontFamily: DefaultTextStyle.of(context).style.fontFamily),
                 children: [
                   TextSpan(text: displayText),
                   TextSpan(
@@ -3325,7 +3716,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           } else {
             textWidget = Text(
               displayText,
-              style: TextStyle(
+              style: DeletedEntryStyle.textStyle(
+                isDeleted: _isDeleted,
                 fontSize: 12,
                 fontWeight: FontWeight.bold,
                 color: isHint ? Colors.grey : textColor,
@@ -3398,21 +3790,100 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       selector: (_, p) => p.purchases,
       builder: (context, purchases, child) {
         final Set<String> seenNos = {};
-        final recent = purchases.where((p) => !p.isDeleted && seenNos.add(cleanEntryNo(p.entryNo))).take(15).toList();
+        final List<PurchaseEntry> recent = [];
+
+        final sourceList = _recentPurchasesIncludingDeleted.isNotEmpty
+            ? _recentPurchasesIncludingDeleted
+            : purchases;
+
+        final sortedPurchases = List<PurchaseEntry>.from(sourceList);
+        sortedPurchases.sort((a, b) {
+          final int noA = int.tryParse(cleanEntryNo(a.entryNo)) ?? 0;
+          final int noB = int.tryParse(cleanEntryNo(b.entryNo)) ?? 0;
+          if (noA != noB) return noB.compareTo(noA);
+          return b.date.compareTo(a.date);
+        });
+
+        for (var p in sortedPurchases) {
+          final cleanNo = cleanEntryNo(p.entryNo);
+          if (seenNos.add(cleanNo)) {
+            recent.add(p);
+            if (recent.length >= 25) break;
+          }
+        }
+
+        if (recent.isEmpty) {
+          return const Center(
+            child: Text(
+              "No Recent Entries",
+              style: TextStyle(fontSize: 10, color: Colors.grey, fontStyle: FontStyle.italic),
+            ),
+          );
+        }
+
         return ListView.builder(
           itemCount: recent.length,
           itemBuilder: (ctx, i) {
             final e = recent[i];
+            final cleanNo = cleanEntryNo(e.entryNo);
             return InkWell(
               onTap: () => _loadPurchaseData(e.entryNo),
-              child: Container(
-                height: 22,
-                decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
-                child: Row(children: [
-                  Expanded(flex: 1, child: Text(cleanEntryNo(e.entryNo), style: const TextStyle(fontSize: 10))),
-                  Expanded(flex: 3, child: Text(e.supplierName, style: const TextStyle(fontSize: 10), overflow: TextOverflow.ellipsis)),
-                  Expanded(flex: 2, child: Text(_fmt(e.grandTotal), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold))),
-                ]),
+              child: DeletedEntryStyle.strikethroughRow(
+                isDeleted: e.isDeleted,
+                child: Container(
+                  height: 24,
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  decoration: BoxDecoration(
+                    border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+                  ),
+                  child: Row(children: [
+                    Expanded(
+                      flex: 2,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              cleanNo,
+                              overflow: TextOverflow.ellipsis,
+                              style: DeletedEntryStyle.textStyle(
+                                isDeleted: e.isDeleted,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          if (e.isDeleted) ...[
+                            const SizedBox(width: 2),
+                            DeletedEntryStyle.deletedBadge(),
+                          ],
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: Center(
+                        child: DeletedEntryStyle.terminalBadge(e.terminalId, isDeleted: e.isDeleted),
+                      ),
+                    ),
+                    Expanded(
+                      flex: 3,
+                      child: Text(
+                        e.supplierName,
+                        style: DeletedEntryStyle.textStyle(isDeleted: e.isDeleted, fontSize: 10, fontWeight: FontWeight.w500),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    Expanded(
+                      flex: 2,
+                      child: Text(
+                        _fmt(e.grandTotal),
+                        textAlign: TextAlign.right,
+                        style: DeletedEntryStyle.textStyle(isDeleted: e.isDeleted, fontSize: 10, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ]),
+                ),
               ),
             );
           },
@@ -3422,22 +3893,42 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   }
 
   Widget _purchaseHistoryList() {
+    if (_productHistory.isEmpty) {
+      return Center(
+        child: Text(
+          "Select a product to view purchase history",
+          style: TextStyle(fontSize: 10, color: Colors.grey.shade600, fontStyle: FontStyle.italic),
+        ),
+      );
+    }
     return ListView.builder(
       itemCount: _productHistory.length,
       itemBuilder: (ctx, i) {
         final h = _productHistory[i];
+        final double currentPRate = (_focusedRowIndex >= 0 && _focusedRowIndex < _items.length) ? _items[_focusedRowIndex].pRate : 0.0;
+        final double historicPRate = (h['p_rate'] as num?)?.toDouble() ?? 0.0;
+
+        Color rateColor = Colors.black87;
+        if (currentPRate > 0 && historicPRate > 0) {
+          if (currentPRate > historicPRate) {
+            rateColor = Colors.red.shade700; // Rate hike alert
+          } else if (currentPRate < historicPRate) {
+            rateColor = Colors.green.shade700; // Price drop discount
+          }
+        }
+
         return Container(
           height: 22,
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
           child: Row(children: [
-            SizedBox(width: 70, child: Text(DateFormat('dd/MM/yy').format(DateTime.parse(h['date'])), style: const TextStyle(fontSize: 10))),
-            SizedBox(width: 70, child: Text(h['entry_no'], style: const TextStyle(fontSize: 10))),
+            SizedBox(width: 65, child: Text(DateFormat('dd/MM/yy').format(DateTime.parse(h['date'])), style: const TextStyle(fontSize: 10))),
+            SizedBox(width: 45, child: Text(h['entry_no'], style: const TextStyle(fontSize: 10))),
             Expanded(flex: 2, child: Text(h['supplier_name'], style: const TextStyle(fontSize: 10), overflow: TextOverflow.ellipsis)),
-            SizedBox(width: 60, child: Text(_fmt(h['mrp']), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
-            SizedBox(width: 60, child: Text(_fmt(h['p_rate']), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
-            SizedBox(width: 45, child: Text("${h['f_qty']}", textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
-            SizedBox(width: 45, child: Text("${h['disc_percent']}", textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
-            SizedBox(width: 70, child: Text(_fmt(h['l_cost']), textAlign: TextAlign.right, style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.blue.shade900))),
+            SizedBox(width: 50, child: Text(_fmt(h['mrp']), textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
+            SizedBox(width: 50, child: Text(_fmt(historicPRate), textAlign: TextAlign.right, style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: rateColor))),
+            SizedBox(width: 35, child: Text("${h['f_qty']}", textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
+            SizedBox(width: 35, child: Text("${h['disc_percent']}", textAlign: TextAlign.right, style: const TextStyle(fontSize: 10))),
+            SizedBox(width: 60, child: Text(_fmt(h['l_cost']), textAlign: TextAlign.right, style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.blue.shade900))),
           ]),
         );
       },
@@ -3458,9 +3949,25 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
             _calcRow("Round Off:", _roundOffCtrl, readOnly: true),
             const Divider(height: 4, thickness: 1, color: Colors.black26),
             Row(children: [
-              const Text("GRAND TOTAL:", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w900, color: Colors.blue)),
+              Text(
+                "GRAND TOTAL:",
+                style: DeletedEntryStyle.textStyle(
+                  isDeleted: _isDeleted,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w900,
+                  color: Colors.blue,
+                ),
+              ),
               const Spacer(),
-              Text("₹ ${_fmt(total)}", style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Colors.blue)),
+              Text(
+                "₹ ${_fmt(total)}",
+                style: DeletedEntryStyle.textStyle(
+                  isDeleted: _isDeleted,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w900,
+                  color: Colors.blue,
+                ),
+              ),
             ]),
           ]),
         );
@@ -4042,10 +4549,41 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
   void _savePurchase({bool isEdit = false}) async {
     if (_isSaving || _isLoading) return;
+    if (!isEdit && _isExistingEntry) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Save is for NEW entries only. Click Edit to update an existing entry.")),
+      );
+      return;
+    }
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_purchase')) {
+      return;
+    }
+    if (!mounted) return;
     _isSaving = true;
     if (mounted) setState(() {});
 
     bool dialogShown = false;
+    Timer? watchdogTimer;
+
+    // Failsafe Watchdog: Guarantees action buttons NEVER get permanently stuck/frozen
+    watchdogTimer = Timer(const Duration(seconds: 30), () {
+      if (mounted) {
+        debugPrint("⚠️ Watchdog: Releasing stuck saving/loading state in PurchaseScreen");
+        _isSaving = false;
+        _isLoading = false;
+        _isDeleting = false;
+        _isProcessing = false;
+        _isResetting = false;
+        DbHelper.setBillingActive(false);
+        if (dialogShown && mounted) {
+          try {
+            Navigator.of(context, rootNavigator: true).pop();
+          } catch (_) {}
+          dialogShown = false;
+        }
+        setState(() {});
+      }
+    });
 
     try {
       DbHelper.setBillingActive(true);
@@ -4082,7 +4620,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         _invTotalFocus.requestFocus();
         return;
       }
-      if (_items.isEmpty) { _showFastDialog(title: "Empty", content: "ADD ITEMS"); return; }
+      final validItems = _items.where((it) => it.productName.trim().isNotEmpty && (it.qty > 0 || it.fQty > 0)).toList();
+      if (validItems.isEmpty) {
+        _showFastDialog(title: "Cannot Save Empty Entry", content: "Please add at least one line item with valid quantity before saving.");
+        return;
+      }
 
       // === MINIMUM ₹1.00 GRAND TOTAL RULE ===
       if (_grandTotalNotifier.value < 1.0) {
@@ -4519,32 +5061,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       }
 
       if (isEdit) {
-        // PIN security check removed as per user request (always unlocked)
-        final oldEntry = p.purchases.cast<PurchaseEntry?>().firstWhere((e) => e?.entryNo == _entryNoCtrl.text, orElse: () => null);
-        if (oldEntry != null) {
-          if (!p.canEditCrossTerminalEntry(oldEntry.doneBy)) {
-            _showFastDialog(
-              title: "Online Connection Required",
-              content: "This purchase entry was created on another counter.\n\nEditing entries from other counters requires an active internet connection to prevent edit conflicts.",
-            );
-            return;
-          }
-
-          final validationError = p.validatePurchaseEdit(oldEntry, _items.map((it) => PurchaseItem(
-            id: it.productId,
-            productName: it.productName, batch: it.batch, expiry: it.expiry,
-            packin: it.packin, qty: it.qty, fQty: it.fQty, mrp: it.mrp, pRate: it.pRate,
-            gross: it.gross, discPercent: it.discPercent, discAmt: it.discAmt, net: it.net,
-            gstPercent: it.gstPercent, gstAmt: it.gstAmt, total: it.total, rack: it.rack,
-            hsnCode: it.hsncode, sDiscPercent: it.sDiscPercent, sRate: it.sRate, lCost: it.lCost,
-          )).toList());
-
-          if (validationError != null) {
-            _showFastDialog(title: "Edit Blocked", content: validationError);
-            return;
-          }
-        }
-
+        // Re-editing an existing or deleted entry requires NO PIN (restores is_deleted = 1 -> 0 seamlessly)
         if (mounted) {
           _isSaving = false;
           if (mounted) setState(() {});
@@ -4553,18 +5070,21 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
             barrierDismissible: false,
             builder: (ctx) => AlertDialog(
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-              title: const Row(
+              title: Row(
                 children: [
-                  Icon(Icons.save_rounded, color: Colors.blue, size: 28),
-                  SizedBox(width: 10),
+                  Icon(_isDeleted ? Icons.restore_from_trash_rounded : Icons.save_rounded,
+                      color: _isDeleted ? Colors.deepOrange : Colors.blue, size: 28),
+                  const SizedBox(width: 10),
                   Text(
-                    "Update Purchase Entry",
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                    _isDeleted ? "Edit & Restore Purchase Entry" : "Update Purchase Entry",
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
                   ),
                 ],
               ),
               content: Text(
-                "Are you sure you want to update Entry ${_entryNoCtrl.text}?\nAll modifications will be saved to your stock and supplier ledger.",
+                _isDeleted
+                    ? "Entry #${_entryNoCtrl.text} is currently marked DELETED.\nSaving edits will update stock by exact net-delta and RESTORE this purchase entry to active."
+                    : "Are you sure you want to update Entry ${_entryNoCtrl.text}?\nAll modifications will adjust stock by net-delta and update your supplier ledger.",
                 style: const TextStyle(fontSize: 14, height: 1.4),
               ),
               actions: [
@@ -4575,11 +5095,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                 ElevatedButton(
                   onPressed: () => Navigator.pop(ctx, true),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.blue.shade800,
+                    backgroundColor: _isDeleted ? Colors.deepOrange : Colors.blue.shade800,
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
                   ),
-                  child: const Text("Update Entry", style: TextStyle(fontWeight: FontWeight.bold)),
+                  child: Text(_isDeleted ? "Edit & Restore" : "Update Entry", style: const TextStyle(fontWeight: FontWeight.bold)),
                 ),
               ],
             ),
@@ -4590,7 +5110,6 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         }
 
         if (!mounted) return;
-
       }
 
       bool isInterState = false;
@@ -4602,27 +5121,16 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       }
       String taxType = _gstMode == 2 ? "Non Gst" : (isInterState ? "Interstate" : "Gst");
 
-      String targetEntryNo = cleanEntryNo(_entryNoCtrl.text);
+      final String targetEntryNo = cleanEntryNo(_entryNoCtrl.text);
       if (!isEdit) {
-        final resolvedNo = await p.resolveGuaranteedNextEntryNo('purchase_entries', targetEntryNo);
-        if (resolvedNo != targetEntryNo) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text("Entry #${formatSaleDisplayNo(targetEntryNo)} already taken. Automatically saved as Entry #${formatSaleDisplayNo(resolvedNo)}"),
-                backgroundColor: Colors.blue.shade800,
-                duration: const Duration(seconds: 4),
-              ),
-            );
-            setState(() => _entryNoCtrl.text = formatSaleDisplayNo(resolvedNo));
-          }
-          targetEntryNo = resolvedNo;
-        }
+        p.releaseEntryNo(targetEntryNo);
       }
 
       final entry = PurchaseEntry(
         entryNo: targetEntryNo,
-        financialYear: p.selectedFinancialYear,
+        financialYear: (_originalLoadedEntry?.financialYear.isNotEmpty == true)
+            ? _originalLoadedEntry!.financialYear
+            : p.selectedFinancialYear,
         date: _date,
         supplierName: _supplierCtrl.text,
         supInvNo: cleanInvoiceNo(_supInvNoCtrl.text),
@@ -4640,7 +5148,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         paymentStatus: _paymentMode == 2 ? 1 : 0,
         paidAmount: _paymentMode == 2 ? _grandTotalNotifier.value : 0.0,
         paymentDate: _paymentMode == 2 ? _date : null,
-        items: _items.map((it) => PurchaseItem(
+        items: _items.where((it) => it.productName.trim().isNotEmpty).map((it) => PurchaseItem(
           id: it.productId,
           productName: it.productName, batch: it.batch, expiry: it.expiry,
           packin: it.packin, qty: it.qty, fQty: it.fQty, mrp: it.mrp, pRate: it.pRate,
@@ -4655,101 +5163,107 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         grandTotal: _grandTotalNotifier.value,
       );
 
-      final bool bgSyncEnabled = ServerConfigService.instance.bgSyncOnSave;
-      if (!bgSyncEnabled && mounted) {
-        setState(() => _isLoading = true);
-      }
-
-      // Internet guard for Pure Cloud Live mode
-      if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
-        if (!mounted) return;
-        await AppDialogs.showFastDialog(
-          context: context,
-          title: "Pure Cloud Live Disconnected",
-          content: "Cannot save purchase while disconnected from Supabase Cloud Server.\n\nPlease check your internet connection.",
-        );
-        return;
-      }
-
+      if (!mounted) return;
       if (mounted) {
-        dialogShown = true;
-        showDialog(
-          context: context,
-          barrierDismissible: false,
-          builder: (ctx) => PopScope(
-            canPop: false,
-            child: AlertDialog(
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-              content: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                child: Row(
-                  children: [
-                    const CircularProgressIndicator(color: Colors.blue),
-                    const SizedBox(width: 20),
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            isEdit ? "Updating Purchase Entry..." : "Saving Purchase Entry...",
-                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                          ),
-                          const SizedBox(height: 4),
-                          const Text(
-                            "Updating stock & supplier records...",
-                            style: TextStyle(fontSize: 12, color: Colors.grey),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Row(
+              children: [
+                const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white)),
+                const SizedBox(width: 12),
+                Text(isEdit
+                    ? (_isDeleted ? "Restoring & Updating Purchase Entry #$targetEntryNo..." : "Updating Purchase Entry #$targetEntryNo...")
+                    : "Saving Purchase Entry on Live Server..."),
+              ],
             ),
+            backgroundColor: Colors.blueGrey.shade800,
+            duration: const Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
           ),
         );
       }
 
+      String actualSavedNo = targetEntryNo;
       try {
-        await p.savePurchase(entry, isEditMode: isEdit).timeout(const Duration(seconds: 8));
+        final res = await PharmacyConvergenceHelper.saveOrEditPurchase(
+          context,
+          p,
+          entry,
+          isEditMode: isEdit,
+          expectedUpdatedAt: _loadedEntryUpdatedAt,
+          editReason: _isDeleted ? 'Restored & Edited from Purchase Entry' : 'Edited from Purchase Entry',
+        ).timeout(const Duration(seconds: 25));
+        final returnedNo = res['entry_no']?.toString() ?? '';
+        if (returnedNo.isNotEmpty) {
+          actualSavedNo = cleanEntryNo(returnedNo);
+        }
+      } on BlockingEntriesException catch (blk) {
+        watchdogTimer.cancel();
+        _isSaving = false;
+        _isLoading = false;
+        DbHelper.setBillingActive(false);
+        if (mounted) {
+          setState(() {});
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+        }
+        return;
       } catch (saveErr) {
-        debugPrint("Purchase Save note: $saveErr");
+        debugPrint("Purchase Save Error: $saveErr");
+        watchdogTimer.cancel();
+        _isSaving = false;
+        _isLoading = false;
+        DbHelper.setBillingActive(false);
+        if (mounted) setState(() {});
+        if (mounted) {
+          await AppDialogs.showFastDialog(
+            context: context,
+            title: "Purchase Save Failed",
+            content: "Failed to save purchase entry.\n\n${saveErr.toString().replaceAll('Exception: ', '')}",
+          );
+        }
+        return; // Preserve typed form items and draft so user never loses work!
       }
       await p.clearPurchaseDraft();
-
-      if (dialogShown && mounted) {
-        try {
-          Navigator.of(context, rootNavigator: true).pop();
-        } catch (_) {}
-        dialogShown = false;
-      }
 
       // Trigger the native system alert/success sound
       SystemSound.play(SystemSoundType.alert);
 
-      if (bgSyncEnabled) {
-        DeltaSyncService.instance.triggerBackgroundSync(forcePostSave: true);
-        SupabaseSyncService.instance.triggerInstantSync();
-      }
+      DeltaSyncService.instance.triggerBackgroundSync(forcePostSave: true);
+      SupabaseSyncService.instance.triggerInstantSync();
 
       if (!mounted) return;
       _isDirty = false;
       _isAutoGeneratedSupInv = false;
-      _resetPage(force: true);
+      await _resetPage(force: true);
+      await _refreshRecentPurchasesList();
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(bgSyncEnabled ? "Entry Saved (Cloud Syncing in Background)" : "Entry Saved"),
-          backgroundColor: Colors.green.shade800,
-          behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 2),
-        ),
-      );
+      if (!mounted) return;
+
+      if (actualSavedNo != targetEntryNo) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text("Saved Purchase Entry #$actualSavedNo (previous number #$targetEntryNo was taken by another PC)."),
+            backgroundColor: Colors.indigo.shade800,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(isEdit
+                ? (_isDeleted ? "Purchase Entry #$actualSavedNo Restored & Updated" : "Purchase Entry #$actualSavedNo Updated")
+                : "Purchase Entry #$actualSavedNo Saved"),
+            backgroundColor: Colors.green.shade800,
+            behavior: SnackBarBehavior.floating,
+            duration: const Duration(seconds: 2),
+          ),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       _showFastDialog(title: "Error", content: e.toString());
     } finally {
+      watchdogTimer.cancel();
       DbHelper.setBillingActive(false);
       if (dialogShown && mounted) {
         try {
@@ -4757,14 +5271,13 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         } catch (_) {}
         dialogShown = false;
       }
+      _isSaving = false;
+      _isLoading = false;
+      _isDeleting = false;
+      _isProcessing = false;
+      _isResetting = false;
       if (mounted) {
-        setState(() {
-          _isSaving = false;
-          _isLoading = false;
-        });
-      } else {
-        _isSaving = false;
-        _isLoading = false;
+        setState(() {});
       }
     }
   }
@@ -5898,27 +6411,37 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     _finalizeImportAfterMapping(null, items, validItems);
   }
 
-  void _resetPage({bool force = false}) async {
+  Future<void> _resetPage({bool force = false}) async {
     if (_isResetting) return;
     _isResetting = true;
 
     try {
+      final p = Provider.of<PharmacyProvider>(context, listen: false);
+
       // Protect against losing unsaved edits
       if (!force && hasUnsavedChanges()) {
         bool? discard = await _promptDiscardChanges();
         if (discard != true) return; // User chose to stay
+        await p.clearPurchaseDraft();
       }
 
       if (!mounted) return;
-      final p = Provider.of<PharmacyProvider>(context, listen: false);
       _closeAllDropdowns();
       FocusScope.of(context).unfocus();
 
       final oldItems = List<PurchaseItemData>.from(_items);
       final oldNextItem = _nextItem;
 
-      final freshNext = await p.getNextPurchaseEntryNo();
-      final nextNo = cleanEntryNo(freshNext.isNotEmpty ? freshNext : p.getNextPurchaseEntryNoSync());
+      String nextNo = "";
+      try {
+        final freshNext = await p.getNextPurchaseEntryNo().timeout(const Duration(milliseconds: 1500), onTimeout: () => "");
+        nextNo = cleanEntryNo(freshNext.isNotEmpty ? freshNext : p.getNextPurchaseEntryNoSync());
+      } catch (_) {
+        nextNo = cleanEntryNo(p.getNextPurchaseEntryNoSync());
+      }
+      if (nextNo.isEmpty || nextNo == "0") {
+        nextNo = "1";
+      }
 
       if (mounted) {
         setState(() {
@@ -5932,6 +6455,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           _hasResolvedGstMismatches = false;
           _isAutoGeneratedSupInv = false;
           _originalLoadedEntry = null; // Clear audit snapshot
+          _entryTerminalId = "";
+          _loadedEntryUpdatedAt = "";
 
           _entryNoCtrl.text = formatSaleDisplayNo(nextNo);
 
@@ -6010,6 +6535,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       final String targetFy = _originalLoadedEntry?.financialYear ?? p.selectedFinancialYear;
       Map<String, dynamic>? data;
 
+      if (!_isExistingEntry) {
+        PureCloudService.invalidateNavCache();
+        p.invalidateNavCache('purchase_entries');
+      }
+
       if (PureCloudService.instance.isActive) {
         try {
           data = await PureCloudService.instance.navigateCloudDocument(
@@ -6061,17 +6591,24 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       if (discard != true) return;
     }
 
-    setState(() => _isLoading = true);
     try {
       final p = Provider.of<PharmacyProvider>(context, listen: false);
       Map<String, dynamic>? data = initialData;
       if (data == null) {
-        if (PureCloudService.instance.isActive) {
+        // 1. Instant Local-First RAM/SQLite lookup (< 0.1ms)
+        data = await p.navigateInvoice(invNo, 'find', isPurchase: true);
+
+        // 2. Non-blocking cloud lookup if not found locally (including deleted)
+        if (PureCloudService.instance.isActive && data == null) {
           try {
-            data = await PureCloudService.instance.findDocument('purchase_entries', invNo, fy: p.selectedFinancialYear).timeout(const Duration(seconds: 4));
+            data = await PureCloudService.instance.findDocument(
+              'purchase_entries',
+              invNo,
+              fy: p.selectedFinancialYear,
+              includeDeleted: true,
+            );
           } catch (_) {}
         }
-        data ??= await p.navigateInvoice(invNo, 'find', isPurchase: true).timeout(const Duration(seconds: 4), onTimeout: () => null);
       }
 
       // 1. If data is found in DB or Cloud
@@ -6094,6 +6631,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
           String rawEntry = cleanEntryNo(loadedEntry['entry_no']?.toString() ?? invNo);
           _entryNoCtrl.text = formatSaleDisplayNo(rawEntry);
+          _entryTerminalId = loadedEntry['terminal_id']?.toString() ?? '';
+          _loadedEntryUpdatedAt = loadedEntry['updated_at']?.toString() ?? loadedEntry['date']?.toString() ?? DateTime.now().toIso8601String();
           _date = DateTime.tryParse(loadedEntry['date']?.toString() ?? '') ?? DateTime.now();
           _paymentMode = (loadedEntry['payment_mode'] == 'CASH' || loadedEntry['payment_status'] == 1) ? 2 : 1;
           int days = (loadedEntry['days'] as num?)?.toInt() ?? 0;
@@ -6212,6 +6751,9 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
               hsnCode: it.hsncode,
             )).toList(),
             grandTotal: _grandTotalNotifier.value,
+            terminalId: _entryTerminalId,
+            updatedAt: _loadedEntryUpdatedAt,
+            isDeleted: _isDeleted,
           );
 
           _highlightedRowIndices.clear();
@@ -6244,6 +6786,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           _isImported = false;
           _isAutoGeneratedSupInv = false;
           _originalLoadedEntry = null;
+          _entryTerminalId = "";
+          _loadedEntryUpdatedAt = "";
 
           String rawEntry = invNo.trim();
           if (rawEntry.contains('_')) {
@@ -6298,30 +6842,259 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   }
 
   void _showFindDialog() {
-    final TextEditingController findCtrl = TextEditingController();
-    final FocusNode findFocusNode = FocusNode();
+    final TextEditingController entryNoCtrl = TextEditingController();
+    final TextEditingController supplierCtrl = TextEditingController();
+    final TextEditingController supInvCtrl = TextEditingController();
+    final ValueNotifier<List<Map<String, dynamic>>> searchResults = ValueNotifier([]);
+    final ValueNotifier<bool> isSearching = ValueNotifier(false);
+    final SearchDebouncer findDebouncer = SearchDebouncer(milliseconds: 180);
+    int querySeq = 0;
+
+    void runQuery({bool immediate = false}) {
+      Future<void> execute() async {
+        final seq = ++querySeq;
+        isSearching.value = true;
+        try {
+          final results = await PharmacyConvergenceHelper.searchPurchasesIncludingDeleted(
+            supplier: supplierCtrl.text,
+            supInvNo: supInvCtrl.text,
+            entryNo: entryNoCtrl.text,
+          );
+          if (!mounted || seq != querySeq) return;
+          searchResults.value = results;
+        } finally {
+          if (mounted && seq == querySeq) {
+            isSearching.value = false;
+          }
+        }
+      }
+
+      if (immediate) {
+        findDebouncer.cancel();
+        execute();
+      } else {
+        findDebouncer.run(execute);
+      }
+    }
+
+    runQuery(immediate: true);
+
+    setState(() => _isDialogOpen = true);
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text("Find Purchase Entry"),
-        content: TextField(
-          controller: findCtrl, focusNode: findFocusNode, autofocus: true,
-          keyboardType: TextInputType.text,
-          decoration: const InputDecoration(hintText: "Enter Entry No..."),
-          onSubmitted: (v) { Navigator.pop(ctx, v); },
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, findCtrl.text), child: const Text("SEARCH")),
-        ],
-      ),
+      barrierDismissible: true,
+      builder: (ctx) {
+        return AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          title: const Row(
+            children: [
+              Icon(Icons.search, color: Colors.blue, size: 24),
+              SizedBox(width: 8),
+              Text("Search Purchase Entry", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            ],
+          ),
+          content: SizedBox(
+            width: 700,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: entryNoCtrl,
+                          autofocus: true,
+                          decoration: const InputDecoration(
+                            labelText: "Entry No",
+                            prefixIcon: Icon(Icons.receipt_long, size: 18),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (_) => runQuery(),
+                          onSubmitted: (v) {
+                            if (v.trim().isNotEmpty) Navigator.pop(ctx, v.trim());
+                          },
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: TextField(
+                          controller: supplierCtrl,
+                          decoration: const InputDecoration(
+                            labelText: "Wholesaler / Supplier",
+                            prefixIcon: Icon(Icons.local_shipping, size: 18),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (_) => runQuery(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextField(
+                          controller: supInvCtrl,
+                          decoration: const InputDecoration(
+                            labelText: "Sup. Inv No",
+                            prefixIcon: Icon(Icons.numbers, size: 18),
+                            isDense: true,
+                            border: OutlineInputBorder(),
+                          ),
+                          onChanged: (_) => runQuery(),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Container(
+                    height: 240,
+                    decoration: BoxDecoration(
+                      border: Border.all(color: Colors.blue.shade800, width: 1.5),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Column(
+                      children: [
+                        Container(
+                          height: 30,
+                          color: Colors.blue.shade900,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          child: const Row(
+                            children: [
+                              SizedBox(width: 80, child: Text("Entry No", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                              SizedBox(width: 60, child: Text("PC", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                              SizedBox(width: 85, child: Text("Date", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                              Expanded(flex: 3, child: Text("Wholesaler", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                              Expanded(flex: 2, child: Text("Sup Inv", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                              SizedBox(width: 85, child: Text("Total", textAlign: TextAlign.right, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: isSearching,
+                            builder: (ctx, loading, _) {
+                              if (loading) {
+                                return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+                              }
+                              return ValueListenableBuilder<List<Map<String, dynamic>>>(
+                                valueListenable: searchResults,
+                                builder: (ctx, list, _) {
+                                  if (list.isEmpty) {
+                                    return const Center(child: Text("No matching purchase entries", style: TextStyle(color: Colors.grey)));
+                                  }
+                                  return ListView.builder(
+                                    padding: EdgeInsets.zero,
+                                    itemCount: list.length,
+                                    itemBuilder: (ctx, i) {
+                                      final row = list[i];
+                                      final String en = cleanEntryNo(row['entry_no']?.toString() ?? '');
+                                      final String pcId = row['terminal_id']?.toString() ?? '';
+                                      final bool isRowDeleted = (row['is_deleted'] == 1 || row['is_deleted'] == true || row['is_deleted'] == '1');
+                                      String dtStr = "";
+                                      try {
+                                        final dt = DateTime.tryParse(row['date']?.toString() ?? '');
+                                        if (dt != null) dtStr = DateFormat('dd/MM/yyyy').format(dt);
+                                      } catch (_) {}
+                                      final String supName = row['supplier_name']?.toString() ?? '';
+                                      final String supInv = row['sup_inv_no']?.toString() ?? '';
+                                      final double tot = (row['grand_total'] as num?)?.toDouble() ?? 0.0;
+
+                                      return InkWell(
+                                        onTap: () => Navigator.pop(ctx, en),
+                                        child: DeletedEntryStyle.strikethroughRow(
+                                          isDeleted: isRowDeleted,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                            decoration: BoxDecoration(
+                                              color: isRowDeleted
+                                                  ? Colors.transparent
+                                                  : (i % 2 == 0 ? Colors.white : Colors.blue.shade50.withValues(alpha: 0.4)),
+                                              border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                SizedBox(
+                                                  width: 80,
+                                                  child: Row(
+                                                    mainAxisSize: MainAxisSize.min,
+                                                    children: [
+                                                      Flexible(
+                                                        child: Text(
+                                                          en,
+                                                          overflow: TextOverflow.ellipsis,
+                                                          style: DeletedEntryStyle.textStyle(
+                                                            isDeleted: isRowDeleted,
+                                                            fontSize: 12,
+                                                            fontWeight: FontWeight.bold,
+                                                            color: Colors.blue,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      if (isRowDeleted) ...[
+                                                        const SizedBox(width: 2),
+                                                        DeletedEntryStyle.deletedBadge(),
+                                                      ],
+                                                    ],
+                                                  ),
+                                                ),
+                                                SizedBox(
+                                                  width: 60,
+                                                  child: Align(
+                                                    alignment: Alignment.centerLeft,
+                                                    child: DeletedEntryStyle.terminalBadge(pcId, isDeleted: isRowDeleted),
+                                                  ),
+                                                ),
+                                                SizedBox(width: 85, child: Text(dtStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600))),
+                                                Expanded(flex: 3, child: Text(supName, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.bold))),
+                                                Expanded(flex: 2, child: Text(supInv, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600))),
+                                                SizedBox(width: 85, child: Text("₹${tot.toStringAsFixed(2)}", textAlign: TextAlign.right, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.bold))),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  );
+                                },
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")),
+            ElevatedButton(
+              onPressed: () {
+                if (entryNoCtrl.text.trim().isNotEmpty) {
+                  Navigator.pop(ctx, entryNoCtrl.text.trim());
+                } else {
+                  runQuery(immediate: true);
+                }
+              },
+              child: const Text("SEARCH"),
+            ),
+          ],
+        );
+      },
     ).then((val) {
+      if (mounted) setState(() => _isDialogOpen = false);
+      findDebouncer.cancel();
       if (val != null && val.toString().isNotEmpty) _loadPurchaseData(val.toString());
     });
   }
 
   void _showDeleteConfirm() async {
     if (_isDeleting || _isSaving || _isLoading || _isProcessing) return;
+    if (!_isExistingEntry || _isDeleted || _isImported) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
     _isDeleting = true;
 
     try {
@@ -6332,75 +7105,49 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       final cleanCurrent = cleanEntryNo(_entryNoCtrl.text);
       if (cleanCurrent.isEmpty) return;
 
-      PurchaseEntry? entry = p.purchases.cast<PurchaseEntry?>().firstWhere(
-        (e) => e != null && cleanEntryNo(e.entryNo) == cleanCurrent, 
-        orElse: () => _originalLoadedEntry,
+      // Same server calendar day -> direct (NO PIN). Prior day -> Master Password PIN.
+      final allowed = await PharmacyConvergenceHelper.verifyDeletePermission(
+        context,
+        p,
+        entryDate: _date,
+        fromAnalysisOrReport: false,
+        entryLabel: 'Purchase #$cleanCurrent',
       );
-
-      if (entry == null && _items.isNotEmpty) {
-        entry = PurchaseEntry(
-          entryNo: _entryNoCtrl.text,
-          financialYear: _originalLoadedEntry?.financialYear ?? p.selectedFinancialYear,
-          date: _date,
-          supplierName: _supplierCtrl.text.trim(),
-          supInvNo: _supInvNoCtrl.text.trim(),
-          supInvDate: _supInvDate,
-          doneBy: _doneByCtrl.text.trim(),
-          remarks: _remarksCtrl.text.trim(),
-          discount: double.tryParse(_footerDiscAmtCtrl.text) ?? 0.0,
-          otherCharge: double.tryParse(_otherChargeAmtCtrl.text) ?? 0.0,
-          items: _items.where((it) => it.productName.trim().isNotEmpty).map((it) => PurchaseItem(
-            id: it.productId,
-            productName: it.productName,
-            batch: it.batch,
-            packin: it.packin,
-            qty: it.qty,
-            fQty: it.fQty,
-            mrp: it.mrp,
-            pRate: it.pRate,
-            sRate: it.sRate,
-          )).toList(),
-        );
-      }
-
-      if (entry != null) {
-        final error = p.canDeletePurchase(entry);
-        if (error != null) {
-          _showFastDialog(title: "Delete Blocked", content: error);
-          return;
-        }
-      }
-
-      // 1. SECURITY CHECK: PIN for Deleting
-      if (p.securityToggles['require_pin_delete_purchases'] == true) {
-        if (!context.mounted) return;
-        bool isUnlocked = await PinUnlockDialog.show(
-            context,
-            p,
-            title: "Confirm Deletion",
-            message: "Enter Master Password to permanently delete Purchase Entry ${_entryNoCtrl.text}."
-        );
-        if (!mounted) return;
-        if (!isUnlocked) return;
-      }
-
-      if (!context.mounted) return;
+      if (!mounted || !allowed) return;
 
       final res = await AppDialogs.showConfirmDialog(
         context: context,
         title: "Delete Entry?",
-        content: "Are you sure you want to delete Purchase Entry ${_entryNoCtrl.text}?",
+        content: "Are you sure you want to soft-delete Purchase Entry #$cleanCurrent?\nOriginal items and totals will remain visible with a red strikethrough, and you can restore it anytime via Edit (no PIN).",
         isDangerous: true,
       );
 
-      if (res == true) {
-        await p.deletePurchase(_entryNoCtrl.text);
-        p.logAudit('DELETE_PURCHASE', 'Purchase Entry ${_entryNoCtrl.text} deleted by ${_doneByCtrl.text.isNotEmpty ? _doneByCtrl.text : "Admin"}.', userId: _doneByCtrl.text.isNotEmpty ? _doneByCtrl.text : "Admin");
-        _resetPage();
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text("Purchase Entry #${_entryNoCtrl.text} deleted successfully.")),
+      if (res == true && mounted) {
+        DbHelper.setBillingActive(true);
+        try {
+          await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+            context,
+            p,
+            table: 'purchase_entries',
+            entryNo: cleanCurrent,
+            expectedUpdatedAt: _loadedEntryUpdatedAt,
+            productNameHint: _items.isNotEmpty ? _items.first.productName : '',
           );
+          if (mounted) {
+            await _loadPurchaseData(cleanCurrent, skipUnsavedCheck: true);
+            await _refreshRecentPurchasesList();
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text("Purchase Entry #$cleanCurrent marked as DELETED.")),
+              );
+            }
+          }
+        } on BlockingEntriesException catch (blk) {
+          if (mounted) {
+            await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+          }
+        } finally {
+          DbHelper.setBillingActive(false);
         }
       }
     } catch (e) {
@@ -6416,10 +7163,24 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   }
 
   void _printPurchase() {
+    if (_isDeleted) {
+      _showFastDialog(
+        title: "Print Locked",
+        content: "Cannot print a deleted purchase entry. Click Edit to modify & restore it first.",
+      );
+      return;
+    }
     _exportToPdf();
   }
 
   void _exportToPdf() async {
+    if (_isDeleted) {
+      _showFastDialog(
+        title: "PDF Locked",
+        content: "Cannot generate PDF for a deleted purchase entry. Click Edit to modify & restore it first.",
+      );
+      return;
+    }
     if (_items.isEmpty) return;
     final pharma = Provider.of<PharmacyProvider>(context, listen: false);
 
@@ -6568,27 +7329,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                     ),
                   ),
                 if (_isDeleted)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    color: const Color(0xFF7F1D1D),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.delete_forever_rounded, color: Colors.amberAccent, size: 20),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            "🗑️ DELETED ENTRY: Purchase Entry #${_entryNoCtrl.text} is marked as DELETED and is Read-Only.",
-                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13, letterSpacing: 0.5),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          decoration: BoxDecoration(color: const Color(0xFF450A0A), borderRadius: BorderRadius.circular(4), border: Border.all(color: Colors.amberAccent)),
-                          child: const Text("READ-ONLY", style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-                        ),
-                      ],
-                    ),
+                  DeletedEntryStyle.deletedEntryBanner(
+                    label: 'Purchase Entry',
+                    entryNo: _entryNoCtrl.text,
+                    terminalId: _entryTerminalId,
+                    onEditRestore: () => _promptSave(forceEdit: true),
                   ),
                 PurchaseHeader(
                   entryNo: _entryNoCtrl.text,
@@ -6694,11 +7439,16 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                   remarksCtrl: _remarksCtrl,
                   remarksFocus: _remarksFocus,
                   totalCalculationSection: _totalCalculationSection(),
+                  section1Headers: const [
+                    {'title': 'Entry', 'flex': 2},
+                    {'title': 'PC', 'flex': 2, 'align': Alignment.center},
+                    {'title': 'Wholesale', 'flex': 3},
+                    {'title': 'Amount', 'flex': 2, 'align': Alignment.centerRight},
+                  ],
                 ),
                 _buildShortcutLegend(),
               ]),
               Positioned.fill(child: _buildOverlays()),
-              if (_isLoading) Container(color: Colors.black12, child: const Center(child: CircularProgressIndicator())),
             ]),
           ),
         ),
@@ -7072,8 +7822,11 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   }
 
   Widget _buildTopToolbar() {
-    bool canSave = !_isDeleted && !_isImported && !_isExistingEntry;
-    bool canEdit = _isExistingEntry && !_isDeleted && !_isImported;
+    final bool isOfflineLocked = ServerConfigService.instance.isOfflineModeSelected || !ServerConfigService.instance.isConnected;
+    bool canSave = !isOfflineLocked && !_isDeleted && !_isImported && !_isExistingEntry;
+    bool canEdit = !isOfflineLocked && _isExistingEntry && !_isImported; // Deleted entries CAN be edited (no PIN)
+    bool canDelete = !isOfflineLocked && _isExistingEntry && !_isDeleted && !_isImported;
+    bool canPrint = !_isDeleted;
     final c = AppColors.of(context);
 
     return Container(
@@ -7083,12 +7836,16 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       child: Row(
         children: [
           Text("PURCHASE ENTRY", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: c.primaryText)),
-          if (_isDeleted)
+          if (_isDeleted) ...[
+            const SizedBox(width: 8),
+            DeletedEntryStyle.deletedBadge(compact: false),
+          ],
+          if (isOfflineLocked)
             Container(
               margin: const EdgeInsets.only(left: 8),
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(color: const Color(0xFF7F1D1D), borderRadius: BorderRadius.circular(4)),
-              child: const Text("DELETED", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
+              decoration: BoxDecoration(color: Colors.orange.shade800, borderRadius: BorderRadius.circular(4)),
+              child: const Text("OFFLINE (READ-ONLY)", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
             ),
           Expanded(
             child: Align(
@@ -7104,20 +7861,35 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                       "Save (F6)",
                       canSave ? const Color(0xFF4CAF50) : Colors.grey.shade400,
                       textColor: canSave ? null : Colors.grey.shade400,
-                      onTap: canSave ? () => _promptSave() : null,
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (canSave) {
+                          _savePurchase(isEdit: false);
+                        } else if (_isExistingEntry) {
+                          if (!mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text("Save is for NEW entries only. Use Edit to modify an existing purchase.")),
+                          );
+                        }
+                      },
                     ),
                     _topActionBtn(
                       Icons.edit_document,
-                      "Edit",
-                      canEdit ? Colors.orange : Colors.grey.shade400,
+                      _isDeleted ? "Edit & Restore (No PIN)" : "Edit",
+                      canEdit ? (_isDeleted ? Colors.deepOrange : Colors.orange) : Colors.grey.shade400,
                       textColor: canEdit ? null : Colors.grey.shade400,
-                      onTap: canEdit ? () => _promptSave() : () {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(_isExistingEntry ? "Edit mode active." : "Select an existing purchase entry to edit."),
-                            duration: const Duration(seconds: 2),
-                          ),
-                        );
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (canEdit) {
+                          _promptSave(forceEdit: true);
+                        } else if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text("Select an existing purchase entry to edit."),
+                              duration: Duration(seconds: 2),
+                            ),
+                          );
+                        }
                       },
                     ),
                     if (_isExistingEntry && _originalLoadedEntry != null) ...[
@@ -7148,10 +7920,19 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                       ),
                     ],
                     _topActionBtn(Icons.search_rounded, "Find (F3)", const Color(0xFF3F51B5), onTap: _showFindDialog),
-                    _topActionBtn(Icons.print_rounded, "Print (F12)", const Color(0xFF607D8B), onTap: _printPurchase),
-                    _topActionBtn(Icons.picture_as_pdf_rounded, "PDF", const Color(0xFFE53935), onTap: _exportToPdf),
+                    _topActionBtn(Icons.print_rounded, "Print (F12)", canPrint ? const Color(0xFF607D8B) : Colors.grey.shade400, textColor: canPrint ? null : Colors.grey.shade400, onTap: canPrint ? _printPurchase : null),
+                    _topActionBtn(Icons.picture_as_pdf_rounded, "PDF", canPrint ? const Color(0xFFE53935) : Colors.grey.shade400, textColor: canPrint ? null : Colors.grey.shade400, onTap: canPrint ? _exportToPdf : null),
                     _topActionBtn(Icons.file_download_outlined, "Export", const Color(0xFF2E7D32), onTap: _exportToExcel),
-                    _topActionBtn(Icons.delete_forever_rounded, "Del", canEdit ? const Color(0xFFD32F2F) : Colors.grey.shade400, textColor: canEdit ? null : Colors.grey.shade400, onTap: canEdit ? _showDeleteConfirm : null),
+                    _topActionBtn(
+                      Icons.delete_forever_rounded,
+                      "Del",
+                      canDelete ? const Color(0xFFD32F2F) : Colors.grey.shade400,
+                      textColor: canDelete ? null : Colors.grey.shade400,
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (canDelete) _showDeleteConfirm();
+                      },
+                    ),
                     _topActionBtn(Icons.sync_rounded, "Sync Settings", Colors.teal, onTap: _showSyncSettingsDialog),
                     _topActionBtn(Icons.info_outline_rounded, "Info & Guide", Colors.indigo, onTap: _showManualAndLegendDialog),
                     const SizedBox(width: 8),
@@ -7160,12 +7941,13 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                       tooltip: "More Options",
                       onSelected: (val) {
                         if (val == 'import') _importExcel();
-                        if (val == 'export_pdf') _exportToPdf();
+                        if (val == 'export_pdf' && canPrint) _exportToPdf();
                         if (val == 'sync_settings') _showSyncSettingsDialog();
                       },
                       itemBuilder: (ctx) => [
                         const PopupMenuItem(value: 'import', child: Row(children: [Icon(Icons.file_upload_outlined, size: 18, color: Colors.teal), SizedBox(width: 8), Text("Import File (Excel / PDF)")])),
-                        const PopupMenuItem(value: 'export_pdf', child: Row(children: [Icon(Icons.picture_as_pdf_rounded, size: 18, color: Colors.red), SizedBox(width: 8), Text("Export PDF / Print")])),
+                        if (canPrint)
+                          const PopupMenuItem(value: 'export_pdf', child: Row(children: [Icon(Icons.picture_as_pdf_rounded, size: 18, color: Colors.red), SizedBox(width: 8), Text("Export PDF / Print")])),
                         const PopupMenuItem(value: 'sync_settings', child: Row(children: [Icon(Icons.sync_rounded, size: 18, color: Colors.blue), SizedBox(width: 8), Text("Sync Settings (Storage + Cloud BG)")])),
                       ],
                     ),
@@ -7174,6 +7956,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
               ),
             ),
           ),
+          const SizedBox(width: 8),
+          const SyncHealthBadge(),
         ],
       ),
     );
@@ -7329,17 +8113,21 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     );
   }
 
-  void _promptSave() async {
-    if (!_isExistingEntry) {
+  void _promptSave({bool forceEdit = false}) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+    if (!_isExistingEntry && !forceEdit) {
       _savePurchase(isEdit: false);
       return;
     }
 
     final res = await AppDialogs.showConfirmDialog(
       context: context,
-      title: "Update Purchase?",
-      content: "Do you want to update this existing Purchase Entry?",
-      yesLabel: "UPDATE",
+      title: _isDeleted ? "Edit & Restore Purchase?" : "Update Purchase?",
+      content: _isDeleted
+          ? "Modify & restore deleted Purchase Entry #${_entryNoCtrl.text}?"
+          : "Do you want to update this existing Purchase Entry?",
+      yesLabel: _isDeleted ? "EDIT & RESTORE" : "UPDATE",
       noLabel: "CANCEL",
     );
     if (res == true) {
@@ -7411,7 +8199,12 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           : TextField(
               controller: _entryNoCtrl,
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: _isDeleted ? const Color(0xFF7F1D1D) : Colors.blue),
+              style: DeletedEntryStyle.textStyle(
+                isDeleted: _isDeleted,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+                color: Colors.blue,
+              ),
               decoration: const InputDecoration(
                 border: InputBorder.none,
                 isDense: true,
@@ -7424,6 +8217,10 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
               },
             ),
     ),
+    if (_entryTerminalId.trim().isNotEmpty) ...[
+      const SizedBox(width: 4),
+      DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted, compact: true),
+    ],
     const SizedBox(width: 3),
     FluentNavButton(
       icon: Icons.chevron_right_rounded,
@@ -7495,9 +8292,34 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     return name;
   }
 
-  void _openHistoryWindow(String productName, bool isSales) {
+  String _getActiveProductId() {
+    final p = Provider.of<PharmacyProvider>(context, listen: false);
+    if (_searchList.value.isNotEmpty) {
+      final safeIdx = _searchIdx.value.clamp(0, _searchList.value.length - 1);
+      return _searchList.value[safeIdx].id;
+    }
+    int row = _focusedRowIndex;
+    if (row >= 0 && row < _items.length && _items[row].productId.trim().isNotEmpty) {
+      return _items[row].productId.trim();
+    }
+    final name = _getActiveProductName().trim();
+    if (name.isNotEmpty) {
+      final matches = p.searchProducts(name, includeGenerics: false);
+      if (matches.isNotEmpty) return matches.first.id;
+    }
+    return "";
+  }
+
+  void _openHistoryWindow(String productName, bool isSales, {String? productId}) {
     if (productName.trim().isEmpty) return;
-    spawnOSWindow(isSales ? "sales_history" : "purchase_history", productName.trim());
+    final resolvedId = (productId != null && productId.trim().isNotEmpty)
+        ? productId.trim()
+        : _getActiveProductId();
+    spawnOSWindow(
+      isSales ? "sales_history" : "purchase_history",
+      productName.trim(),
+      productId: resolvedId.isNotEmpty ? resolvedId : null,
+    );
   }
 
   Widget _listOverlay<T>(ValueNotifier<List<T>> notifier, LayerLink link, {bool isBatch = false, bool isSupplier = false, bool isDoneBy = false}) {
@@ -7804,11 +8626,26 @@ class _Hdr extends StatelessWidget {
 }
 
 class _GridCell extends StatelessWidget {
-  final String text; final double? width; final int? flex; final TextAlign align; final Color? color; final FontWeight? fontWeight; final Color? bgColor;
-  const _GridCell(this.text, {this.width, this.flex, this.align = TextAlign.left, this.color, this.fontWeight, this.bgColor});
+  final String text; final double? width; final int? flex; final TextAlign align; final Color? color; final FontWeight? fontWeight; final Color? bgColor; final bool isDeleted;
+  const _GridCell(this.text, {this.width, this.flex, this.align = TextAlign.left, this.color, this.fontWeight, this.bgColor, this.isDeleted = false});
   @override Widget build(BuildContext context) {
     final c = AppColors.of(context);
-    Widget child = Container(width: width, alignment: align == TextAlign.left ? Alignment.centerLeft : (align == TextAlign.center ? Alignment.center : Alignment.centerRight), padding: const EdgeInsets.symmetric(horizontal: 6), decoration: BoxDecoration(color: bgColor, border: Border(right: BorderSide(color: c.border, width: 0.5))), child: Text(text, style: TextStyle(fontSize: 12, color: color ?? c.primaryText, fontWeight: fontWeight ?? FontWeight.normal), overflow: TextOverflow.ellipsis));
+    Widget child = Container(
+      width: width,
+      alignment: align == TextAlign.left ? Alignment.centerLeft : (align == TextAlign.center ? Alignment.center : Alignment.centerRight),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      decoration: BoxDecoration(color: bgColor, border: Border(right: BorderSide(color: c.border, width: 0.5))),
+      child: Text(
+        text,
+        style: DeletedEntryStyle.textStyle(
+          isDeleted: isDeleted,
+          fontSize: 12,
+          color: color ?? c.primaryText,
+          fontWeight: fontWeight ?? FontWeight.normal,
+        ),
+        overflow: TextOverflow.ellipsis,
+      ),
+    );
     return flex != null ? Expanded(flex: flex!, child: child) : child;
   }
 }

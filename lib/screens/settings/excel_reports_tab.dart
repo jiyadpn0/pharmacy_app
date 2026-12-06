@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../utils/theme_constants.dart';
+import '../../widgets/pin_unlock_dialog.dart';
 
 class ExcelReportsTab extends StatefulWidget {
   final List<String> availableFinancialYears;
@@ -336,6 +338,23 @@ class _ExcelReportsTabState extends State<ExcelReportsTab> {
               Colors.teal,
               btnLabel: "IMPORT",
               onTap: () async {
+                if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+                  context,
+                  opKey: 'legacy_sales_import',
+                )) {
+                  return;
+                }
+                if (!mounted) return;
+                if (provider.securityToggles['require_pin_db_reset_imports'] == true) {
+                  final unlocked = await PinUnlockDialog.show(
+                    context,
+                    provider,
+                    title: "High-Security Lock",
+                    message: "Enter Master PIN to import historical sales data.",
+                  );
+                  if (!unlocked || !mounted) return;
+                }
+
                 FilePickerResult? result = await FilePicker.pickFiles(
                   type: FileType.custom,
                   allowedExtensions: ['xlsx', 'xls', 'csv'],
@@ -361,6 +380,10 @@ class _ExcelReportsTabState extends State<ExcelReportsTab> {
 
                   if (res['success'] == true) {
                     await provider.loadFromDatabase();
+                    PharmacyConvergenceHelper.notifyBulkImportCompleted(
+                      provider,
+                      categories: {'sales'},
+                    );
                     widget.showSnackBar("Successfully imported ${res['invoices']} invoices (${res['items']} items) in seconds!");
                   } else {
                     widget.showSnackBar(res['message']?.toString() ?? "Import failed.", isError: true);

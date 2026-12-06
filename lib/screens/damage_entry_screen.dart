@@ -3,12 +3,16 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../database/db_helper.dart';
 import '../services/server_config_service.dart';
 import '../services/supabase_sync_service.dart';
 import '../services/pure_cloud_service.dart';
+import '../services/blocking_dependency_service.dart';
 
 import '../utils/app_dialogs.dart';
 import '../widgets/pin_unlock_dialog.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../utils/app_formatters.dart';
 import '../utils/search_debouncer.dart';
 import '../utils/theme_constants.dart';
@@ -71,7 +75,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
       final qty = int.tryParse(r.qtyCtrl.text.trim()) ?? 0;
 
       if (pName != snap['productName']) return true;
-      if (batch != snap['batch']) return true;
+      if (batch != (snap['batchUpper'] ?? snap['batch'])) return true;
       if (qty != snap['qty']) return true;
     }
 
@@ -102,6 +106,8 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
   final TextEditingController _doneByCtrl = TextEditingController(text: "ADMIN");
   final TextEditingController _reasonCtrl = TextEditingController();
   bool _isDeleted = false;
+  String _entryTerminalId = "";
+  String _loadedEntryUpdatedAt = "";
 
   final Map<int, String> _columnFilters = {};
   final List<_StockRow> _rows = [];
@@ -226,8 +232,15 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         _isExistingEntry = false;
         _isDeleted = false;
         _isDirty = false;
+        _entryTerminalId = "";
+        _loadedEntryUpdatedAt = "";
+        _originalDoneBy = "";
+        _originalReason = "";
+        _originalItemSnapshots = [];
         _entryNoCtrl.text = nextNo;
         _dateCtrl.text = DateFormat('dd/MM/yyyy').format(DateTime.now());
+        _doneByCtrl.text = "ADMIN";
+        _reasonCtrl.text = widget.initialReason?.toUpperCase() ?? "DAMAGED";
         _rows.clear();
         _addNewRow();
       });
@@ -249,6 +262,11 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
     if (!mounted) return;
 
     final p = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!_isExistingEntry) {
+      PureCloudService.invalidateNavCache();
+      p.invalidateNavCache('stock_adjustments');
+    }
+
     setState(() => _isLoading = true);
 
     try {
@@ -258,10 +276,31 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         dir = 'last';
       }
 
-      final data = await p.navigateInvoice(targetNo, dir, isAdjustment: true);
+      Map<String, dynamic>? data;
+      if (dir == 'find') {
+        data = await PureCloudService.instance.findDocument(
+          'stock_adjustments',
+          targetNo,
+          fy: p.selectedFinancialYear,
+          includeDeleted: true,
+        );
+      }
+      data ??= await p.navigateInvoice(
+        targetNo,
+        dir,
+        isAdjustment: true,
+        isExistingEntry: _isExistingEntry,
+      );
 
       if (data != null) {
-        _loadDamageData(data['entry_no'].toString(), data: data);
+        if (data['is_blank'] == true) {
+          await _resetPage();
+          if (mounted) {
+            setState(() => _entryNoCtrl.text = data!['entry_no'].toString());
+          }
+        } else {
+          _loadDamageData(data['entry_no'].toString(), data: data);
+        }
       } else {
         if (dir == 'next') {
           _isExistingEntry ? await _resetPage() : _showDialog("Navigation", "NO MORE RECORDS TO SHOW");
@@ -284,11 +323,27 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
     setState(() => _isLoading = true);
 
     try {
-      final dbData = data ?? await p.navigateInvoice(entryNo, 'find', isAdjustment: true);
+      final dbData = data ??
+          await PureCloudService.instance.findDocument(
+            'stock_adjustments',
+            entryNo,
+            fy: p.selectedFinancialYear,
+            includeDeleted: true,
+          ) ??
+          await p.navigateInvoice(entryNo, 'find', isAdjustment: true);
+
+      final String actualNo = dbData != null
+          ? (dbData['entry_no']?.toString() ?? entryNo)
+          : entryNo;
+
       final adj = p.adjustments.cast<StockAdjustment?>().firstWhere(
-        (a) => a?.entryNo == entryNo,
+        (a) => a?.entryNo == actualNo || a?.entryNo == entryNo,
         orElse: () => null,
       );
+
+      final List<StockAdjustmentItem> resolvedItems = (adj != null && adj.items.isNotEmpty)
+          ? adj.items
+          : await PharmacyConvergenceHelper.loadStockAdjustmentItemsForDisplay(p, actualNo);
 
       bool isDel = false;
       if (dbData != null) {
@@ -297,11 +352,15 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         isDel = adj.isDeleted;
       }
 
+      if (!mounted) return;
       setState(() {
         _isExistingEntry = true;
         _isDeleted = isDel;
         _isDirty = false;
-        _entryNoCtrl.text = dbData != null ? (dbData['entry_no']?.toString() ?? entryNo) : (adj?.entryNo ?? entryNo);
+        _entryNoCtrl.text = actualNo;
+        _entryTerminalId = dbData?['terminal_id']?.toString() ?? adj?.terminalId ?? '';
+        _loadedEntryUpdatedAt = dbData?['updated_at']?.toString() ?? dbData?['date']?.toString() ?? adj?.updatedAt ?? '';
+
         if (dbData != null) {
           _dateCtrl.text = DateFormat('dd/MM/yyyy').format(DateTime.tryParse(dbData['date']?.toString() ?? '') ?? DateTime.now());
           _doneByCtrl.text = dbData['done_by']?.toString() ?? '';
@@ -315,8 +374,8 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         final oldRows = List<_StockRow>.from(_rows);
         _rows.clear();
 
-        if (adj != null && adj.items.isNotEmpty) {
-          for (var item in adj.items) {
+        if (resolvedItems.isNotEmpty) {
+          for (var item in resolvedItems) {
             final row = _StockRow();
             row.product = item.product;
             row.nameCtrl.text = item.product.name;
@@ -325,17 +384,17 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
             _rows.add(row);
           }
         }
-        if (!_isDeleted) {
-          _addNewRow(); // Add empty row at bottom
-        }
+        _addNewRow(); // Always allow adding items (supports Edit & Restore on deleted entries)
 
         _originalDoneBy = _doneByCtrl.text.trim();
         _originalReason = _reasonCtrl.text.trim();
         _originalItemSnapshots = _rows
             .where((r) => r.product != null && (int.tryParse(r.qtyCtrl.text.trim()) ?? 0) > 0)
             .map((r) => {
+                  'productId': r.product!.id,
                   'productName': r.product!.name.trim().toUpperCase(),
-                  'batch': r.product!.batch.trim().toUpperCase(),
+                  'batch': r.product!.batch.trim().toLowerCase(),
+                  'batchUpper': r.product!.batch.trim().toUpperCase(),
                   'qty': int.tryParse(r.qtyCtrl.text.trim()) ?? 0,
                 })
             .toList();
@@ -357,10 +416,27 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
 
   void _save({bool isEdit = false}) async {
     if (_isSaving) return;
+    if (!isEdit && _isExistingEntry) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Save is for NEW entries only. Use Edit to modify an existing entry.")),
+      );
+      return;
+    }
+    if (isEdit && !_isExistingEntry) return;
+
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
     _isSaving = true;
-    if (mounted) setState(() {});
+    setState(() {});
 
     try {
+      final validRows = _rows.where((r) => r.product != null && (int.tryParse(r.qtyCtrl.text.trim()) ?? 0) > 0).toList();
+      if (validRows.isEmpty) {
+        _showDialog("Cannot Save Empty Entry", "Please add at least one item with valid quantity before saving.");
+        return;
+      }
+
       final provider = Provider.of<PharmacyProvider>(context, listen: false);
       List<StockAdjustmentItem> items = [];
       int grandTotalPaise = 0;
@@ -400,11 +476,25 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         }
       }
 
+      // Add back previously written-off quantities ONLY if editing an active (non-deleted) entry
+      final Map<String, int> prevActiveQtyByBatch = {};
+      if (isEdit && !_isDeleted) {
+        for (final snap in _originalItemSnapshots) {
+          final pId = snap['productId']?.toString() ?? '';
+          final bLower = (snap['batch']?.toString() ?? '').toLowerCase().trim();
+          final q = (snap['qty'] as int?) ?? 0;
+          if (pId.isNotEmpty && q > 0) {
+            final k = '$pId|$bLower';
+            prevActiveQtyByBatch[k] = (prevActiveQtyByBatch[k] ?? 0) + q;
+          }
+        }
+      }
+
       // Validate aggregated shelf stock limits across all multi-row duplicates
       for (var entry in aggregateQtyByBatch.entries) {
         final prod = productByBatch[entry.key]!;
         int totalQty = entry.value;
-        int availableShelfStock = prod.stock;
+        int availableShelfStock = prod.stock + (prevActiveQtyByBatch[entry.key] ?? 0);
         if (totalQty > availableShelfStock) {
           _showDialog(
             "Insufficient Stock",
@@ -439,22 +529,28 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         return;
       }
 
-      if (isEdit || _isExistingEntry) {
+      if (isEdit) {
         if (mounted) {
           final confirmed = await showDialog<bool>(
             context: context,
             barrierDismissible: false,
             builder: (ctx) => AlertDialog(
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-              title: const Row(
+              title: Row(
                 children: [
-                  Icon(Icons.save_rounded, color: Colors.blue, size: 28),
-                  SizedBox(width: 10),
-                  Text("Update Damage Entry", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                  Icon(_isDeleted ? Icons.restore_from_trash : Icons.save_rounded,
+                      color: _isDeleted ? Colors.deepOrange : Colors.blue, size: 28),
+                  const SizedBox(width: 10),
+                  Text(
+                    _isDeleted ? "Restore & Update Damage Entry" : "Update Damage Entry",
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                  ),
                 ],
               ),
               content: Text(
-                "Are you sure you want to update Entry #${_entryNoCtrl.text}?\nAll modifications will be saved to your stock.",
+                _isDeleted
+                    ? "This entry is currently DELETED.\nSaving edits will RESTORE Damage Entry #${_entryNoCtrl.text} and deduct the updated write-off quantities from stock.\n\nNo Master PIN is required. Continue?"
+                    : "Are you sure you want to update Entry #${_entryNoCtrl.text}?\nAll modifications will be saved to your stock.",
                 style: const TextStyle(fontSize: 14, height: 1.4),
               ),
               actions: [
@@ -465,11 +561,14 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
                 ElevatedButton(
                   onPressed: () => Navigator.pop(ctx, true),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.blue.shade800,
+                    backgroundColor: _isDeleted ? Colors.deepOrange : Colors.blue.shade800,
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
                   ),
-                  child: const Text("Update Entry", style: TextStyle(fontWeight: FontWeight.bold)),
+                  child: Text(
+                    _isDeleted ? "Restore & Save" : "Update Entry",
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
                 ),
               ],
             ),
@@ -479,8 +578,8 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         }
       }
 
-      // 1. SECURITY CHECK: PIN for Damage Entries
-      if (provider.securityToggles['require_pin_write_off'] == true) {
+      // 1. SECURITY CHECK: PIN for new/active Damage Entries (No PIN needed to edit/restore deleted entry)
+      if (provider.securityToggles['require_pin_write_off'] == true && !(isEdit && _isDeleted)) {
         if (!context.mounted) return;
         bool isUnlocked = await PinUnlockDialog.show(
             context,
@@ -492,20 +591,11 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         if (!isUnlocked) return;
       }
 
-      if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
-        if (!mounted) return;
-        AppDialogs.showFastDialog(
-          context: context,
-          title: "Pure Cloud Live Disconnected",
-          content: "Cannot save damage entry while disconnected from Supabase Cloud Server.\n\nPlease check your internet connection.",
-        );
-        return;
-      }
-
       String targetEntryNo = isEdit ? _entryNoCtrl.text : "";
       if (!isEdit) {
         String requested = cleanEntryNo(_entryNoCtrl.text);
         try {
+          provider.releaseEntryNo(requested);
           if (ServerConfigService.instance.isConnected) {
             final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
               'stock_adjustments',
@@ -517,7 +607,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
           }
           final bool taken = await provider.isEntryTaken('stock_adjustments', requested);
           if (taken || requested.isEmpty || requested == "AUTO") {
-            requested = await provider.resolveGuaranteedNextEntryNo('stock_adjustments', requested.isNotEmpty ? requested : "1", checkCloud: true);
+            requested = await provider.resolveGuaranteedNextEntryNo('stock_adjustments', requested.isNotEmpty ? requested : "1", checkCloud: false);
           }
         } catch (_) {}
 
@@ -527,29 +617,47 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
 
       final adj = StockAdjustment(
         entryNo: targetEntryNo,
-        date: DateFormat('dd/MM/yyyy').parse(_dateCtrl.text),
-        doneBy: _doneByCtrl.text,
-        reason: _reasonCtrl.text,
+        date: DateFormat('dd/MM/yyyy').tryParse(_dateCtrl.text.trim()) ?? DateTime.now(),
+        doneBy: _doneByCtrl.text.trim().isEmpty ? "ADMIN" : _doneByCtrl.text.trim(),
+        reason: _reasonCtrl.text.trim().isEmpty ? "DAMAGED" : _reasonCtrl.text.trim(),
         items: items,
         grandTotal: grandTotalPaise / 100.0,
+        financialYear: provider.selectedFinancialYear,
       );
 
+      if (!mounted) return;
       setState(() => _isLoading = true);
-      try {
-        final assignedNo = await provider.saveStockAdjustment(adj, isEdit: isEdit);
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-              backgroundColor: Colors.green,
-              content: Text(isEdit ? "Entry #$assignedNo Updated!" : "Damage Entry #$assignedNo Saved!")));
-          _isDirty = false;
-          await _resetPage(); // Jump to new page after saving
-        }
-      } catch (e) {
-        if (mounted) {
-          _showDialog("Error", "Failed to save: $e");
-        }
+      DbHelper.setBillingActive(true);
+      final res = await PharmacyConvergenceHelper.saveOrEditStockAdjustment(
+        context,
+        provider,
+        adj,
+        isEditMode: isEdit,
+        expectedUpdatedAt: _loadedEntryUpdatedAt,
+        editReason: _isDeleted ? 'Restored & Edited from Damage Entry' : 'Edited from Damage Entry',
+      );
+      final assignedNo = res['entry_no']?.toString() ?? targetEntryNo;
+      final restored = res['restored_from_deleted'] == true;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          backgroundColor: Colors.green,
+          content: Text(restored
+              ? "Deleted Damage Entry #$assignedNo Restored & Updated!"
+              : (isEdit ? "Entry #$assignedNo Updated!" : "Damage Entry #$assignedNo Saved!")),
+        ));
+        _isDirty = false;
+        await _resetPage(); // Jump to new page after saving
+      }
+    } on BlockingEntriesException catch (blk) {
+      if (mounted) {
+        await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+      }
+    } catch (e) {
+      if (mounted) {
+        _showDialog("Save Blocked", "Failed to save: $e");
       }
     } finally {
+      DbHelper.setBillingActive(false);
       if (mounted) {
         setState(() {
           _isSaving = false;
@@ -624,10 +732,19 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
         if (event is KeyDownEvent) {
           final isCtrl = HardwareKeyboard.instance.isControlPressed;
           if (event.logicalKey == LogicalKeyboardKey.f2) {
-            _save(isEdit: false);
+            if (_isExistingEntry) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text("Save shortcut (F2) is for NEW entries only. Use Edit to update.")),
+              );
+            } else {
+              _save(isEdit: false);
+            }
             return KeyEventResult.handled;
           } else if (event.logicalKey == LogicalKeyboardKey.f3) {
             _resetPage();
+            return KeyEventResult.handled;
+          } else if (event.logicalKey == LogicalKeyboardKey.f12) {
+            if (!_isDeleted) _printDamageReport();
             return KeyEventResult.handled;
           } else if (isCtrl && event.logicalKey == LogicalKeyboardKey.delete) {
             _handleCtrlDelete();
@@ -657,26 +774,17 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
   }
 
   Widget _buildToolbar() {
-    final bool isPureCloud = ServerConfigService.instance.isPureCloud;
-    final bool isCloudConnected = ServerConfigService.instance.isConnected;
-    final bool isOfflineBlocked = isPureCloud && !isCloudConnected;
+    final bool isOfflineBlocked = ServerConfigService.instance.isOfflineModeSelected ||
+        !ServerConfigService.instance.isConnected;
 
     bool canSave = !isOfflineBlocked && !_isExistingEntry && !_isDeleted;
-    bool canEdit = !isOfflineBlocked && _isExistingEntry && !_isDeleted;
+    bool canEdit = !isOfflineBlocked && _isExistingEntry;
+    bool canDelete = !isOfflineBlocked && _isExistingEntry && !_isDeleted;
+    bool canPrint = !_isDeleted;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (_isDeleted)
-          Container(
-            width: double.infinity,
-            color: Colors.red.shade900,
-            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 16),
-            child: Text(
-              "🗑️ DELETED ENTRY: Damage Entry #${_entryNoCtrl.text} is marked as DELETED and is Read-Only.",
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-              textAlign: TextAlign.center,
-            ),
-          ),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           decoration: BoxDecoration(
@@ -686,47 +794,77 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
           child: Row(
             children: [
               const Text("DAMAGE ENTRY", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Colors.black87)),
+              if (_isDeleted) ...[
+                const SizedBox(width: 8),
+                DeletedEntryStyle.deletedBadge(compact: false),
+              ],
+              if (isOfflineBlocked)
+                Container(
+                  margin: const EdgeInsets.only(left: 8),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(color: Colors.orange.shade800, borderRadius: BorderRadius.circular(4)),
+                  child: const Text("OFFLINE (READ-ONLY)", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
+                ),
               const Spacer(),
               _actionBtn(Icons.add_circle, "New (F3)", Colors.blue, onTap: _resetPage),
               _actionBtn(
-                  Icons.check_circle,
-                  "Save (F2)",
-                  canSave ? Colors.green : Colors.grey.shade400,
-                  textColor: canSave ? Colors.black87 : Colors.grey.shade400,
-                  onTap: canSave ? () => _save(isEdit: false) : () {
-                    if (_isDeleted) {
-                      _showDialog("Read Only", "This entry is deleted and cannot be edited.");
-                    } else {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text("Add at least one damage/expiry item to save."), duration: Duration(seconds: 2)),
-                      );
-                    }
+                Icons.check_circle,
+                "Save (F2)",
+                canSave ? Colors.green : Colors.grey.shade400,
+                textColor: canSave ? Colors.black87 : Colors.grey.shade400,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canSave) {
+                    _save(isEdit: false);
+                  } else if (_isExistingEntry && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text("Save is for NEW entries only. Use Edit to update an existing entry.")),
+                    );
                   }
+                },
               ),
               _actionBtn(
-                  Icons.edit,
-                  "Edit",
-                  canEdit ? Colors.orange : Colors.grey.shade400,
-                  textColor: canEdit ? Colors.black87 : Colors.grey.shade400,
-                  onTap: canEdit ? () => _save(isEdit: true) : () {
-                    if (_isDeleted) {
-                      _showDialog("Read Only", "This entry is deleted and cannot be edited.");
-                    } else {
-                      _showDialog("Locked", "This is a new entry. Click 'Save' instead.");
-                    }
+                Icons.edit,
+                _isDeleted ? "Edit & Restore (No PIN)" : "Edit",
+                canEdit ? (_isDeleted ? Colors.deepOrange : Colors.orange) : Colors.grey.shade400,
+                textColor: canEdit ? Colors.black87 : Colors.grey.shade400,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canEdit) {
+                    _save(isEdit: true);
+                  } else if (mounted) {
+                    _showDialog("Locked", "This is a new entry. Click 'Save' instead.");
                   }
+                },
               ),
-              _actionBtn(Icons.print, "Print", Colors.blueGrey, onTap: _printDamageReport),
+              _actionBtn(Icons.search_rounded, "Find", const Color(0xFF3F51B5), onTap: _showFindDialog),
+              _actionBtn(
+                Icons.print,
+                "Print",
+                canPrint ? Colors.blueGrey : Colors.grey.shade400,
+                textColor: canPrint ? Colors.black87 : Colors.grey.shade400,
+                onTap: canPrint ? _printDamageReport : null,
+              ),
               _actionBtn(
                 Icons.delete_forever_rounded,
                 "Del",
-                canEdit ? Colors.red : Colors.grey.shade400,
-                textColor: canEdit ? Colors.black87 : Colors.grey.shade400,
-                onTap: canEdit ? _confirmDeleteCurrentEntry : null,
+                canDelete ? Colors.red : Colors.grey.shade400,
+                textColor: canDelete ? Colors.black87 : Colors.grey.shade400,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canDelete) _confirmDeleteCurrentEntry();
+                },
               ),
             ],
           ),
         ),
+        if (_isDeleted)
+          DeletedEntryStyle.deletedEntryBanner(
+            label: 'Damage Entry',
+            entryNo: _entryNoCtrl.text,
+            terminalId: _entryTerminalId,
+            onEditRestore: () => _save(isEdit: true),
+          ),
       ],
     );
   }
@@ -739,38 +877,328 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
       return;
     }
 
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final entryDate = DateFormat('dd/MM/yyyy').tryParse(_dateCtrl.text.trim()) ?? DateTime.now();
+    final hasPerm = await PharmacyConvergenceHelper.verifyDeletePermission(
+      context,
+      provider,
+      entryDate: entryDate,
+      fromAnalysisOrReport: false,
+      entryLabel: 'Damage Entry #$entryNo',
+    );
+    if (!hasPerm || !mounted) return;
+
     final confirmed = await AppDialogs.showConfirmDialog(
       context: context,
       title: "Delete Damage Entry?",
-      content: "Are you sure you want to delete Damage Entry #$entryNo? This will restore the written-off stock back into inventory.",
+      content: "Are you sure you want to soft-delete Damage Entry #$entryNo?\nOriginal items and totals remain visible with a deleted badge, and stock will be restored.",
       isDangerous: true,
     );
 
-    if (confirmed == true) {
+    if (confirmed == true && mounted) {
       setState(() => _isLoading = true);
+      DbHelper.setBillingActive(true);
       try {
-        if (PureCloudService.instance.isActive) {
-          await PureCloudService.instance.deleteDocument(
-            table: 'stock_adjustments',
-            itemsTable: 'stock_adjustment_items',
-            foreignKey: 'adjustment_no',
-            entryNo: entryNo,
+        final firstProductName = _rows.where((r) => r.product != null).firstOrNull?.product?.name ?? '';
+        await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+          context,
+          provider,
+          table: 'stock_adjustments',
+          entryNo: entryNo,
+          expectedUpdatedAt: _loadedEntryUpdatedAt,
+          productNameHint: firstProductName,
+        );
+        if (mounted) {
+          _isDirty = false;
+          _loadDamageData(entryNo);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Damage Entry #$entryNo marked as DELETED"), backgroundColor: Colors.red),
           );
         }
-        if (!mounted) return;
-        final provider = Provider.of<PharmacyProvider>(context, listen: false);
-        await provider.deleteStockAdjustment(entryNo);
+      } on BlockingEntriesException catch (blk) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Damage entry deleted and stock restored!"), backgroundColor: Colors.red),
-          );
-          _resetPage();
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
         }
       } catch (e) {
         if (mounted) _showDialog("Delete Failed", e.toString());
       } finally {
+        DbHelper.setBillingActive(false);
         if (mounted) setState(() => _isLoading = false);
       }
+    }
+  }
+
+  void _showFindDialog() async {
+    if (_isExistingEntry && _isDirty) {
+      bool? discard = await _promptDiscardChanges();
+      if (discard != true) return;
+    }
+    if (!mounted) return;
+
+    final TextEditingController entryNoCtrl = TextEditingController();
+    final TextEditingController reasonCtrl = TextEditingController();
+    final TextEditingController doneByCtrl = TextEditingController();
+    final ValueNotifier<List<Map<String, dynamic>>> searchResults = ValueNotifier([]);
+    final ValueNotifier<bool> isSearching = ValueNotifier(false);
+    final SearchDebouncer findDebouncer = SearchDebouncer(milliseconds: 180);
+    int querySeq = 0;
+
+    void runQuery({bool immediate = false}) {
+      Future<void> execute() async {
+        final seq = ++querySeq;
+        isSearching.value = true;
+        try {
+          final results = await PharmacyConvergenceHelper.searchStockAdjustmentsIncludingDeleted(
+            entryNo: entryNoCtrl.text,
+            reason: reasonCtrl.text,
+            doneBy: doneByCtrl.text,
+          );
+          if (!mounted || seq != querySeq) return;
+          searchResults.value = results;
+        } finally {
+          if (mounted && seq == querySeq) {
+            isSearching.value = false;
+          }
+        }
+      }
+
+      if (immediate) {
+        findDebouncer.cancel();
+        execute();
+      } else {
+        findDebouncer.run(execute);
+      }
+    }
+
+    runQuery(immediate: true);
+
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        title: const Row(
+          children: [
+            Icon(Icons.search, color: Colors.blue, size: 24),
+            SizedBox(width: 8),
+            Text("Find Damage / Adjustment Entry", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          ],
+        ),
+        content: SizedBox(
+          width: 720,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: entryNoCtrl,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        labelText: "Entry No",
+                        prefixIcon: Icon(Icons.receipt_long, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                      onSubmitted: (v) {
+                        if (v.trim().isNotEmpty) Navigator.pop(ctx, v.trim());
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: TextField(
+                      controller: reasonCtrl,
+                      decoration: const InputDecoration(
+                        labelText: "Reason",
+                        prefixIcon: Icon(Icons.description, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: doneByCtrl,
+                      decoration: const InputDecoration(
+                        labelText: "Done By",
+                        prefixIcon: Icon(Icons.person, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Container(
+                height: 240,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.blue.shade800, width: 1.5),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Column(
+                  children: [
+                    Container(
+                      height: 30,
+                      color: Colors.blue.shade900,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: const Row(
+                        children: [
+                          SizedBox(width: 90, child: Text("Entry No", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 65, child: Text("PC", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 85, child: Text("Date", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          Expanded(flex: 3, child: Text("Reason", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          Expanded(flex: 2, child: Text("Done By", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 90, child: Text("Total", textAlign: TextAlign.right, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: isSearching,
+                        builder: (ctx, loading, _) {
+                          if (loading) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+                          return ValueListenableBuilder<List<Map<String, dynamic>>>(
+                            valueListenable: searchResults,
+                            builder: (ctx, list, _) {
+                              if (list.isEmpty) {
+                                return const Center(child: Text("No matching entries", style: TextStyle(color: Colors.grey)));
+                              }
+                              return ListView.builder(
+                                padding: EdgeInsets.zero,
+                                itemCount: list.length,
+                                itemBuilder: (ctx, i) {
+                                  final row = list[i];
+                                  final String rawEn = row['entry_no']?.toString() ?? '';
+                                  final String en = cleanEntryNo(rawEn);
+                                  final String pcId = row['terminal_id']?.toString() ?? '';
+                                  final bool isRowDeleted = (row['is_deleted'] == 1 || row['is_deleted'] == true || row['is_deleted'] == '1');
+                                  String dtStr = "";
+                                  try {
+                                    final dt = DateTime.tryParse(row['date']?.toString() ?? '');
+                                    if (dt != null) dtStr = DateFormat('dd/MM/yyyy').format(dt);
+                                  } catch (_) {}
+                                  final String reason = row['reason']?.toString() ?? '';
+                                  final String doneBy = row['done_by']?.toString() ?? '';
+                                  final double tot = (row['grand_total'] as num?)?.toDouble() ?? 0.0;
+
+                                  return InkWell(
+                                    onTap: () => Navigator.pop(ctx, rawEn),
+                                    child: DeletedEntryStyle.strikethroughRow(
+                                      isDeleted: isRowDeleted,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                        decoration: BoxDecoration(
+                                          color: isRowDeleted
+                                              ? Colors.transparent
+                                              : (i % 2 == 0 ? Colors.white : Colors.blue.shade50.withValues(alpha: 0.4)),
+                                          border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            SizedBox(
+                                              width: 90,
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      en,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: DeletedEntryStyle.textStyle(
+                                                        isDeleted: isRowDeleted,
+                                                        fontSize: 12,
+                                                        fontWeight: FontWeight.bold,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (isRowDeleted) ...[
+                                                    const SizedBox(width: 4),
+                                                    DeletedEntryStyle.deletedBadge(),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                            SizedBox(
+                                              width: 65,
+                                              child: DeletedEntryStyle.terminalBadge(pcId, isDeleted: isRowDeleted),
+                                            ),
+                                            SizedBox(
+                                              width: 85,
+                                              child: Text(dtStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 11.5, fontWeight: FontWeight.normal)),
+                                            ),
+                                            Expanded(
+                                              flex: 3,
+                                              child: Text(reason, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w500)),
+                                            ),
+                                            Expanded(
+                                              flex: 2,
+                                              child: Text(doneBy, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 11.5, fontWeight: FontWeight.normal)),
+                                            ),
+                                            SizedBox(
+                                              width: 90,
+                                              child: Text(
+                                                "₹${tot.toStringAsFixed(2)}",
+                                                textAlign: TextAlign.right,
+                                                style: DeletedEntryStyle.textStyle(
+                                                  isDeleted: isRowDeleted,
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Colors.blue.shade900,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("Cancel")),
+          ElevatedButton(
+            onPressed: () {
+              if (entryNoCtrl.text.trim().isNotEmpty) {
+                Navigator.pop(ctx, entryNoCtrl.text.trim());
+              }
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.blue.shade900, foregroundColor: Colors.white),
+            child: const Text("Load Entry"),
+          ),
+        ],
+      ),
+    );
+
+    findDebouncer.dispose();
+    entryNoCtrl.dispose();
+    reasonCtrl.dispose();
+    doneByCtrl.dispose();
+    searchResults.dispose();
+    isSearching.dispose();
+
+    if (selected != null && selected.isNotEmpty && mounted) {
+      _navigateEntry('find', searchNo: selected);
     }
   }
 
@@ -838,14 +1266,30 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
   Widget _buildHeaderFields() {
     return Container(
       padding: const EdgeInsets.all(16),
-      color: const Color(0xFFE8EAF6),
+      color: _isDeleted ? DeletedEntryStyle.glowBg : const Color(0xFFE8EAF6),
       child: Row(
         children: [
           const Text("Entry No:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
           const SizedBox(width: 8),
           Container(
-            width: 120, height: 28,
-            decoration: BoxDecoration(border: Border.all(color: Colors.blue.shade200), borderRadius: BorderRadius.circular(4), color: Colors.white),
+            width: 120,
+            height: 28,
+            decoration: BoxDecoration(
+              border: Border.all(
+                color: _isDeleted ? DeletedEntryStyle.glowBorder : Colors.blue.shade200,
+                width: _isDeleted ? 1.5 : 1.0,
+              ),
+              borderRadius: BorderRadius.circular(4),
+              color: _isDeleted ? const Color(0xFFFEE2E2) : Colors.white,
+              boxShadow: _isDeleted
+                  ? [
+                      BoxShadow(
+                        color: Colors.red.withValues(alpha: 0.2),
+                        blurRadius: 6,
+                      ),
+                    ]
+                  : null,
+            ),
             child: Row(
               children: [
                 InkWell(onTap: () => _navigateEntry('prev'), child: Container(width: 24, alignment: Alignment.center, color: Colors.grey.shade200, child: const Icon(Icons.chevron_left, size: 16))),
@@ -853,7 +1297,12 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
                   child: TextField(
                     controller: _entryNoCtrl,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: _isDeleted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.black87,
+                    ),
                     decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.symmetric(vertical: 8)),
                     onSubmitted: (v) => _navigateEntry('find', searchNo: v),
                   ),
@@ -862,6 +1311,10 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
               ],
             ),
           ),
+          if (_entryTerminalId.isNotEmpty) ...[
+            const SizedBox(width: 6),
+            DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted, compact: false),
+          ],
           const SizedBox(width: 20),
           _field("Date:", _dateCtrl, width: 100),
           const SizedBox(width: 20),
@@ -884,7 +1337,13 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
           height: 28,
           child: TextField(
             controller: ctrl,
-            style: const TextStyle(fontSize: 12, color: Colors.black),
+            style: DeletedEntryStyle.textStyle(
+              isDeleted: _isDeleted,
+              fontSize: 12,
+              fontWeight: FontWeight.normal,
+              color: Colors.black,
+            ),
+            onChanged: (_) => _markDirty(),
             decoration: const InputDecoration(
               isDense: true,
               contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
@@ -1091,12 +1550,12 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
     final qtyStyle = _evalDamageRuleStyle(provider, row, "qty");
     final packStyle = _evalDamageRuleStyle(provider, row, "pack");
 
-    return Container(
+    final rowWidget = Container(
       height: 30,
       decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
       child: Row(
         children: [
-          _TableCell("${index + 1}", width: 40),
+          _TableCell("${index + 1}", width: 40, isDeleted: _isDeleted),
           Expanded(
             flex: 40,
             child: Container(
@@ -1105,6 +1564,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
                 controller: row.nameCtrl,
                 focusNode: row.nameFocus,
                 onSelected: (prod) {
+                  _markDirty();
                   setState(() {
                     row.product = prod;
                     row.nameCtrl.text = prod.name;
@@ -1115,7 +1575,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
               ),
             ),
           ),
-          _TableCell(cleanBatch(p?.batch ?? ""), flex: 1.5),
+          _TableCell(cleanBatch(p?.batch ?? ""), flex: 1.5, isDeleted: _isDeleted),
           Expanded(
             flex: 10,
             child: Container(
@@ -1124,7 +1584,12 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
                 controller: row.expiryCtrl,
                 focusNode: row.expiryFocus,
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12, color: expStyle?.text ?? Colors.black),
+                style: DeletedEntryStyle.textStyle(
+                  isDeleted: _isDeleted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.normal,
+                  color: expStyle?.text ?? Colors.black,
+                ),
                 decoration: const InputDecoration(isDense: true, border: InputBorder.none, contentPadding: EdgeInsets.symmetric(vertical: 8)),
                 inputFormatters: [ExpiryFormatter()],
                 onNavigatePrevious: () => row.nameFocus.requestFocus(),
@@ -1137,7 +1602,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
               ),
             ),
           ),
-          _TableCell(p?.packSize.toString() ?? "", flex: 0.8, bg: packStyle?.bg, textColor: packStyle?.text),
+          _TableCell(p?.packSize.toString() ?? "", flex: 0.8, bg: packStyle?.bg, textColor: packStyle?.text, isDeleted: _isDeleted),
           Expanded(
             flex: 8,
             child: Container(
@@ -1147,7 +1612,12 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
                 focusNode: row.qtyFocus,
                 keyboardType: TextInputType.number,
                 textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 12, color: qtyStyle?.text ?? Colors.black),
+                style: DeletedEntryStyle.textStyle(
+                  isDeleted: _isDeleted,
+                  fontSize: 12,
+                  fontWeight: FontWeight.normal,
+                  color: qtyStyle?.text ?? Colors.black,
+                ),
                 decoration: const InputDecoration(isDense: true, border: InputBorder.none, contentPadding: EdgeInsets.symmetric(vertical: 8)),
                 onNavigatePrevious: () => row.expiryFocus.requestFocus(),
                 onNavigateNext: () {
@@ -1171,9 +1641,9 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
               ),
             ),
           ),
-          _TableCell(p?.supplier ?? "", flex: 2),
-          _TableCell(_getLooseUnitCost(p).toStringAsFixed(2), flex: 1, textAlign: TextAlign.right),
-          _TableCell(_calculateTotal(row).toStringAsFixed(2), flex: 1, textAlign: TextAlign.right),
+          _TableCell(p?.supplier ?? "", flex: 2, isDeleted: _isDeleted),
+          _TableCell(_getLooseUnitCost(p).toStringAsFixed(2), flex: 1, textAlign: TextAlign.right, isDeleted: _isDeleted),
+          _TableCell(_calculateTotal(row).toStringAsFixed(2), flex: 1, textAlign: TextAlign.right, isDeleted: _isDeleted),
           SizedBox(
             width: 30,
             child: IconButton(
@@ -1184,6 +1654,10 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
           ),
         ],
       ),
+    );
+    return DeletedEntryStyle.strikethroughRow(
+      isDeleted: _isDeleted && p != null,
+      child: rowWidget,
     );
   }
 
@@ -1223,7 +1697,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-      color: Colors.white,
+      color: _isDeleted ? DeletedEntryStyle.glowBg : Colors.white,
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
@@ -1240,7 +1714,15 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         Text(label, style: const TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.bold)),
-        Text(isAmount ? "₹ $val" : val, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: isAmount ? Colors.blue.shade900 : Colors.black87)),
+        Text(
+          isAmount ? "₹ $val" : val,
+          style: DeletedEntryStyle.textStyle(
+            isDeleted: _isDeleted,
+            fontSize: 16,
+            fontWeight: FontWeight.w900,
+            color: isAmount ? Colors.blue.shade900 : Colors.black87,
+          ),
+        ),
       ],
     );
   }
@@ -1256,14 +1738,25 @@ class _EmptyFilterCell extends StatelessWidget {
 }
 
 class _TableCell extends StatelessWidget {
-  final String text; final double? width; final double? flex; final bool isHeader; final TextAlign textAlign; final Color? bg; final Color? textColor;
-  const _TableCell(this.text, {this.width, this.flex, this.isHeader = false, this.textAlign = TextAlign.left, this.bg, this.textColor});
+  final String text; final double? width; final double? flex; final bool isHeader; final TextAlign textAlign; final Color? bg; final Color? textColor; final bool isDeleted;
+  const _TableCell(this.text, {this.width, this.flex, this.isHeader = false, this.textAlign = TextAlign.left, this.bg, this.textColor, this.isDeleted = false});
   @override Widget build(BuildContext context) {
     final c = AppColors.of(context);
     Widget child = Container(
       width: width, padding: const EdgeInsets.symmetric(horizontal: 4), alignment: textAlign == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
       decoration: BoxDecoration(color: bg, border: Border(right: BorderSide(color: c.border))),
-      child: Text(text, style: TextStyle(fontSize: isHeader ? 11 : 12, fontWeight: isHeader ? FontWeight.bold : FontWeight.normal, color: textColor ?? (isHeader ? c.primaryText : c.secondaryText)), overflow: TextOverflow.ellipsis),
+      child: Text(
+        text,
+        style: isHeader
+            ? TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: textColor ?? c.primaryText)
+            : DeletedEntryStyle.textStyle(
+                isDeleted: isDeleted,
+                fontSize: 12,
+                fontWeight: FontWeight.normal,
+                color: textColor ?? c.secondaryText,
+              ),
+        overflow: TextOverflow.ellipsis,
+      ),
     );
     return flex != null ? Expanded(flex: (flex! * 10).toInt(), child: child) : child;
   }

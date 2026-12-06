@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/pharmacy_provider.dart';
 import '../database/db_helper.dart';
+import '../services/server_config_service.dart';
 import '../utils/app_formatters.dart';
 
 enum AccountTarget { customer, wholesaler }
@@ -24,6 +26,7 @@ class PaymentReceivedDialog extends StatefulWidget {
 class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
   late AccountTarget _selectedTarget;
   final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
   String _selectedAccountName = "";
 
   bool _isLoadingLedger = false;
@@ -44,6 +47,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
   @override
   void dispose() {
     _searchCtrl.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
   }
 
@@ -73,17 +77,35 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
           });
         }
       } else {
-        // Fetch Wholesaler (Supplier) Ledger
+        // Fetch Wholesaler (Supplier) Ledger (branch & soft-delete scoped)
         final String supName = _selectedAccountName.trim();
+        final String activeBranch = ServerConfigService.instance.storeBranchId.trim().isEmpty
+            ? 'MAIN_STORE'
+            : ServerConfigService.instance.storeBranchId.trim();
+
+        Future<List<Map<String, dynamic>>> querySupplierScoped(String table) async {
+          final cols = await DbHelper.getTableColumns(db, table);
+          final clauses = <String>['supplier_name = ? COLLATE NOCASE'];
+          final args = <dynamic>[supName];
+          if (cols.contains('is_deleted')) {
+            clauses.add('IFNULL(is_deleted, 0) = 0');
+          }
+          if (cols.contains('branch_id')) {
+            clauses.add("(branch_id = ? OR branch_id IS NULL OR branch_id = '')");
+            args.add(activeBranch);
+          }
+          return db.query(
+            table,
+            where: clauses.join(' AND '),
+            whereArgs: args,
+            orderBy: 'date ASC',
+          );
+        }
+
         List<Map<String, dynamic>> ledger = [];
 
         // 1. Purchases (Debit to store / Credit to supplier)
-        final purchases = await db.query(
-          'purchase_entries',
-          where: 'supplier_name = ? COLLATE NOCASE AND IFNULL(is_deleted, 0) = 0',
-          whereArgs: [supName],
-          orderBy: 'date ASC',
-        );
+        final purchases = await querySupplierScoped('purchase_entries');
         for (var p in purchases) {
           DateTime dt = DateTime.tryParse(p['date'].toString()) ?? DateTime.now();
           ledger.add({
@@ -112,12 +134,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
         }
 
         // 2. Purchase Returns
-        final purReturns = await db.query(
-          'purchase_return_entries',
-          where: 'supplier_name = ? COLLATE NOCASE AND IFNULL(is_deleted, 0) = 0',
-          whereArgs: [supName],
-          orderBy: 'date ASC',
-        );
+        final purReturns = await querySupplierScoped('purchase_return_entries');
         for (var pr in purReturns) {
           DateTime dt = DateTime.tryParse(pr['date'].toString()) ?? DateTime.now();
           ledger.add({
@@ -132,12 +149,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
         }
 
         // 3. Manual Supplier Payments
-        final payments = await db.query(
-          'supplier_payments',
-          where: 'supplier_name = ? COLLATE NOCASE',
-          whereArgs: [supName],
-          orderBy: 'date ASC',
-        );
+        final payments = await querySupplierScoped('supplier_payments');
         for (var pay in payments) {
           DateTime dt = DateTime.tryParse(pay['date'].toString()) ?? DateTime.now();
           ledger.add({
@@ -152,12 +164,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
         }
 
         // 4. Supplier Credit Notes
-        final creditNotes = await db.query(
-          'supplier_credit_notes',
-          where: 'supplier_name = ? COLLATE NOCASE',
-          whereArgs: [supName],
-          orderBy: 'date ASC',
-        );
+        final creditNotes = await querySupplierScoped('supplier_credit_notes');
         for (var cn in creditNotes) {
           DateTime dt = DateTime.tryParse(cn['date'].toString()) ?? DateTime.now();
           ledger.add({
@@ -193,7 +200,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
     }
   }
 
-  void _openPaymentDialog() {
+  Future<void> _openPaymentDialog() async {
     if (_selectedAccountName.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("Please search and select an account first!"), backgroundColor: Colors.orange),
@@ -213,7 +220,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
     bool isSplitMode = false;
     DateTime payDate = DateTime.now();
 
-    showDialog(
+    await showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (subCtx, setSubState) {
@@ -256,8 +263,35 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text("Account: $_selectedAccountName", style: const TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 16),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            "Account: $_selectedAccountName",
+                            style: const TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () async {
+                            final picked = await showDatePicker(
+                              context: subCtx,
+                              initialDate: payDate,
+                              firstDate: DateTime(2000),
+                              lastDate: DateTime.now().add(const Duration(days: 365)),
+                            );
+                            if (picked != null) {
+                              setSubState(() => payDate = picked);
+                            }
+                          },
+                          icon: const Icon(Icons.calendar_today, size: 14, color: Colors.tealAccent),
+                          label: Text(
+                            DateFormat('dd/MM/yyyy').format(payDate),
+                            style: const TextStyle(color: Colors.tealAccent, fontSize: 12, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
                     if (!isSplitMode) ...[
                       TextField(
                         controller: amtCtrl,
@@ -466,6 +500,9 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
 
                   final messenger = ScaffoldMessenger.of(context);
                   final provider = Provider.of<PharmacyProvider>(context, listen: false);
+                  final opKey = 'payment_${_selectedTarget.name}_${_selectedAccountName.trim()}';
+                  final canProceed = await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: opKey);
+                  if (!canProceed) return;
 
                   if (_selectedTarget == AccountTarget.customer) {
                     await provider.addPatientPayment(SupplierPayment(
@@ -511,6 +548,13 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
         },
       ),
     );
+    amtCtrl.dispose();
+    cashCtrl.dispose();
+    upiCtrl.dispose();
+    cardCtrl.dispose();
+    bankCtrl.dispose();
+    remarksCtrl.dispose();
+    refCtrl.dispose();
   }
 
   @override
@@ -602,10 +646,12 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
                 children: [
                   Expanded(
                     flex: 3,
-                    child: Autocomplete<String>(
+                    child: RawAutocomplete<String>(
+                      textEditingController: _searchCtrl,
+                      focusNode: _searchFocusNode,
                       optionsBuilder: (TextEditingValue textEditingValue) {
                         final query = textEditingValue.text.trim().toLowerCase();
-                        
+
                         // 1. Hide dropdown if empty OR if already 100% matched/selected
                         if (query.isEmpty || query == _selectedAccountName.trim().toLowerCase()) {
                           return const Iterable<String>.empty();
@@ -664,7 +710,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
                             hintText: "Search ${_selectedTarget == AccountTarget.customer ? 'Customer / Patient' : 'Wholesaler / Supplier'}...",
                             hintStyle: const TextStyle(color: Colors.white38, fontSize: 13),
                             prefixIcon: const Icon(Icons.search, color: Colors.tealAccent, size: 20),
-                            suffixIcon: _selectedAccountName.isNotEmpty
+                            suffixIcon: (_selectedAccountName.isNotEmpty || _searchCtrl.text.isNotEmpty)
                                 ? IconButton(
                                     icon: const Icon(Icons.clear, color: Colors.white38, size: 16),
                                     onPressed: () {
@@ -789,7 +835,7 @@ class _PaymentReceivedDialogState extends State<PaymentReceivedDialog> {
                   : _selectedAccountName.isEmpty
                       ? Center(
                           child: Column(
-                            mainAxisSize: Map<String, int>.from({}).isEmpty ? MainAxisSize.min : MainAxisSize.max,
+                            mainAxisSize: MainAxisSize.min,
                             children: [
                               Icon(Icons.search, size: 48, color: Colors.blueGrey.shade700),
                               const SizedBox(height: 12),

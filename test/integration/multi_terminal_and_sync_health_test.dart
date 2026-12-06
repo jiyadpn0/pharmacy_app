@@ -80,7 +80,8 @@ void main() {
     await ServerConfigService.instance.setStoreBranchId('MAIN_STORE');
 
     expect(ServerConfigService.instance.terminalId, 'POS-02');
-    expect(ServerConfigService.instance.terminalPrefix, 'T2-');
+    // Pure global integer sequences omit terminal prefixes and isolate via terminal_id
+    expect(ServerConfigService.instance.terminalPrefix, '');
 
     final idempKey1 = StockOutboxService.generateIdempotencyKey(
       branchId: 'MAIN_STORE',

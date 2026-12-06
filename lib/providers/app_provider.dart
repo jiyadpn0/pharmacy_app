@@ -218,7 +218,13 @@ class AppProvider extends ChangeNotifier {
   void openReceipt() => addTab("Receipt", const CustomerLedgerScreen());
   void openStockMaintenance() => openAllStockDetails();
   void openStockAdjustment() => addTab("Damage Entry", const DamageEntryScreen(initialReason: "damage"));
-  void openStockAdjustmentBatch() => addTab("Stock Adjustment (Batch)", const StockAdjustmentBatchScreen());
+  void openStockAdjustmentBatch({String? entryNo}) {
+    if (entryNo != null && entryNo.trim().isNotEmpty) {
+      _openTabs.removeWhere((t) =>
+          t.title == "Stock Adjustment (Batch)" || t.title.startsWith("Stock Adjustment (Batch) "));
+    }
+    addTab("Stock Adjustment (Batch)", StockAdjustmentBatchScreen(initialEntryNo: entryNo));
+  }
   void openStockChecking() => addTab("Stock Checking", const StockCheckingScreen());
   void openStockAdjustmentBatchReport() => addTab("Stock Adjustment Report", const StockAdjustmentBatchReportScreen());
   void openStockLedger() => addTab("Stock Ledger", const StockLedgerScreen());

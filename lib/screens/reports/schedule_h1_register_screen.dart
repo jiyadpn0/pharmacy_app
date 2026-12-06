@@ -36,7 +36,6 @@ class _ScheduleH1RegisterScreenState extends State<ScheduleH1RegisterScreen> {
       _fromDate,
       _toDate,
       loadItems: true,
-      limit: 500,
       offset: 0,
     );
 

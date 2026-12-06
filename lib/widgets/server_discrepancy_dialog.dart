@@ -2,9 +2,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/pharmacy_provider.dart';
 import '../services/discrepancy_audit_service.dart';
 import '../services/supabase_sync_service.dart';
+import '../utils/theme_constants.dart';
+import 'pin_unlock_dialog.dart';
 
 class ServerDiscrepancyDialog extends StatefulWidget {
   final String initialCategoryKey;
@@ -64,6 +67,19 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
   }
 
   Future<void> _reconcileCategoryBiDirectionally() async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'reconcile_category_$_selectedCategory')) {
+      return;
+    }
+    if (!mounted) return;
+    final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+    final authorized = await PinUnlockDialog.show(
+      context,
+      pharmacy,
+      title: 'Confirm 2-Way Reconciliation',
+      message: 'Enter Master Password to merge discrepancies for "$_selectedCategory".',
+    );
+    if (!authorized || !mounted) return;
+
     setState(() => _isLoading = true);
     final messenger = ScaffoldMessenger.of(context);
     messenger.showSnackBar(
@@ -78,11 +94,15 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
     } catch (e) {
       debugPrint('Reconcile category error: $e');
     } finally {
-      await _loadDiscrepancies();
+      if (mounted) await _loadDiscrepancies(syncFirst: false);
     }
   }
 
   Future<void> _reconcileSingleRecord(DiscrepancyRecord record) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'reconcile_single_${record.primaryKey}')) {
+      return;
+    }
+    if (!mounted) return;
     setState(() => _isLoading = true);
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text('⚡ Reconciling entry #${record.primaryKey}...'), duration: const Duration(seconds: 1)),
@@ -98,16 +118,19 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
     } catch (e) {
       debugPrint('Reconcile record error: $e');
     } finally {
-      await _loadDiscrepancies();
+      if (mounted) await _loadDiscrepancies(syncFirst: false);
     }
   }
 
-  Future<void> _loadDiscrepancies() async {
+  Future<void> _loadDiscrepancies({bool syncFirst = true}) async {
+    if (!mounted) return;
     setState(() => _isLoading = true);
-    try {
-      final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
-      await SupabaseSyncService.instance.syncAllPendingCloudRecords(pharmacy: pharmacy);
-    } catch (_) {}
+    if (syncFirst) {
+      try {
+        final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+        await SupabaseSyncService.instance.syncAllPendingCloudRecords(pharmacy: pharmacy);
+      } catch (_) {}
+    }
     final results = await DiscrepancyAuditService.instance.fetchDiscrepancies(
       categoryKey: _selectedCategory,
       showOnlyDiscrepancies: _showOnlyDiscrepancies,
@@ -166,6 +189,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
           final bool isCustMismatch = (custField?.isMismatch ?? false) || record.isMissingOnServer || record.isMissingLocally;
           final bool isSubtotalMismatch = subtotalField?.isMismatch ?? false;
           final bool isGrandTotalMismatch = (grandTotalField?.isMismatch ?? false) || record.isMissingOnServer || record.isMissingLocally;
+          final c = AppColors.of(context);
 
           return Focus(
             autofocus: true,
@@ -182,7 +206,11 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
               return KeyEventResult.ignored;
             },
             child: Dialog(
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+              backgroundColor: c.cardBg,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: BorderSide(color: c.border),
+              ),
               insetPadding: const EdgeInsets.all(20),
               child: Container(
                 width: 1050,
@@ -198,19 +226,23 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                         const SizedBox(width: 8),
                         Text(
                           'Entry Replica Inspector: ${record.title}',
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: c.primaryText),
                         ),
                         const Spacer(),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                           decoration: BoxDecoration(
-                            color: Colors.blue.shade50,
+                            color: c.isDark ? Colors.blue.withValues(alpha: 0.18) : Colors.blue.shade50,
                             borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: Colors.blue.shade200),
+                            border: Border.all(color: c.isDark ? Colors.blue.shade400 : Colors.blue.shade200),
                           ),
                           child: Text(
                             'Entry ${currentIndex + 1} of ${_records.length}',
-                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.blue.shade900),
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                              color: c.isDark ? Colors.lightBlueAccent : Colors.blue.shade900,
+                            ),
                           ),
                         ),
                       ],
@@ -267,19 +299,20 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                     Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: Colors.grey.shade100,
+                        color: c.headerBg,
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.grey.shade300),
+                        border: Border.all(color: c.border),
                       ),
                       child: Row(
                         children: [
-                          Expanded(child: _formBox('Entry No:', record.primaryKey)),
+                          Expanded(child: _formBox(c, 'Entry No:', record.primaryKey)),
                           const SizedBox(width: 8),
-                          Expanded(child: _formBox('Acc / Mode:', record.paymentMode)),
+                          Expanded(child: _formBox(c, 'Acc / Mode:', record.paymentMode)),
                           const SizedBox(width: 8),
                           Expanded(
                             flex: 2,
                             child: _formBox(
+                              c,
                               'Patient / Customer:',
                               record.customer,
                               isRed: isCustMismatch,
@@ -290,6 +323,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                           Expanded(
                             flex: 2,
                             child: _formBox(
+                              c,
                               'Mob / Phone:',
                               mobVal.isEmpty ? '-' : mobVal,
                               isRed: isMobMismatch,
@@ -299,13 +333,13 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                           const SizedBox(width: 8),
                           Expanded(
                             flex: 2,
-                            child: _formBox('Date & Time:', _formatDateStr(record.date)),
+                            child: _formBox(c, 'Date & Time:', _formatDateStr(record.date)),
                           ),
                           const SizedBox(width: 8),
-                          Expanded(child: _formBox('Doctor:', record.doctor)),
+                          Expanded(child: _formBox(c, 'Doctor:', record.doctor)),
                           const SizedBox(width: 8),
                           Expanded(
-                            child: _formBox('Agent / Staff:', record.agent, isRed: agentField?.isMismatch ?? false),
+                            child: _formBox(c, 'Agent / Staff:', record.agent, isRed: agentField?.isMismatch ?? false),
                           ),
                         ],
                       ),
@@ -313,23 +347,23 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                     const SizedBox(height: 12),
 
                     // Middle Line Items Data Grid (Replica of Entry Form Table)
-                    const Text('Line Items (Products & Batches):', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                    Text('Line Items (Products & Batches):', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText)),
                     const SizedBox(height: 6),
                     Container(
                       height: 220,
                       decoration: BoxDecoration(
-                        border: Border.all(color: Colors.grey.shade300),
+                        border: Border.all(color: c.border),
                         borderRadius: BorderRadius.circular(8),
                       ),
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
                         child: record.itemRows.isEmpty
-                            ? const Center(
-                                child: Text('No item details available for this record.', style: TextStyle(color: Colors.grey, fontSize: 12)),
+                            ? Center(
+                                child: Text('No item details available for this record.', style: TextStyle(color: c.secondaryText, fontSize: 12)),
                               )
                             : SingleChildScrollView(
                                 child: Table(
-                                  border: TableBorder.all(color: Colors.grey.shade200),
+                                  border: TableBorder.all(color: c.border.withValues(alpha: 0.5)),
                                   columnWidths: const {
                                     0: FlexColumnWidth(0.5),  // #
                                     1: FlexColumnWidth(2.5),  // PRODUCT NAME
@@ -344,18 +378,18 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                   },
                                   children: [
                                     TableRow(
-                                      decoration: BoxDecoration(color: Colors.grey.shade200),
-                                      children: const [
-                                        Padding(padding: EdgeInsets.all(6), child: Text('#', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('PRODUCT NAME', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('BATCH', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('EXPIRY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('QTY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('F.QTY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('MRP', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('RATE', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('DISC %', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                        Padding(padding: EdgeInsets.all(6), child: Text('TOTAL AMOUNT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
+                                      decoration: BoxDecoration(color: c.tableHeaderBg),
+                                      children: [
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('#', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('PRODUCT NAME', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('BATCH', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('EXPIRY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('QTY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('F.QTY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('MRP', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('RATE', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('DISC %', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                        Padding(padding: const EdgeInsets.all(6), child: Text('TOTAL AMOUNT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
                                       ],
                                     ),
                                     ...record.itemRows.asMap().entries.map((entry) {
@@ -367,37 +401,40 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                       final bool isFQtyDiff = (item.fQtyLoc - item.fQtySrv).abs() > 0.01;
                                       final bool isDiscDiff = (item.discPercentLoc - item.discPercentSrv).abs() > 0.01;
                                       final bool isTotalDiff = (item.totalLoc - item.totalSrv).abs() > 0.01;
+                                      final Color mismatchColor = c.isDark ? Colors.red.shade200 : Colors.red.shade900;
 
                                       return TableRow(
                                         decoration: BoxDecoration(
-                                          color: isItemRed ? Colors.red.shade50 : Colors.white,
+                                          color: isItemRed
+                                              ? (c.isDark ? Colors.red.withValues(alpha: 0.14) : Colors.red.shade50)
+                                              : c.surface,
                                         ),
                                         children: [
-                                          Padding(padding: const EdgeInsets.all(6), child: Text('${iIdx + 1}', style: const TextStyle(fontSize: 11))),
-                                          Padding(padding: const EdgeInsets.all(6), child: Text(item.productName, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 11))),
-                                          Padding(padding: const EdgeInsets.all(6), child: Text(item.batchNumber, style: const TextStyle(fontSize: 11))),
-                                          Padding(padding: const EdgeInsets.all(6), child: Text(item.expiryDate, style: const TextStyle(fontSize: 11))),
+                                          Padding(padding: const EdgeInsets.all(6), child: Text('${iIdx + 1}', style: TextStyle(fontSize: 11, color: c.primaryText))),
+                                          Padding(padding: const EdgeInsets.all(6), child: Text(item.productName, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText))),
+                                          Padding(padding: const EdgeInsets.all(6), child: Text(item.batchNumber, style: TextStyle(fontSize: 11, color: c.primaryText))),
+                                          Padding(padding: const EdgeInsets.all(6), child: Text(item.expiryDate, style: TextStyle(fontSize: 11, color: c.primaryText))),
                                           Padding(
                                             padding: const EdgeInsets.all(6),
                                             child: Text(
                                               isQtyDiff ? '${item.qtyLoc} (Srv: ${item.qtySrv})' : '${item.qtyLoc}',
-                                              style: TextStyle(fontWeight: FontWeight.bold, color: isQtyDiff ? Colors.red.shade900 : Colors.black87, fontSize: 11),
+                                              style: TextStyle(fontWeight: FontWeight.bold, color: isQtyDiff ? mismatchColor : c.primaryText, fontSize: 11),
                                             ),
                                           ),
                                           Padding(
                                             padding: const EdgeInsets.all(6),
                                             child: Text(
                                               isFQtyDiff ? '${item.fQtyLoc} (Srv: ${item.fQtySrv})' : '${item.fQtyLoc}',
-                                              style: TextStyle(fontSize: 11, color: isFQtyDiff ? Colors.red.shade900 : Colors.black87),
+                                              style: TextStyle(fontSize: 11, color: isFQtyDiff ? mismatchColor : c.primaryText),
                                             ),
                                           ),
-                                          Padding(padding: const EdgeInsets.all(6), child: Text('₹${fmt.format(item.mrpLoc)}', style: const TextStyle(fontSize: 11))),
-                                          Padding(padding: const EdgeInsets.all(6), child: Text('₹${fmt.format(item.rateLoc)}', style: const TextStyle(fontSize: 11))),
+                                          Padding(padding: const EdgeInsets.all(6), child: Text('₹${fmt.format(item.mrpLoc)}', style: TextStyle(fontSize: 11, color: c.primaryText))),
+                                          Padding(padding: const EdgeInsets.all(6), child: Text('₹${fmt.format(item.rateLoc)}', style: TextStyle(fontSize: 11, color: c.primaryText))),
                                           Padding(
                                             padding: const EdgeInsets.all(6),
                                             child: Text(
                                               isDiscDiff ? '${item.discPercentLoc}% (Srv: ${item.discPercentSrv}%)' : '${item.discPercentLoc}%',
-                                              style: TextStyle(fontSize: 11, color: isDiscDiff ? Colors.red.shade900 : Colors.black87),
+                                              style: TextStyle(fontSize: 11, color: isDiscDiff ? mismatchColor : c.primaryText),
                                             ),
                                           ),
                                           Padding(
@@ -406,7 +443,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                               isTotalDiff
                                                   ? '₹${fmt.format(item.totalLoc)} (Srv: ₹${fmt.format(item.totalSrv)})'
                                                   : '₹${fmt.format(item.totalLoc)}',
-                                              style: TextStyle(fontWeight: FontWeight.bold, color: isTotalDiff ? Colors.red.shade900 : Colors.black87, fontSize: 11),
+                                              style: TextStyle(fontWeight: FontWeight.bold, color: isTotalDiff ? mismatchColor : c.primaryText, fontSize: 11),
                                             ),
                                           ),
                                         ],
@@ -423,30 +460,34 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                     Container(
                       padding: const EdgeInsets.all(12),
                       decoration: BoxDecoration(
-                        color: Colors.grey.shade100,
+                        color: c.headerBg,
                         borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: Colors.grey.shade300),
+                        border: Border.all(color: c.border),
                       ),
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           _totalSummaryTile(
+                            c,
                             'Sub Total',
                             subtotalField?.localValue ?? grandTotalField?.localValue ?? 0,
                             subtotalField?.serverValue ?? grandTotalField?.serverValue ?? 0,
                             isRed: isSubtotalMismatch,
                           ),
                           _totalSummaryTile(
+                            c,
                             'Discount',
                             discountField?.localValue ?? 0,
                             discountField?.serverValue ?? 0,
                           ),
                           _totalSummaryTile(
+                            c,
                             'Round Off',
                             roundOffField?.localValue ?? 0,
                             roundOffField?.serverValue ?? 0,
                           ),
                           _totalSummaryTile(
+                            c,
                             'Grand Total',
                             grandTotalField?.localValue ?? 0,
                             grandTotalField?.serverValue ?? 0,
@@ -520,29 +561,31 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
     );
   }
 
-  Widget _formBox(String label, String value, {bool isRed = false, String? subNote}) {
+  Widget _formBox(AppThemeColors c, String label, String value, {bool isRed = false, String? subNote}) {
+    final redBg = c.isDark ? Colors.red.withValues(alpha: 0.2) : Colors.red.shade100;
+    final redText = c.isDark ? Colors.red.shade200 : Colors.red.shade900;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
       decoration: BoxDecoration(
-        color: isRed ? Colors.red.shade100 : Colors.white,
+        color: isRed ? redBg : c.surface,
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: isRed ? Colors.red.shade400 : Colors.grey.shade300),
+        border: Border.all(color: isRed ? Colors.red.shade400 : c.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: TextStyle(fontSize: 10, color: isRed ? Colors.red.shade900 : Colors.blueGrey, fontWeight: FontWeight.bold)),
+          Text(label, style: TextStyle(fontSize: 10, color: isRed ? redText : c.secondaryText, fontWeight: FontWeight.bold)),
           const SizedBox(height: 2),
           Text(
             value,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: isRed ? Colors.red.shade900 : Colors.black87),
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: isRed ? redText : c.primaryText),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
           if (subNote != null)
             Text(
               subNote,
-              style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.red.shade800),
+              style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: c.isDark ? Colors.red.shade300 : Colors.red.shade800),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -551,35 +594,37 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
     );
   }
 
-  Widget _totalSummaryTile(String label, dynamic locVal, dynamic srvVal, {bool isRed = false, bool isBoldLarge = false}) {
+  Widget _totalSummaryTile(AppThemeColors c, String label, dynamic locVal, dynamic srvVal, {bool isRed = false, bool isBoldLarge = false}) {
     final fmt = NumberFormat('#,##,##0.00');
     final locNum = num.tryParse(locVal.toString()) ?? 0;
     final srvNum = num.tryParse(srvVal.toString()) ?? 0;
+    final redBg = c.isDark ? Colors.red.withValues(alpha: 0.2) : Colors.red.shade100;
+    final redText = c.isDark ? Colors.red.shade200 : Colors.red.shade900;
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
-        color: isRed ? Colors.red.shade100 : Colors.white,
+        color: isRed ? redBg : c.surface,
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: isRed ? Colors.red.shade400 : Colors.grey.shade300),
+        border: Border.all(color: isRed ? Colors.red.shade400 : c.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: TextStyle(fontSize: 10, color: isRed ? Colors.red.shade900 : Colors.blueGrey, fontWeight: FontWeight.bold)),
+          Text(label, style: TextStyle(fontSize: 10, color: isRed ? redText : c.secondaryText, fontWeight: FontWeight.bold)),
           const SizedBox(height: 2),
           Text(
             '₹${fmt.format(locNum)}',
             style: TextStyle(
               fontSize: isBoldLarge ? 14 : 12,
               fontWeight: FontWeight.bold,
-              color: isRed ? Colors.red.shade900 : Colors.black87,
+              color: isRed ? redText : c.primaryText,
             ),
           ),
           if (isRed)
             Text(
               '(Server: ₹${fmt.format(srvNum)})',
-              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.red.shade800),
+              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: c.isDark ? Colors.red.shade300 : Colors.red.shade800),
             ),
         ],
       ),
@@ -588,6 +633,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     final activeCat = _categories.firstWhere((c) => c['key'] == _selectedCategory, orElse: () => _categories.first);
     final fmt = NumberFormat('#,##,###.##');
     final int mismatchCount = _records.where((r) => r.hasDiscrepancy).length;
@@ -601,12 +647,12 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
           width: _dialogSize.width,
           height: _dialogSize.height,
           decoration: BoxDecoration(
-            color: Colors.white,
+            color: c.cardBg,
             borderRadius: BorderRadius.circular(16),
             boxShadow: const [
               BoxShadow(color: Colors.black26, blurRadius: 20, spreadRadius: 4),
             ],
-            border: Border.all(color: Colors.grey.shade300),
+            border: Border.all(color: c.border),
           ),
           child: Stack(
             children: [
@@ -628,14 +674,14 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                         padding: const EdgeInsets.symmetric(vertical: 4),
                         child: Row(
                           children: [
-                            const Icon(Icons.drag_indicator_rounded, color: Colors.grey, size: 22),
+                            Icon(Icons.drag_indicator_rounded, color: c.secondaryText, size: 22),
                             const SizedBox(width: 8),
                             Container(
                               padding: const EdgeInsets.all(8),
                               decoration: BoxDecoration(
-                                color: Colors.red.shade50,
+                                color: c.isDark ? Colors.red.withValues(alpha: 0.18) : Colors.red.shade50,
                                 borderRadius: BorderRadius.circular(8),
-                                border: Border.all(color: Colors.red.shade200),
+                                border: Border.all(color: c.isDark ? Colors.red.shade700 : Colors.red.shade200),
                               ),
                               child: const Icon(Icons.youtube_searched_for_rounded, color: Colors.red, size: 22),
                             ),
@@ -644,20 +690,20 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  const Text(
+                                  Text(
                                     'Cloud Server vs. Local PC Discrepancy & Hole Audit (Movable & Resizable)',
-                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: c.primaryText),
                                   ),
                                   Text(
-                                    'Read-only inspection report • Drag header to move • Drag bottom-right corner to resize',
-                                    style: TextStyle(fontSize: 11, color: Colors.grey.shade700),
+                                    'Inspection & reconciliation workspace • Drag header to move • Drag bottom-right corner to resize',
+                                    style: TextStyle(fontSize: 11, color: c.secondaryText),
                                   ),
                                 ],
                               ),
                             ),
                             IconButton(
                               onPressed: () => Navigator.pop(context),
-                              icon: const Icon(Icons.close_rounded),
+                              icon: Icon(Icons.close_rounded, color: c.secondaryText),
                             ),
                           ],
                         ),
@@ -669,28 +715,30 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                       decoration: BoxDecoration(
-                        color: Colors.grey.shade100,
+                        color: c.headerBg,
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: Colors.grey.shade300),
+                        border: Border.all(color: c.border),
                       ),
                       child: SingleChildScrollView(
                         scrollDirection: Axis.horizontal,
                         child: Row(
                           children: [
-                            const Text('Category:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                            Text('Category:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.primaryText)),
                             const SizedBox(width: 12),
                             DropdownButton<String>(
                               value: _selectedCategory,
                               underline: const SizedBox(),
-                              icon: const Icon(Icons.arrow_drop_down_rounded),
-                              items: _categories.map((c) {
+                              dropdownColor: c.surface,
+                              style: TextStyle(color: c.primaryText),
+                              icon: Icon(Icons.arrow_drop_down_rounded, color: c.secondaryText),
+                              items: _categories.map((cat) {
                                 return DropdownMenuItem<String>(
-                                  value: c['key'] as String,
+                                  value: cat['key'] as String,
                                   child: Row(
                                     children: [
-                                      Icon(c['icon'] as IconData, size: 18, color: Colors.blue.shade800),
+                                      Icon(cat['icon'] as IconData, size: 18, color: c.isDark ? Colors.lightBlueAccent : Colors.blue.shade800),
                                       const SizedBox(width: 8),
-                                      Text(c['label'] as String, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+                                      Text(cat['label'] as String, style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13, color: c.primaryText)),
                                     ],
                                   ),
                                 );
@@ -712,7 +760,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                               checkmarkColor: Colors.red.shade800,
                               onSelected: (val) {
                                 setState(() => _showOnlyDiscrepancies = val);
-                                _loadDiscrepancies();
+                                _loadDiscrepancies(syncFirst: false);
                               },
                             ),
                             const SizedBox(width: 10),
@@ -738,6 +786,19 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                               icon: const Icon(Icons.cleaning_services_rounded, size: 16),
                               label: const Text('RESET CLOUD & RE-EXPORT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
                               onPressed: _isLoading ? null : () async {
+                                if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'purge_resync_$_selectedCategory')) {
+                                  return;
+                                }
+                                if (!context.mounted) return;
+                                final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+                                final authorized = await PinUnlockDialog.show(
+                                  context,
+                                  pharmacy,
+                                  title: 'Authorize Cloud Purge',
+                                  message: 'Enter Master Password to purge remote records for "$_selectedCategory" and re-export.',
+                                );
+                                if (!authorized || !context.mounted) return;
+
                                 final confirm = await showDialog<bool>(
                                   context: context,
                                   builder: (dialogCtx) => AlertDialog(
@@ -780,7 +841,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                     debugPrint('Error during purge and re-sync: $e');
                                   } finally {
                                     if (mounted) {
-                                      await _loadDiscrepancies();
+                                      await _loadDiscrepancies(syncFirst: false);
                                     }
                                   }
                                 }
@@ -797,6 +858,20 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                               icon: const Icon(Icons.cloud_download_rounded, size: 16),
                               label: const Text('PULL & FIX DISCREPANCIES', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11)),
                               onPressed: _isLoading ? null : () async {
+                                if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'pull_fix_$_selectedCategory')) {
+                                  return;
+                                }
+                                if (!context.mounted) return;
+                                final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+                                final authorized = await PinUnlockDialog.show(
+                                  context,
+                                  pharmacy,
+                                  title: 'Authorize Cloud Pull',
+                                  message: 'Enter Master Password to pull missing records for "$_selectedCategory" from cloud.',
+                                );
+                                if (!authorized || !context.mounted) return;
+
+                                setState(() => _isLoading = true);
                                 ScaffoldMessenger.of(context).showSnackBar(
                                   const SnackBar(content: Text('⚡ Pulling missing records from cloud server...'), duration: Duration(seconds: 2)),
                                 );
@@ -808,15 +883,19 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                 if (_selectedCategory == 'purchase_return_entries') categoryFilter = {'purchase_returns'};
                                 if (_selectedCategory == 'product_master') categoryFilter = {'products'};
 
-                                final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
-                                await SupabaseSyncService.instance.syncPendingCloudSalesAndPurchases(pharmacy: pharmacy);
-                                await SupabaseSyncService.instance.syncAllPendingData(
-                                  forceFull: true,
-                                  isExportMode: false,
-                                  isManualTransfer: true,
-                                  selectedCategories: categoryFilter,
-                                );
-                                await _loadDiscrepancies();
+                                try {
+                                  await SupabaseSyncService.instance.syncPendingCloudSalesAndPurchases(pharmacy: pharmacy);
+                                  await SupabaseSyncService.instance.syncAllPendingData(
+                                    forceFull: true,
+                                    isExportMode: false,
+                                    isManualTransfer: true,
+                                    selectedCategories: categoryFilter,
+                                  );
+                                } finally {
+                                  if (mounted) {
+                                    await _loadDiscrepancies(syncFirst: false);
+                                  }
+                                }
                               },
                             ),
                             const SizedBox(width: 8),
@@ -836,15 +915,17 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                       children: [
                         Text(
                           'Total Entries: ${_records.length}',
-                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.primaryText),
                         ),
                         const SizedBox(width: 16),
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                           decoration: BoxDecoration(
-                            color: mismatchCount == 0 ? Colors.green.shade50 : Colors.red.shade50,
+                            color: c.isDark
+                                ? (mismatchCount == 0 ? Colors.green.withValues(alpha: 0.18) : Colors.red.withValues(alpha: 0.18))
+                                : (mismatchCount == 0 ? Colors.green.shade50 : Colors.red.shade50),
                             borderRadius: BorderRadius.circular(6),
-                            border: Border.all(color: mismatchCount == 0 ? Colors.green.shade300 : Colors.red.shade300),
+                            border: Border.all(color: mismatchCount == 0 ? Colors.green.shade400 : Colors.red.shade400),
                           ),
                           child: Text(
                             mismatchCount == 0
@@ -853,7 +934,9 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                             style: TextStyle(
                               fontWeight: FontWeight.bold,
                               fontSize: 12,
-                              color: mismatchCount == 0 ? Colors.green.shade800 : Colors.red.shade800,
+                              color: c.isDark
+                                  ? (mismatchCount == 0 ? Colors.greenAccent : Colors.redAccent)
+                                  : (mismatchCount == 0 ? Colors.green.shade800 : Colors.red.shade800),
                             ),
                           ),
                         ),
@@ -881,21 +964,21 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                     children: [
                                       Icon(Icons.check_circle_outline_rounded, size: 56, color: Colors.green.shade400),
                                       const SizedBox(height: 12),
-                                      const Text(
+                                      Text(
                                         'No Records Found!',
-                                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.grey),
+                                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: c.secondaryText),
                                       ),
                                       const SizedBox(height: 4),
                                       Text(
                                         'No entries available for ${activeCat['label']}.',
-                                        style: const TextStyle(color: Colors.grey, fontSize: 13),
+                                        style: TextStyle(color: c.secondaryText, fontSize: 13),
                                       ),
                                     ],
                                   ),
                                 )
                               : Container(
                                   decoration: BoxDecoration(
-                                    border: Border.all(color: Colors.grey.shade300),
+                                    border: Border.all(color: c.border),
                                     borderRadius: BorderRadius.circular(8),
                                   ),
                                   child: ClipRRect(
@@ -904,17 +987,17 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                       child: SingleChildScrollView(
                                         scrollDirection: Axis.horizontal,
                                         child: DataTable(
-                                          headingRowColor: WidgetStateProperty.all(Colors.grey.shade200),
+                                          headingRowColor: WidgetStateProperty.all(c.tableHeaderBg),
                                           dataRowMaxHeight: 52,
-                                          columns: const [
-                                            DataColumn(label: Text('INV / ENTRY NO', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('DATE & TIME', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('CUSTOMER / PARTY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('AGENT / STAFF', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('TOTAL AMOUNT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('LOCAL STATUS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('SERVER STATUS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
-                                            DataColumn(label: Text('ACTION', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12))),
+                                          columns: [
+                                            DataColumn(label: Text('INV / ENTRY NO', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('DATE & TIME', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('CUSTOMER / PARTY', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('AGENT / STAFF', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('TOTAL AMOUNT', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('LOCAL STATUS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('SERVER STATUS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
+                                            DataColumn(label: Text('ACTION', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText))),
                                           ],
                                           rows: _records.asMap().entries.map((entry) {
                                             final idx = entry.key;
@@ -937,31 +1020,33 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
 
                                             return DataRow(
                                               color: WidgetStateProperty.all(
-                                                rec.hasDiscrepancy ? Colors.red.shade50.withValues(alpha: 0.3) : Colors.white,
+                                                rec.hasDiscrepancy
+                                                    ? Colors.red.withValues(alpha: c.isDark ? 0.14 : 0.08)
+                                                    : c.surface,
                                               ),
                                               cells: [
                                                 DataCell(
                                                   Text(
                                                     rec.primaryKey,
-                                                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12),
+                                                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText),
                                                   ),
                                                 ),
                                                 DataCell(
                                                   Text(
                                                     _formatDateStr(rec.date),
-                                                    style: const TextStyle(fontSize: 11, color: Colors.black87),
+                                                    style: TextStyle(fontSize: 11, color: c.primaryText),
                                                   ),
                                                 ),
                                                 DataCell(
                                                   Text(
                                                     rec.customer,
-                                                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: c.primaryText),
                                                   ),
                                                 ),
                                                 DataCell(
                                                   Text(
                                                     rec.agent,
-                                                    style: const TextStyle(fontSize: 12, color: Colors.black87),
+                                                    style: TextStyle(fontSize: 12, color: c.primaryText),
                                                   ),
                                                 ),
                                                 DataCell(
@@ -969,7 +1054,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                                       ? Container(
                                                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                                                           decoration: BoxDecoration(
-                                                            color: Colors.red.shade100,
+                                                            color: c.isDark ? Colors.red.withValues(alpha: 0.22) : Colors.red.shade100,
                                                             borderRadius: BorderRadius.circular(6),
                                                             border: Border.all(color: Colors.red.shade400),
                                                           ),
@@ -979,11 +1064,11 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                                             children: [
                                                               Text(
                                                                 srvAmt is num ? '₹${fmt.format(srvAmt)}' : '${srvAmt ?? '0'}',
-                                                                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red.shade900, fontSize: 11),
+                                                                style: TextStyle(fontWeight: FontWeight.bold, color: c.isDark ? Colors.red.shade200 : Colors.red.shade900, fontSize: 11),
                                                               ),
                                                               Text(
                                                                 locAmt is num ? '(Local ₹${fmt.format(locAmt)})' : '(Local ${locAmt ?? '0'})',
-                                                                style: TextStyle(fontWeight: FontWeight.bold, color: Colors.red.shade800, fontSize: 10),
+                                                                style: TextStyle(fontWeight: FontWeight.bold, color: c.isDark ? Colors.red.shade300 : Colors.red.shade800, fontSize: 10),
                                                               ),
                                                             ],
                                                           ),
@@ -994,7 +1079,7 @@ class _ServerDiscrepancyDialogState extends State<ServerDiscrepancyDialog> {
                                                               : locAmt is num
                                                                   ? '₹${fmt.format(locAmt)}'
                                                                   : '${srvAmt ?? locAmt ?? '₹0.00'}',
-                                                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.black87),
+                                                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: c.primaryText),
                                                         ),
                                                 ),
                                                 DataCell(

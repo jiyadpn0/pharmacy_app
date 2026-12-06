@@ -3,12 +3,17 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../database/db_helper.dart';
 import '../services/server_config_service.dart';
 import '../services/supabase_sync_service.dart';
 import '../services/pure_cloud_service.dart';
+import '../services/blocking_dependency_service.dart';
 import '../utils/app_dialogs.dart';
 import '../widgets/pin_unlock_dialog.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../utils/app_formatters.dart';
+import '../utils/search_debouncer.dart';
 import '../utils/theme_constants.dart';
 import '../utils/report_pdf_generator.dart';
 import '../utils/printer_service.dart';
@@ -17,7 +22,8 @@ import '../widgets/app_strict_autocomplete.dart';
 import '../widgets/erp_grid_text_field.dart';
 
 class StockAdjustmentBatchScreen extends StatefulWidget {
-  const StockAdjustmentBatchScreen({super.key});
+  final String? initialEntryNo;
+  const StockAdjustmentBatchScreen({super.key, this.initialEntryNo});
 
   @override
   State<StockAdjustmentBatchScreen> createState() => _StockAdjustmentBatchScreenState();
@@ -30,7 +36,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
       if (row.selectedBatch != null && row.physicalCtrl.text.isNotEmpty) {
         int physicalQty = int.tryParse(row.physicalCtrl.text) ?? row.selectedBatch!.stock;
         int systemStock = row.selectedBatch!.stock;
-        if (_isExistingEntry) systemStock -= row.savedVariance;
+        if (_isExistingEntry && !_loadedFromDeleted) systemStock -= row.savedVariance;
         int variance = physicalQty - systemStock;
         if (variance != 0) {
           int pSize = row.selectedBatch!.packSize > 0 ? row.selectedBatch!.packSize : 1;
@@ -100,8 +106,11 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
   bool _isExistingEntry = false;
   bool _isDeleted = false;
+  bool _loadedFromDeleted = false;
   bool _isLoading = false;
   bool _isDirty = false;
+  String _entryTerminalId = "";
+  String _loadedEntryUpdatedAt = "";
   StockAdjustment? _originalLoadedAdj;
 
   // ---> NEW: DIRTY STATE INTERCEPTOR <---
@@ -169,7 +178,11 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
     _dateCtrl.text = DateFormat('dd/MM/yyyy').format(DateTime.now());
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _resetPage();
+      if (widget.initialEntryNo != null && widget.initialEntryNo!.trim().isNotEmpty) {
+        _loadAdjustmentData(widget.initialEntryNo!.trim());
+      } else {
+        _resetPage();
+      }
     });
   }
 
@@ -208,9 +221,15 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
       setState(() {
         _isExistingEntry = false;
         _isDeleted = false;
+        _loadedFromDeleted = false;
         _isDirty = false;
+        _entryTerminalId = "";
+        _loadedEntryUpdatedAt = "";
+        _originalLoadedAdj = null;
         _entryNoCtrl.text = formatSaleDisplayNo(nextNo);
         _dateCtrl.text = DateFormat('dd/MM/yyyy').format(DateTime.now());
+        _doneByCtrl.text = "ADMIN";
+        _reasonCtrl.text = "PHYSICAL STOCK VERIFICATION";
         for (var row in _rows) {
           row.dispose();
         }
@@ -249,11 +268,31 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
       bool? discard = await _promptDiscardChanges();
       if (discard != true) return; // User chose to stay
     }
+
+    if (!_isExistingEntry) {
+      PureCloudService.invalidateNavCache();
+      p.invalidateNavCache('stock_adjustments');
+    }
+
     setState(() => _isLoading = true);
 
     try {
       String targetNo = searchNo ?? _entryNoCtrl.text;
-      final data = await p.navigateInvoice(targetNo, dir, isAdjustment: true);
+      Map<String, dynamic>? data;
+      if (dir == 'find') {
+        data = await PureCloudService.instance.findDocument(
+          'stock_adjustments',
+          targetNo,
+          fy: p.selectedFinancialYear,
+          includeDeleted: true,
+        );
+      }
+      data ??= await p.navigateInvoice(
+        targetNo,
+        dir,
+        isAdjustment: true,
+        isExistingEntry: _isExistingEntry,
+      );
 
       if (data != null) {
         if (data['is_blank'] == true) {
@@ -283,13 +322,30 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
   void _loadAdjustmentData(String entryNo, {Map<String, dynamic>? data}) async {
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    setState(() => _isLoading = true);
 
     try {
-      final dbData = data ?? await provider.navigateInvoice(entryNo, 'find', isAdjustment: true);
+      final dbData = data ??
+          await PureCloudService.instance.findDocument(
+            'stock_adjustments',
+            entryNo,
+            fy: provider.selectedFinancialYear,
+            includeDeleted: true,
+          ) ??
+          await provider.navigateInvoice(entryNo, 'find', isAdjustment: true);
+
+      final String actualNo = dbData != null
+          ? (dbData['entry_no']?.toString() ?? entryNo)
+          : entryNo;
+
       final adj = provider.adjustments.cast<StockAdjustment?>().firstWhere(
-        (a) => a?.entryNo == entryNo,
+        (a) => a?.entryNo == actualNo || a?.entryNo == entryNo,
         orElse: () => null,
       );
+
+      final List<StockAdjustmentItem> resolvedItems = (adj != null && adj.items.isNotEmpty)
+          ? adj.items
+          : await PharmacyConvergenceHelper.loadStockAdjustmentItemsForDisplay(provider, actualNo);
 
       bool isDel = false;
       if (dbData != null) {
@@ -298,11 +354,16 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
         isDel = adj.isDeleted;
       }
 
+      if (!mounted) return;
       setState(() {
         _isExistingEntry = true;
         _isDeleted = isDel;
+        _loadedFromDeleted = isDel;
         _isDirty = false;
-        _entryNoCtrl.text = formatSaleDisplayNo(dbData != null ? (dbData['entry_no']?.toString() ?? entryNo) : (adj?.entryNo ?? entryNo));
+        _entryNoCtrl.text = formatSaleDisplayNo(actualNo);
+        _entryTerminalId = dbData?['terminal_id']?.toString() ?? adj?.terminalId ?? '';
+        _loadedEntryUpdatedAt = dbData?['updated_at']?.toString() ?? dbData?['date']?.toString() ?? adj?.updatedAt ?? '';
+
         if (dbData != null) {
           _dateCtrl.text = DateFormat('dd/MM/yyyy').format(DateTime.tryParse(dbData['date']?.toString() ?? '') ?? DateTime.now());
           _doneByCtrl.text = dbData['done_by']?.toString() ?? '';
@@ -318,41 +379,49 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
         }
         _rows.clear();
 
-        if (adj != null && adj.items.isNotEmpty) {
-          for (var item in adj.items) {
+        if (resolvedItems.isNotEmpty) {
+          for (var item in resolvedItems) {
             final row = _AdjustmentRow();
             row.selectedBatch = item.product;
-            row.selectedProduct = item.product; 
+            row.selectedProduct = item.product;
             row.productCtrl.text = item.product.name;
             row.batchCtrl.text = cleanBatch(item.product.batch);
             row.expiryCtrl.text = item.product.expiry;
-            row.physicalCtrl.text = item.product.stock.toString();
+            // For deleted entries, stock was reverted on void, so physical = currentStock + savedVariance
+            final int displayPhysical = isDel
+                ? (item.product.stock + item.qty)
+                : item.product.stock;
+            row.physicalCtrl.text = displayPhysical.toString();
             row.savedVariance = item.qty;
             _rows.add(row);
           }
         }
-        if (!_isDeleted) {
-          _addNewRow();
-        }
+        _addNewRow();
 
-        if (adj != null) {
-          _originalLoadedAdj = StockAdjustment(
-            entryNo: adj.entryNo,
-            date: adj.date,
-            doneBy: adj.doneBy,
-            reason: adj.reason,
-            items: adj.items.map((item) => StockAdjustmentItem(
-              product: item.product.clone(),
-              qty: item.qty,
-              purchaseRate: item.purchaseRate,
-              total: item.total,
-            )).toList(),
-            grandTotal: adj.grandTotal,
-          );
-        }
+        final DateTime parsedDate = DateFormat('dd/MM/yyyy').tryParse(_dateCtrl.text.trim()) ?? DateTime.now();
+        _originalLoadedAdj = StockAdjustment(
+          entryNo: actualNo,
+          date: adj?.date ?? parsedDate,
+          doneBy: _doneByCtrl.text.trim(),
+          reason: _reasonCtrl.text.trim(),
+          items: resolvedItems
+              .map((item) => StockAdjustmentItem(
+                    product: item.product.clone(),
+                    qty: item.qty,
+                    purchaseRate: item.purchaseRate,
+                    total: item.total,
+                  ))
+              .toList(),
+          grandTotal: adj?.grandTotal ?? ((dbData?['grand_total'] as num?)?.toDouble() ?? 0.0),
+          isDeleted: isDel,
+          terminalId: _entryTerminalId,
+          updatedAt: _loadedEntryUpdatedAt,
+        );
       });
     } catch (e) {
       _showDialog("Error", "Could not load data: $e");
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -361,14 +430,27 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
   void _saveAdjustments({bool isEdit = false}) async {
     if (_isSaving || _isLoading) return;
+    if (!isEdit && _isExistingEntry) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Save (F10) is for NEW entries only. Use Edit to update an existing adjustment.")),
+      );
+      return;
+    }
+    if (isEdit && !_isExistingEntry) return;
+
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
     _isSaving = true;
-    if (mounted) setState(() {});
+    setState(() {});
     FocusScope.of(context).unfocus();
 
     try {
+      DbHelper.setBillingActive(true);
       final provider = Provider.of<PharmacyProvider>(context, listen: false);
 
-      if (provider.securityToggles['require_pin_stock_adjustments'] == true) {
+      // No PIN needed when editing & restoring a soft-deleted entry
+      if (provider.securityToggles['require_pin_stock_adjustments'] == true && !(isEdit && _isDeleted)) {
         _isSaving = false;
         if (mounted) setState(() {});
         bool isUnlocked = await PinUnlockDialog.show(
@@ -409,7 +491,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
           int physicalQty = int.tryParse(row.physicalCtrl.text) ?? row.selectedBatch!.stock;
           int systemStock = row.selectedBatch!.stock;
-          if (isEdit) {
+          if (isEdit && !_loadedFromDeleted) {
             systemStock -= row.savedVariance;
           }
 
@@ -460,21 +542,27 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
       if (!mounted) return;
 
-      if (isEdit || _isExistingEntry) {
+      if (isEdit) {
         final confirmed = await showDialog<bool>(
           context: context,
           barrierDismissible: false,
           builder: (ctx) => AlertDialog(
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-            title: const Row(
+            title: Row(
               children: [
-                Icon(Icons.save_rounded, color: Colors.blue, size: 28),
-                SizedBox(width: 10),
-                Text("Update Stock Adjustment", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                Icon(_isDeleted ? Icons.restore_from_trash : Icons.save_rounded,
+                    color: _isDeleted ? Colors.deepOrange : Colors.blue, size: 28),
+                const SizedBox(width: 10),
+                Text(
+                  _isDeleted ? "Restore & Update Adjustment" : "Update Stock Adjustment",
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                ),
               ],
             ),
             content: Text(
-              "Are you sure you want to update Adjustment #${_entryNoCtrl.text}?\nAll modifications will be saved to your stock.",
+              _isDeleted
+                  ? "This adjustment is currently DELETED.\nSaving edits will RESTORE Adjustment #${_entryNoCtrl.text} and apply the updated stock variances.\n\nNo Master PIN is required. Continue?"
+                  : "Are you sure you want to update Adjustment #${_entryNoCtrl.text}?\nAll modifications will be saved to your stock.",
               style: const TextStyle(fontSize: 14, height: 1.4),
             ),
             actions: [
@@ -485,27 +573,20 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
               ElevatedButton(
                 onPressed: () => Navigator.pop(ctx, true),
                 style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.blue.shade800,
+                  backgroundColor: _isDeleted ? Colors.deepOrange : Colors.blue.shade800,
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
                 ),
-                child: const Text("Update Adjustment", style: TextStyle(fontWeight: FontWeight.bold)),
+                child: Text(
+                  _isDeleted ? "Restore & Save" : "Update Adjustment",
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
               ),
             ],
           ),
         );
         if (!mounted) return;
         if (confirmed != true) return;
-      }
-
-      if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
-        if (!mounted) return;
-        AppDialogs.showFastDialog(
-          context: context,
-          title: "Pure Cloud Live Disconnected",
-          content: "Cannot save stock adjustment while disconnected from Supabase Cloud Server.\n\nPlease check your internet connection.",
-        );
-        return;
       }
 
       String targetEntryNo = isEdit ? _entryNoCtrl.text : "";
@@ -523,7 +604,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
           }
           final bool taken = await provider.isEntryTaken('stock_adjustments', requested);
           if (taken || requested.isEmpty || requested == "AUTO") {
-            requested = await provider.resolveGuaranteedNextEntryNo('stock_adjustments', requested.isNotEmpty ? requested : "1", checkCloud: true);
+            requested = await provider.resolveGuaranteedNextEntryNo('stock_adjustments', requested.isNotEmpty ? requested : "1", checkCloud: false);
           }
         } catch (_) {}
 
@@ -531,29 +612,49 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
         _entryNoCtrl.text = formatSaleDisplayNo(requested);
       }
 
+      if (!mounted) return;
       setState(() => _isLoading = true);
-      final assignedNo = await provider.saveStockAdjustment(StockAdjustment(
+      final adj = StockAdjustment(
         entryNo: targetEntryNo,
-        date: DateFormat('dd/MM/yyyy').parse(_dateCtrl.text),
-        doneBy: _doneByCtrl.text,
-        reason: _reasonCtrl.text.isEmpty ? "PHYSICAL STOCK VERIFICATION" : _reasonCtrl.text,
+        date: DateFormat('dd/MM/yyyy').tryParse(_dateCtrl.text.trim()) ?? DateTime.now(),
+        doneBy: _doneByCtrl.text.trim().isEmpty ? "ADMIN" : _doneByCtrl.text.trim(),
+        reason: _reasonCtrl.text.trim().isEmpty ? "PHYSICAL STOCK VERIFICATION" : _reasonCtrl.text.trim(),
         items: adjustmentItems,
         grandTotal: adjustmentItems.fold(0.0, (sum, item) => sum + item.total),
-      ), isEdit: isEdit);
+        financialYear: provider.selectedFinancialYear,
+      );
+
+      final res = await PharmacyConvergenceHelper.saveOrEditStockAdjustment(
+        context,
+        provider,
+        adj,
+        isEditMode: isEdit,
+        expectedUpdatedAt: _loadedEntryUpdatedAt,
+        editReason: _isDeleted ? 'Restored & Edited from Stock Adjustment' : 'Edited from Stock Adjustment',
+      );
+      final assignedNo = res['entry_no']?.toString() ?? targetEntryNo;
+      final restored = res['restored_from_deleted'] == true;
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           backgroundColor: Colors.green,
-          content: Text(isEdit ? "Adjustment #$assignedNo Updated!" : "Adjustment #$assignedNo Saved!"),
+          content: Text(restored
+              ? "Deleted Adjustment #$assignedNo Restored & Updated!"
+              : (isEdit ? "Adjustment #$assignedNo Updated!" : "Adjustment #$assignedNo Saved!")),
         ));
         _isDirty = false;
         _resetPage();
       }
+    } on BlockingEntriesException catch (blk) {
+      if (mounted) {
+        await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+      }
     } catch (e) {
       if (mounted) {
-        _showDialog("Error", "Failed to save: $e");
+        _showDialog("Save Blocked", "Failed to save: $e");
       }
     } finally {
+      DbHelper.setBillingActive(false);
       if (mounted) {
         setState(() {
           _isSaving = false;
@@ -581,11 +682,25 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
         onKeyEvent: (node, event) {
           if (event is KeyDownEvent || event is KeyRepeatEvent) {
             if (event.logicalKey == LogicalKeyboardKey.f10) {
-              _saveAdjustments(isEdit: _isExistingEntry);
+              if (_isExistingEntry) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text("Save shortcut (F10) is for NEW entries only. Use Edit to update.")),
+                );
+              } else {
+                _saveAdjustments(isEdit: false);
+              }
               return KeyEventResult.handled;
             }
             if (event.logicalKey == LogicalKeyboardKey.f2) {
               _resetPage();
+              return KeyEventResult.handled;
+            }
+            if (event.logicalKey == LogicalKeyboardKey.f3) {
+              _showFindDialog();
+              return KeyEventResult.handled;
+            }
+            if (event.logicalKey == LogicalKeyboardKey.f12) {
+              if (!_isDeleted) _printAdjustmentReport();
               return KeyEventResult.handled;
             }
           }
@@ -610,74 +725,102 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
   }
 
   Widget _buildToolbar() {
-    final bool isPureCloud = ServerConfigService.instance.isPureCloud;
-    final bool isCloudConnected = ServerConfigService.instance.isConnected;
-    final bool isOfflineBlocked = isPureCloud && !isCloudConnected;
+    final bool isOfflineBlocked = ServerConfigService.instance.isOfflineModeSelected ||
+        !ServerConfigService.instance.isConnected;
 
     bool canSave = !isOfflineBlocked && !_isExistingEntry && !_isDeleted;
-    bool canEdit = !isOfflineBlocked && _isExistingEntry && !_isDeleted;
+    bool canEdit = !isOfflineBlocked && _isExistingEntry;
     bool canDelete = !isOfflineBlocked && _isExistingEntry && !_isDeleted;
+    bool canPrint = !_isDeleted;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (_isDeleted)
-          Container(
-            width: double.infinity,
-            color: Colors.red.shade900,
-            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 16),
-            child: Text(
-              "🗑️ DELETED ENTRY: Stock Adjustment #${_entryNoCtrl.text} is marked as DELETED and is Read-Only.",
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-              textAlign: TextAlign.center,
-            ),
-          ),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           decoration: BoxDecoration(color: Colors.white, border: Border(bottom: BorderSide(color: Colors.grey.shade300))),
           child: Row(
             children: [
               const Text("PHYSICAL STOCK ADJUSTMENT", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Colors.black87)),
+              if (_isDeleted) ...[
+                const SizedBox(width: 8),
+                DeletedEntryStyle.deletedBadge(compact: false),
+              ],
+              if (isOfflineBlocked)
+                Container(
+                  margin: const EdgeInsets.only(left: 8),
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(color: Colors.orange.shade800, borderRadius: BorderRadius.circular(4)),
+                  child: const Text("OFFLINE (READ-ONLY)", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
+                ),
               const Spacer(),
               _actionBtn(Icons.add_circle, "New (F2)", Colors.blue, onTap: _resetPage),
               _actionBtn(
-                  Icons.check_circle,
-                  "Save (F10)",
-                  canSave ? Colors.green : Colors.grey.shade400,
-                  textColor: canSave ? Colors.black87 : Colors.grey.shade400,
-                  onTap: canSave ? () => _saveAdjustments(isEdit: false) : () {
-                    if (_isDeleted) _showDialog("Read Only", "This entry is deleted and cannot be edited.");
+                Icons.check_circle,
+                "Save (F10)",
+                canSave ? Colors.green : Colors.grey.shade400,
+                textColor: canSave ? Colors.black87 : Colors.grey.shade400,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canSave) {
+                    _saveAdjustments(isEdit: false);
+                  } else if (_isExistingEntry && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text("Save is for NEW entries only. Use Edit to update an existing adjustment.")),
+                    );
                   }
+                },
               ),
               _actionBtn(
-                  Icons.edit,
-                  "Edit",
-                  canEdit ? Colors.orange : Colors.grey.shade400,
-                  textColor: canEdit ? Colors.black87 : Colors.grey.shade400,
-                  onTap: canEdit ? () => _saveAdjustments(isEdit: true) : () {
-                    if (_isDeleted) {
-                      _showDialog("Read Only", "This entry is deleted and cannot be edited.");
-                    } else {
-                      _showDialog("Locked", "This is a new entry. Click 'Save' instead.");
-                    }
+                Icons.edit,
+                _isDeleted ? "Edit & Restore (No PIN)" : "Edit",
+                canEdit ? (_isDeleted ? Colors.deepOrange : Colors.orange) : Colors.grey.shade400,
+                textColor: canEdit ? Colors.black87 : Colors.grey.shade400,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canEdit) {
+                    _saveAdjustments(isEdit: true);
+                  } else if (mounted) {
+                    _showDialog("Locked", "This is a new entry. Click 'Save' instead.");
                   }
+                },
               ),
               _actionBtn(
-                  Icons.delete,
-                  "Delete",
-                  canDelete ? Colors.red : Colors.grey.shade400,
-                  textColor: canDelete ? Colors.black87 : Colors.grey.shade400,
-                  onTap: canDelete ? () => _confirmDeleteCurrentEntry() : () {
+                Icons.delete,
+                "Delete",
+                canDelete ? Colors.red : Colors.grey.shade400,
+                textColor: canDelete ? Colors.black87 : Colors.grey.shade400,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canDelete) {
+                    _confirmDeleteCurrentEntry();
+                  } else if (mounted) {
                     if (_isDeleted) {
                       _showDialog("Read Only", "This entry is already deleted.");
                     } else {
                       _showDialog("Delete", "No saved entry loaded to delete.");
                     }
                   }
+                },
               ),
-              _actionBtn(Icons.print, "Print", Colors.blueGrey, onTap: _printAdjustmentReport),
+              _actionBtn(Icons.search_rounded, "Find (F3)", const Color(0xFF3F51B5), onTap: _showFindDialog),
+              _actionBtn(
+                Icons.print,
+                "Print",
+                canPrint ? Colors.blueGrey : Colors.grey.shade400,
+                textColor: canPrint ? Colors.black87 : Colors.grey.shade400,
+                onTap: canPrint ? _printAdjustmentReport : null,
+              ),
             ],
           ),
         ),
+        if (_isDeleted)
+          DeletedEntryStyle.deletedEntryBanner(
+            label: 'Stock Adjustment',
+            entryNo: _entryNoCtrl.text,
+            terminalId: _entryTerminalId,
+            onEditRestore: () => _saveAdjustments(isEdit: true),
+          ),
       ],
     );
   }
@@ -688,55 +831,338 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
     try {
       final entryNo = _entryNoCtrl.text.trim();
-      if (entryNo.isEmpty || !_isExistingEntry) {
+      if (entryNo.isEmpty || !_isExistingEntry || _isDeleted) {
         _showDialog("Delete", "No saved entry loaded to delete.");
         return;
       }
 
-      await showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text("Confirm Delete"),
-          content: Text("Are you sure you want to delete stock adjustment #$entryNo? This will revert the physical stock changes."),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")),
-            ElevatedButton(
-              onPressed: () async {
-                Navigator.pop(ctx);
-                final pharmacyProvider = Provider.of<PharmacyProvider>(context, listen: false);
-                setState(() => _isLoading = true);
-                try {
-                  if (PureCloudService.instance.isActive) {
-                    await PureCloudService.instance.deleteDocument(
-                      table: 'stock_adjustments',
-                      itemsTable: 'stock_adjustment_items',
-                      foreignKey: 'adjustment_no',
-                      entryNo: entryNo,
-                    );
-                  }
-                  await pharmacyProvider.deleteStockAdjustment(entryNo);
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text("Adjustment deleted and inventory stock restored!"))
-                    );
-                    _resetPage();
-                  }
-                } catch (e) {
-                  if (mounted) {
-                    _showDialog("Delete Error", e.toString());
-                  }
-                } finally {
-                  if (mounted) setState(() => _isLoading = false);
-                }
-              },
-              style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-              child: const Text("DELETE", style: TextStyle(color: Colors.white)),
-            ),
-          ],
-        ),
+      if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+      if (!mounted) return;
+
+      final pharmacyProvider = Provider.of<PharmacyProvider>(context, listen: false);
+      final entryDate = DateFormat('dd/MM/yyyy').tryParse(_dateCtrl.text.trim()) ?? DateTime.now();
+      final hasPerm = await PharmacyConvergenceHelper.verifyDeletePermission(
+        context,
+        pharmacyProvider,
+        entryDate: entryDate,
+        fromAnalysisOrReport: false,
+        entryLabel: 'Stock Adjustment #$entryNo',
       );
+      if (!hasPerm || !mounted) return;
+
+      final confirmed = await AppDialogs.showConfirmDialog(
+        context: context,
+        title: "Confirm Delete",
+        content: "Are you sure you want to soft-delete Stock Adjustment #$entryNo?\nOriginal items and totals remain visible with a deleted badge, and physical stock changes will be reverted.",
+        isDangerous: true,
+      );
+
+      if (confirmed == true && mounted) {
+        setState(() => _isLoading = true);
+        DbHelper.setBillingActive(true);
+        try {
+          final firstProdName = _rows.where((r) => r.selectedBatch != null).firstOrNull?.selectedBatch?.name ?? '';
+          await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+            context,
+            pharmacyProvider,
+            table: 'stock_adjustments',
+            entryNo: entryNo,
+            expectedUpdatedAt: _loadedEntryUpdatedAt,
+            productNameHint: firstProdName,
+          );
+          if (mounted) {
+            _isDirty = false;
+            _loadAdjustmentData(entryNo);
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text("Stock Adjustment #$entryNo marked as DELETED"), backgroundColor: Colors.red),
+            );
+          }
+        } on BlockingEntriesException catch (blk) {
+          if (mounted) {
+            await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+          }
+        } catch (e) {
+          if (mounted) {
+            _showDialog("Delete Error", e.toString());
+          }
+        } finally {
+          DbHelper.setBillingActive(false);
+          if (mounted) setState(() => _isLoading = false);
+        }
+      }
     } finally {
       _isDeleting = false;
+    }
+  }
+
+  void _showFindDialog() async {
+    if (_isExistingEntry && _isDirty) {
+      bool? discard = await _promptDiscardChanges();
+      if (discard != true) return;
+    }
+    if (!mounted) return;
+
+    final TextEditingController entryNoCtrl = TextEditingController();
+    final TextEditingController reasonCtrl = TextEditingController();
+    final TextEditingController doneByCtrl = TextEditingController();
+    final ValueNotifier<List<Map<String, dynamic>>> searchResults = ValueNotifier([]);
+    final ValueNotifier<bool> isSearching = ValueNotifier(false);
+    final SearchDebouncer findDebouncer = SearchDebouncer(milliseconds: 180);
+    int querySeq = 0;
+
+    void runQuery({bool immediate = false}) {
+      Future<void> execute() async {
+        final seq = ++querySeq;
+        isSearching.value = true;
+        try {
+          final results = await PharmacyConvergenceHelper.searchStockAdjustmentsIncludingDeleted(
+            entryNo: entryNoCtrl.text,
+            reason: reasonCtrl.text,
+            doneBy: doneByCtrl.text,
+          );
+          if (!mounted || seq != querySeq) return;
+          searchResults.value = results;
+        } finally {
+          if (mounted && seq == querySeq) {
+            isSearching.value = false;
+          }
+        }
+      }
+
+      if (immediate) {
+        findDebouncer.cancel();
+        execute();
+      } else {
+        findDebouncer.run(execute);
+      }
+    }
+
+    runQuery(immediate: true);
+
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        title: const Row(
+          children: [
+            Icon(Icons.search, color: Colors.blue, size: 24),
+            SizedBox(width: 8),
+            Text("Find Stock Adjustment Entry", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+          ],
+        ),
+        content: SizedBox(
+          width: 720,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: entryNoCtrl,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        labelText: "Entry No",
+                        prefixIcon: Icon(Icons.receipt_long, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                      onSubmitted: (v) {
+                        if (v.trim().isNotEmpty) Navigator.pop(ctx, v.trim());
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: TextField(
+                      controller: reasonCtrl,
+                      decoration: const InputDecoration(
+                        labelText: "Reason",
+                        prefixIcon: Icon(Icons.description, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: doneByCtrl,
+                      decoration: const InputDecoration(
+                        labelText: "Done By",
+                        prefixIcon: Icon(Icons.person, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Container(
+                height: 240,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.blue.shade800, width: 1.5),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Column(
+                  children: [
+                    Container(
+                      height: 30,
+                      color: Colors.blue.shade900,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: const Row(
+                        children: [
+                          SizedBox(width: 90, child: Text("Entry No", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 65, child: Text("PC", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 85, child: Text("Date", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          Expanded(flex: 3, child: Text("Reason", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          Expanded(flex: 2, child: Text("Done By", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 90, child: Text("Total", textAlign: TextAlign.right, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: isSearching,
+                        builder: (ctx, loading, _) {
+                          if (loading) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+                          return ValueListenableBuilder<List<Map<String, dynamic>>>(
+                            valueListenable: searchResults,
+                            builder: (ctx, list, _) {
+                              if (list.isEmpty) {
+                                return const Center(child: Text("No matching entries", style: TextStyle(color: Colors.grey)));
+                              }
+                              return ListView.builder(
+                                padding: EdgeInsets.zero,
+                                itemCount: list.length,
+                                itemBuilder: (ctx, i) {
+                                  final row = list[i];
+                                  final String rawEn = row['entry_no']?.toString() ?? '';
+                                  final String en = cleanEntryNo(rawEn);
+                                  final String pcId = row['terminal_id']?.toString() ?? '';
+                                  final bool isRowDeleted = (row['is_deleted'] == 1 || row['is_deleted'] == true || row['is_deleted'] == '1');
+                                  String dtStr = "";
+                                  try {
+                                    final dt = DateTime.tryParse(row['date']?.toString() ?? '');
+                                    if (dt != null) dtStr = DateFormat('dd/MM/yyyy').format(dt);
+                                  } catch (_) {}
+                                  final String reason = row['reason']?.toString() ?? '';
+                                  final String doneBy = row['done_by']?.toString() ?? '';
+                                  final double tot = (row['grand_total'] as num?)?.toDouble() ?? 0.0;
+
+                                  return InkWell(
+                                    onTap: () => Navigator.pop(ctx, rawEn),
+                                    child: DeletedEntryStyle.strikethroughRow(
+                                      isDeleted: isRowDeleted,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                        decoration: BoxDecoration(
+                                          color: isRowDeleted
+                                              ? Colors.transparent
+                                              : (i % 2 == 0 ? Colors.white : Colors.blue.shade50.withValues(alpha: 0.4)),
+                                          border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            SizedBox(
+                                              width: 90,
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      en,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: DeletedEntryStyle.textStyle(
+                                                        isDeleted: isRowDeleted,
+                                                        fontSize: 12,
+                                                        fontWeight: FontWeight.bold,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (isRowDeleted) ...[
+                                                    const SizedBox(width: 4),
+                                                    DeletedEntryStyle.deletedBadge(),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                            SizedBox(
+                                              width: 65,
+                                              child: DeletedEntryStyle.terminalBadge(pcId, isDeleted: isRowDeleted),
+                                            ),
+                                            SizedBox(
+                                              width: 85,
+                                              child: Text(dtStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 11.5, fontWeight: FontWeight.normal)),
+                                            ),
+                                            Expanded(
+                                              flex: 3,
+                                              child: Text(reason, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w500)),
+                                            ),
+                                            Expanded(
+                                              flex: 2,
+                                              child: Text(doneBy, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 11.5, fontWeight: FontWeight.normal)),
+                                            ),
+                                            SizedBox(
+                                              width: 90,
+                                              child: Text(
+                                                "₹${tot.toStringAsFixed(2)}",
+                                                textAlign: TextAlign.right,
+                                                style: DeletedEntryStyle.textStyle(
+                                                  isDeleted: isRowDeleted,
+                                                  fontSize: 12,
+                                                  fontWeight: FontWeight.bold,
+                                                  color: Colors.blue.shade900,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("Cancel")),
+          ElevatedButton(
+            onPressed: () {
+              if (entryNoCtrl.text.trim().isNotEmpty) {
+                Navigator.pop(ctx, entryNoCtrl.text.trim());
+              }
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.blue.shade900, foregroundColor: Colors.white),
+            child: const Text("Load Entry"),
+          ),
+        ],
+      ),
+    );
+
+    findDebouncer.dispose();
+    entryNoCtrl.dispose();
+    reasonCtrl.dispose();
+    doneByCtrl.dispose();
+    searchResults.dispose();
+    isSearching.dispose();
+
+    if (selected != null && selected.isNotEmpty && mounted) {
+      _navigateEntry('find', searchNo: selected);
     }
   }
 
@@ -754,7 +1180,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
       final p = r.selectedBatch!;
       int physical = int.tryParse(r.physicalCtrl.text.trim()) ?? p.stock;
       int systemStock = p.stock;
-      if (_isExistingEntry) systemStock -= r.savedVariance;
+      if (_isExistingEntry && !_loadedFromDeleted) systemStock -= r.savedVariance;
       int variance = physical - systemStock;
       tableData.add([
         "$index",
@@ -805,14 +1231,30 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
   Widget _buildHeaderFields() {
     return Container(
       padding: const EdgeInsets.all(16),
-      color: const Color(0xFFE8EAF6),
+      color: _isDeleted ? DeletedEntryStyle.glowBg : const Color(0xFFE8EAF6),
       child: Row(
         children: [
           const Text("Entry No:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
           const SizedBox(width: 8),
           Container(
-            width: 120, height: 28,
-            decoration: BoxDecoration(border: Border.all(color: Colors.blue.shade200), borderRadius: BorderRadius.circular(4), color: Colors.white),
+            width: 120,
+            height: 28,
+            decoration: BoxDecoration(
+              border: Border.all(
+                color: _isDeleted ? DeletedEntryStyle.glowBorder : Colors.blue.shade200,
+                width: _isDeleted ? 1.5 : 1.0,
+              ),
+              borderRadius: BorderRadius.circular(4),
+              color: _isDeleted ? const Color(0xFFFEE2E2) : Colors.white,
+              boxShadow: _isDeleted
+                  ? [
+                      BoxShadow(
+                        color: Colors.red.withValues(alpha: 0.2),
+                        blurRadius: 6,
+                      ),
+                    ]
+                  : null,
+            ),
             child: Row(
               children: [
                 InkWell(onTap: () => _navigateEntry('prev'), child: Container(width: 24, alignment: Alignment.center, color: Colors.grey.shade200, child: const Icon(Icons.chevron_left, size: 16))),
@@ -820,7 +1262,12 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                   child: TextField(
                     controller: _entryNoCtrl,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: _isDeleted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.black87,
+                    ),
                     decoration: const InputDecoration(border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.symmetric(vertical: 8)),
                     onSubmitted: (v) => _navigateEntry('find', searchNo: v),
                   ),
@@ -829,6 +1276,10 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
               ],
             ),
           ),
+          if (_entryTerminalId.isNotEmpty) ...[
+            const SizedBox(width: 6),
+            DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted, compact: false),
+          ],
           const SizedBox(width: 20),
           _field("Date:", _dateCtrl, width: 100),
           const SizedBox(width: 20),
@@ -900,7 +1351,13 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
           height: 28,
           child: TextField(
             controller: ctrl,
-            style: const TextStyle(fontSize: 12, color: Colors.black),
+            style: DeletedEntryStyle.textStyle(
+              isDeleted: _isDeleted,
+              fontSize: 12,
+              fontWeight: FontWeight.normal,
+              color: Colors.black,
+            ),
+            onChanged: (_) => _markDirty(),
             decoration: const InputDecoration(
               isDense: true,
               contentPadding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
@@ -1041,19 +1498,19 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
         final qtyStyle = _evalStockAdjustmentRuleStyle(provider, row, "qty");
         
         int systemStock = (p?.stock ?? 0);
-        if (_isExistingEntry) {
+        if (_isExistingEntry && !_loadedFromDeleted) {
           systemStock -= row.savedVariance;
         }
         
         int physical = int.tryParse(row.physicalCtrl.text) ?? (p?.stock ?? 0);
         int variance = physical - systemStock;
 
-        return Container(
+        final rowContainer = Container(
           height: 40,
           decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade200))),
           child: Row(
             children: [
-              _Cell((index + 1).toString(), width: 40, align: TextAlign.center),
+              _Cell((index + 1).toString(), width: 40, align: TextAlign.center, isDeleted: _isDeleted),
               
               Expanded(
                 flex: 40,
@@ -1066,6 +1523,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                     controller: row.productCtrl,
                     focusNode: row.productFocus,
                     onSelected: (prod) {
+                      _markDirty();
                       setState(() {
                         row.selectedProduct = prod;
                         row.productCtrl.text = prod.name;
@@ -1088,6 +1546,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                     focusNode: row.batchFocus,
                     productId: row.selectedProduct?.id ?? "",
                     onSelected: (batch) {
+                      _markDirty();
                       setState(() {
                         row.selectedBatch = batch;
                         row.batchCtrl.text = cleanBatch(batch.batch);
@@ -1100,7 +1559,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                 ),
               ),
 
-              _Cell(p?.packSize.toString() ?? "0", flex: 8, align: TextAlign.center, color: Colors.blueGrey),
+              _Cell(p?.packSize.toString() ?? "0", flex: 8, align: TextAlign.center, color: Colors.blueGrey, isDeleted: _isDeleted),
               Expanded(
                 flex: 10,
                 child: Container(
@@ -1109,21 +1568,27 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                     controller: row.expiryCtrl,
                     focusNode: row.expiryFocus,
                     textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 12, color: expStyle?.text ?? Colors.black),
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: _isDeleted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.normal,
+                      color: expStyle?.text ?? Colors.black,
+                    ),
                     decoration: const InputDecoration(isDense: true, border: InputBorder.none, contentPadding: EdgeInsets.symmetric(vertical: 8)),
                     inputFormatters: [ExpiryFormatter()],
                     onNavigatePrevious: () => row.batchFocus.requestFocus(),
                     onNavigateNext: () => row.physicalFocus.requestFocus(),
                     onChanged: (v) {
+                       _markDirty();
                        if (row.selectedBatch != null) row.selectedBatch!.expiry = v;
                     },
                     onSubmitted: (_) => row.physicalFocus.requestFocus(),
                   ),
                 ),
               ),
-              _Cell(p?.mrp.toStringAsFixed(2) ?? "0.00", flex: 10, align: TextAlign.right),
-              _Cell(p?.purchaseRate.toStringAsFixed(2) ?? "0.00", flex: 10, align: TextAlign.right),
-              _Cell(systemStock.toString(), flex: 10, align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blueGrey),
+              _Cell(p?.mrp.toStringAsFixed(2) ?? "0.00", flex: 10, align: TextAlign.right, isDeleted: _isDeleted),
+              _Cell(p?.purchaseRate.toStringAsFixed(2) ?? "0.00", flex: 10, align: TextAlign.right, isDeleted: _isDeleted),
+              _Cell(systemStock.toString(), flex: 10, align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blueGrey, isDeleted: _isDeleted),
 
               Expanded(
                 flex: 10,
@@ -1135,7 +1600,12 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                     textAlign: TextAlign.center,
                     keyboardType: TextInputType.number,
                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: qtyStyle?.text ?? Colors.black),
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: _isDeleted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: qtyStyle?.text ?? Colors.black,
+                    ),
                     decoration: InputDecoration(
                       isDense: true,
                       hintText: "Qty",
@@ -1176,7 +1646,12 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                   alignment: Alignment.centerRight,
                   child: Text(
                     variance == 0 ? "0" : (variance > 0 ? "+$variance" : "$variance"),
-                    style: TextStyle(fontWeight: FontWeight.w900, fontSize: 13, color: variance == 0 ? Colors.grey : (variance > 0 ? Colors.green : Colors.red)),
+                    style: DeletedEntryStyle.textStyle(
+                      isDeleted: _isDeleted,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w900,
+                      color: variance == 0 ? Colors.grey : (variance > 0 ? Colors.green : Colors.red),
+                    ),
                   ),
                 ),
               ),
@@ -1189,16 +1664,21 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
                     lCostImpact = (p.landingCost / pSize) * variance;
                   }
                   return _Cell(
-                    lCostImpact.toStringAsFixed(2), 
-                    flex: 12, 
+                    lCostImpact.toStringAsFixed(2),
+                    flex: 12,
                     align: TextAlign.right,
                     color: lCostImpact == 0 ? Colors.grey : (lCostImpact > 0 ? Colors.green : Colors.red),
-                    fontWeight: FontWeight.bold
+                    fontWeight: FontWeight.bold,
+                    isDeleted: _isDeleted,
                   );
                 }
               ),
             ],
           ),
+        );
+        return DeletedEntryStyle.strikethroughRow(
+          isDeleted: _isDeleted && p != null,
+          child: rowContainer,
         );
       }
     );
@@ -1209,7 +1689,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
     for (var row in _rows) {
       if (row.selectedBatch != null) {
         int systemStock = row.selectedBatch!.stock;
-        if (_isExistingEntry) {
+        if (_isExistingEntry && !_loadedFromDeleted) {
           systemStock -= row.savedVariance;
         }
         int physical = int.tryParse(row.physicalCtrl.text) ?? row.selectedBatch!.stock;
@@ -1219,16 +1699,32 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
     return Container(
       height: 35,
-      color: Colors.grey.shade100,
+      color: _isDeleted ? DeletedEntryStyle.glowBg : Colors.grey.shade100,
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
           const Text("Total Items: ", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-          Text(_rows.where((r)=>r.selectedBatch != null).length.toString(), style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blue)),
+          Text(
+            _rows.where((r) => r.selectedBatch != null).length.toString(),
+            style: DeletedEntryStyle.textStyle(
+              isDeleted: _isDeleted,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: Colors.blue,
+            ),
+          ),
           const SizedBox(width: 24),
           const Text("Net Variance: ", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-          Text(totalVariance.toString(), style: TextStyle(fontWeight: FontWeight.bold, color: totalVariance >= 0 ? Colors.green : Colors.red)),
+          Text(
+            totalVariance.toString(),
+            style: DeletedEntryStyle.textStyle(
+              isDeleted: _isDeleted,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+              color: totalVariance >= 0 ? Colors.green : Colors.red,
+            ),
+          ),
         ],
       ),
     );
@@ -1242,7 +1738,9 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
       child: const Row(
         children: [
           _Shortcut("F2", "New Entry"),
-          _Shortcut("F10", "Save Adjustment"),
+          _Shortcut("F3", "Find Entry"),
+          _Shortcut("F10", "Save New"),
+          _Shortcut("F12", "Print"),
           _Shortcut("ESC", "Cancel"),
         ],
       ),
@@ -1326,15 +1824,24 @@ class _Hdr extends StatelessWidget {
 }
 
 class _Cell extends StatelessWidget {
-  final String text; final double? width; final int? flex; final TextAlign align; final Color? color; final FontWeight fontWeight;
-  const _Cell(this.text, {this.width, this.flex, this.align = TextAlign.left, this.color, this.fontWeight = FontWeight.w600});
+  final String text; final double? width; final int? flex; final TextAlign align; final Color? color; final FontWeight fontWeight; final bool isDeleted;
+  const _Cell(this.text, {this.width, this.flex, this.align = TextAlign.left, this.color, this.fontWeight = FontWeight.w600, this.isDeleted = false});
   @override Widget build(BuildContext context) {
     Widget child = Container(
-      width: width, 
-      padding: const EdgeInsets.symmetric(horizontal: 8), 
-      alignment: align == TextAlign.left ? Alignment.centerLeft : (align == TextAlign.right ? Alignment.centerRight : Alignment.center), 
-      decoration: BoxDecoration(border: Border(right: BorderSide(color: Colors.grey.shade200))), 
-      child: Text(text, style: TextStyle(fontSize: 11, color: color ?? Colors.black87, fontWeight: fontWeight), overflow: TextOverflow.ellipsis)
+      width: width,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      alignment: align == TextAlign.left ? Alignment.centerLeft : (align == TextAlign.right ? Alignment.centerRight : Alignment.center),
+      decoration: BoxDecoration(border: Border(right: BorderSide(color: Colors.grey.shade200))),
+      child: Text(
+        text,
+        style: DeletedEntryStyle.textStyle(
+          isDeleted: isDeleted,
+          fontSize: 11,
+          fontWeight: fontWeight,
+          color: color ?? Colors.black87,
+        ),
+        overflow: TextOverflow.ellipsis,
+      ),
     );
     return flex != null ? Expanded(flex: flex!, child: child) : child;
   }

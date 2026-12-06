@@ -1,8 +1,13 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../services/report_cache_service.dart';
 import '../services/server_config_service.dart';
+import '../services/sync_event_bus.dart';
+import '../widgets/pin_unlock_dialog.dart';
 import '../utils/app_dialogs.dart';
 import '../widgets/app_date_picker.dart';
 import '../utils/app_formatters.dart';
@@ -31,15 +36,25 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
   Map<String, double> _balCache = {};
   Map<String, bool> _activeCache = {};
   List<String> _sortedSuppliers = [];
+  StreamSubscription? _syncBusSub;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _recomputeBalances());
+
+    _syncBusSub = SyncEventBus.instance.stream.listen((event) {
+      if (!mounted) return;
+      final table = (event is TableChangedEvent) ? event.tableName : event.toString();
+      if (table == 'suppliers' || table == 'purchase_entries' || table == 'purchase_items' || table == 'supplier_payments' || table == 'supplier_credit_notes' || table == 'purchase_return_entries') {
+        _recomputeBalances();
+      }
+    });
   }
 
   @override
   void dispose() {
+    _syncBusSub?.cancel();
     _searchDebouncer.dispose();
     _ledgerScrollCtrl.dispose();
     super.dispose();
@@ -71,6 +86,10 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
     for (var c in provider.supplierCreditNotes) {
       bal[c.supplierName] = (bal[c.supplierName] ?? 0.0) - c.amount;
       active[c.supplierName] = true;
+    }
+    for (var pr in provider.purchaseReturns) {
+      bal[pr.supplierName] = (bal[pr.supplierName] ?? 0.0) - pr.grandTotal;
+      active[pr.supplierName] = true;
     }
 
     final list = provider.suppliers.toList();
@@ -130,6 +149,10 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
       for (var c in provider.supplierCreditNotes) {
         bal[c.supplierName] = (bal[c.supplierName] ?? 0.0) - c.amount;
         active[c.supplierName] = true;
+      }
+      for (var pr in provider.purchaseReturns) {
+        bal[pr.supplierName] = (bal[pr.supplierName] ?? 0.0) - pr.grandTotal;
+        active[pr.supplierName] = true;
       }
       final list = provider.suppliers.toList();
       list.sort((a, b) {
@@ -368,6 +391,18 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
       ));
     }
 
+    for (var pr in provider.purchaseReturns.where((pr) => pr.supplierName == _selectedSupplier)) {
+      ledgerData.add(_LedgerRowData(
+        date: pr.date,
+        reference: pr.entryNo,
+        debit: 0.0,
+        credit: pr.grandTotal,
+        type: 'PURCHASE RETURN',
+        remarks: 'Purchase Return',
+        invoice: pr.originalPurchaseNo,
+      ));
+    }
+
     ledgerData.sort((a, b) => a.date.compareTo(b.date));
 
     return Row(
@@ -506,7 +541,8 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
     final TextEditingController amountCtrl = TextEditingController(text: isEdit ? existing.amount.toString() : "");
     final TextEditingController invoiceCtrl = TextEditingController(text: isEdit ? existing.invoiceNo : "");
     final TextEditingController remarksCtrl = TextEditingController(text: isEdit ? existing.remarks : "");
-    final TextEditingController noCtrl = TextEditingController(text: isEdit ? existing.id : "PAY-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}");
+    final String termPrefix = ServerConfigService.instance.terminalPrefix;
+    final TextEditingController noCtrl = TextEditingController(text: isEdit ? existing.id : "PAY-${termPrefix.isNotEmpty ? '${termPrefix}_' : ''}${DateTime.now().millisecondsSinceEpoch}");
     DateTime paymentDate = isEdit ? existing.date : DateTime.now();
     String method = isEdit ? existing.paymentMethod : "CASH";
 
@@ -589,7 +625,23 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
               TextButton(onPressed: () => Navigator.pop(ctx), child: Text("CANCEL", style: TextStyle(color: c.secondaryText))),
               ElevatedButton(
                 onPressed: () async {
-                  if (amountCtrl.text.isEmpty || isSaving) return;
+                  final double amt = double.tryParse(amountCtrl.text.trim()) ?? 0.0;
+                  if (amt <= 0 || isSaving) {
+                    AppDialogs.showFastDialog(
+                      context: context,
+                      title: "Invalid Payment Amount",
+                      content: "Please enter a valid payment amount greater than ₹0.00.",
+                    );
+                    return;
+                  }
+                  if (_selectedSupplier == null || _selectedSupplier!.trim().isEmpty) {
+                    AppDialogs.showFastDialog(
+                      context: context,
+                      title: "Wholesaler Required",
+                      content: "Please select a Wholesaler / Supplier first before saving payment.",
+                    );
+                    return;
+                  }
                   if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
                     AppDialogs.showFastDialog(
                       context: context,
@@ -630,9 +682,16 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
                         ],
                       ),
                     );
-                    if (confirmSave != true || !mounted) return;
+                    if (confirmSave != true || !ctx.mounted || !mounted) return;
                   }
+                  if (!ctx.mounted) return;
 
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+                    ctx,
+                    opKey: 'save_supplier_payment',
+                  )) {
+                    return;
+                  }
                   if (!ctx.mounted || !mounted) return;
                   setDialogState(() => isSaving = true);
                   try {
@@ -652,7 +711,11 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
                     } else {
                       await provider.addSupplierPayment(payObj);
                     }
+                    ReportCacheService.instance.invalidate();
+                    SyncEventBus.instance.notifyTableChanged('supplier_payments');
+                    SyncEventBus.instance.notifyTableChanged('suppliers');
                     if (ctx.mounted) Navigator.pop(ctx);
+                    if (mounted) _recomputeBalances();
                   } finally {
                     if (ctx.mounted) setDialogState(() => isSaving = false);
                   }
@@ -673,7 +736,8 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
     final TextEditingController amountCtrl = TextEditingController(text: isEdit ? existing.amount.toString() : "");
     final TextEditingController invoiceCtrl = TextEditingController(text: isEdit ? existing.invoiceNo : "");
     final TextEditingController remarksCtrl = TextEditingController(text: isEdit ? existing.remarks : "");
-    final TextEditingController noCtrl = TextEditingController(text: isEdit ? existing.id : "CN-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}");
+    final String termPrefix = ServerConfigService.instance.terminalPrefix;
+    final TextEditingController noCtrl = TextEditingController(text: isEdit ? existing.id : "CN-${termPrefix.isNotEmpty ? '${termPrefix}_' : ''}${DateTime.now().millisecondsSinceEpoch}");
     DateTime cnDate = isEdit ? existing.date : DateTime.now();
 
     showDialog(
@@ -761,9 +825,16 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
                         ],
                       ),
                     );
-                    if (confirmSave != true || !mounted) return;
+                    if (confirmSave != true || !ctx.mounted || !mounted) return;
                   }
+                  if (!ctx.mounted) return;
 
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+                    ctx,
+                    opKey: 'save_supplier_credit_note',
+                  )) {
+                    return;
+                  }
                   if (!ctx.mounted || !mounted) return;
                   setDialogState(() => isSaving = true);
                   try {
@@ -782,7 +853,11 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
                     } else {
                       await provider.addSupplierCreditNote(cnObj);
                     }
+                    ReportCacheService.instance.invalidate();
+                    SyncEventBus.instance.notifyTableChanged('supplier_credit_notes');
+                    SyncEventBus.instance.notifyTableChanged('suppliers');
                     if (ctx.mounted) Navigator.pop(ctx);
+                    if (mounted) _recomputeBalances();
                   } finally {
                     if (ctx.mounted) setDialogState(() => isSaving = false);
                   }
@@ -991,7 +1066,24 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
     );
   }
 
-  void _showDeleteConfirm(String refId, String type) {
+  void _showDeleteConfirm(String refId, String type) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'delete_supplier_${type}_$refId',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final unlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to delete supplier $type entry $refId.",
+    );
+    if (!unlocked || !mounted) return;
+
     final c = AppColors.of(context);
     showDialog(
       context: context,
@@ -1002,14 +1094,18 @@ class _PaymentEntryScreenState extends State<PaymentEntryScreen> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text("CANCEL", style: TextStyle(color: c.secondaryText))),
           ElevatedButton(
-            onPressed: () {
-              final provider = Provider.of<PharmacyProvider>(context, listen: false);
+            onPressed: () async {
               if (type == 'PAYMENT') {
-                provider.deleteSupplierPayment(refId);
+                await provider.deleteSupplierPayment(refId);
+                SyncEventBus.instance.notifyTableChanged('supplier_payments');
               } else {
-                provider.deleteSupplierCreditNote(refId);
+                await provider.deleteSupplierCreditNote(refId);
+                SyncEventBus.instance.notifyTableChanged('supplier_credit_notes');
               }
-              Navigator.pop(ctx);
+              ReportCacheService.instance.invalidate();
+              SyncEventBus.instance.notifyTableChanged('suppliers');
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) _recomputeBalances();
             },
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
             child: const Text("DELETE"),

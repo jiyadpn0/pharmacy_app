@@ -5,6 +5,7 @@ import 'package:sqflite/sqflite.dart';
 import '../providers/pharmacy_provider.dart';
 import '../providers/app_provider.dart';
 import '../database/db_helper.dart';
+import '../services/server_config_service.dart';
 
 /// Interactive First-Run / Pharmacy Setup Wizard
 /// Guides the user through basic store profile, default accounting, and starter data seeding
@@ -16,7 +17,12 @@ class FirstRunWizardDialog extends StatefulWidget {
   static Future<bool> checkAndShow(BuildContext context) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final bool isSetupDone = prefs.getBool('first_run_setup_v1_completed') ?? false;
+      final branch = ServerConfigService.instance.storeBranchId.trim().isEmpty
+          ? 'MAIN_STORE'
+          : ServerConfigService.instance.storeBranchId.trim();
+      final bool isSetupDone = prefs.getBool('first_run_setup_v1_completed_$branch') ??
+          prefs.getBool('first_run_setup_v1_completed') ??
+          false;
       if (!isSetupDone && context.mounted) {
         final result = await showDialog<bool>(
           context: context,
@@ -104,13 +110,20 @@ class _FirstRunWizardDialogState extends State<FirstRunWizardDialog> {
       );
       await pharma.saveCompanyProfile(newProfile);
 
-      // 2. Save Preferences
+      // 2. Save Branch-Scoped Preferences & Sync Terminal ID with ServerConfigService
+      final String activeBranch = ServerConfigService.instance.storeBranchId.trim().isEmpty
+          ? 'MAIN_STORE'
+          : ServerConfigService.instance.storeBranchId.trim();
+      final String nowIso = DateTime.now().toIso8601String();
+      await ServerConfigService.instance.setTerminalId(_terminalId.trim());
+      await prefs.setString('invoice_series_prefix_$activeBranch', _invoicePrefix.trim());
       await prefs.setString('invoice_series_prefix', _invoicePrefix.trim());
-      await prefs.setString('terminal_id', _terminalId.trim());
+      await prefs.setString('preferred_printer_type_$activeBranch', _printerMode);
       await prefs.setString('preferred_printer_type', _printerMode);
+      await prefs.setBool('first_run_setup_v1_completed_$activeBranch', true);
       await prefs.setBool('first_run_setup_v1_completed', true);
 
-      // 3. Seed Starter Data
+      // 3. Seed Starter Data with branch_id and sync metadata
       if (_seedStarterCategories) {
         final categories = [
           {'id': 'CAT_TAB', 'name': 'Tablets & Capsules'},
@@ -121,24 +134,34 @@ class _FirstRunWizardDialogState extends State<FirstRunWizardDialog> {
           {'id': 'CAT_SURG', 'name': 'Surgical & Bandages'},
           {'id': 'CAT_GEN', 'name': 'General & OTC'},
         ];
+        final catCols = await DbHelper.getTableColumns(db, 'categories');
         for (var c in categories) {
-          await db.insert('categories', {
+          final row = <String, dynamic>{
             'id': c['id'],
             'name': c['name'],
             'is_active': 1,
-          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+          };
+          if (catCols.contains('branch_id')) row['branch_id'] = activeBranch;
+          if (catCols.contains('is_synced')) row['is_synced'] = 0;
+          if (catCols.contains('updated_at')) row['updated_at'] = nowIso;
+          await db.insert('categories', row, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
       }
 
       if (_seedStarterRacks) {
         final racks = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2', 'Counter Shelf', 'Fridge / Cold Chain'];
+        final rackCols = await DbHelper.getTableColumns(db, 'racks');
         for (var r in racks) {
-          await db.insert('racks', {
+          final row = <String, dynamic>{
             'id': 'RACK_${r.replaceAll(RegExp(r'[^a-zA-Z0-9]'), '_').toUpperCase()}',
             'name': r,
             'is_active': 1,
-            'status_date': DateTime.now().toIso8601String(),
-          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+            'status_date': nowIso,
+          };
+          if (rackCols.contains('branch_id')) row['branch_id'] = activeBranch;
+          if (rackCols.contains('is_synced')) row['is_synced'] = 0;
+          if (rackCols.contains('updated_at')) row['updated_at'] = nowIso;
+          await db.insert('racks', row, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
       }
 
@@ -149,15 +172,20 @@ class _FirstRunWizardDialogState extends State<FirstRunWizardDialog> {
           {'id': 'ACC_CARD', 'name': 'CARD / POS', 'color': '0xFF9C27B0'},
           {'id': 'ACC_CREDIT', 'name': 'CREDIT / UDHAR', 'color': '0xFFFF9800'},
         ];
+        final accCols = await DbHelper.getTableColumns(db, 'accounts');
         for (var a in accounts) {
-          await db.insert('accounts', {
+          final row = <String, dynamic>{
             'id': a['id'],
             'name': a['name'],
             'type': 'Payment',
             'balance': 0.0,
             'is_active': 1,
             'color': a['color'],
-          }, conflictAlgorithm: ConflictAlgorithm.ignore);
+          };
+          if (accCols.contains('branch_id')) row['branch_id'] = activeBranch;
+          if (accCols.contains('is_synced')) row['is_synced'] = 0;
+          if (accCols.contains('updated_at')) row['updated_at'] = nowIso;
+          await db.insert('accounts', row, conflictAlgorithm: ConflictAlgorithm.ignore);
         }
       }
 

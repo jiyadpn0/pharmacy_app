@@ -19,11 +19,14 @@ void main() {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         entry_no TEXT,
         date TEXT,
+        customer_acc TEXT,
         payment_mode TEXT,
+        is_paid INTEGER DEFAULT 1,
         grand_total REAL,
         sub_total REAL DEFAULT 0.0,
         tax REAL DEFAULT 0.0,
         terminal_id TEXT,
+        agent TEXT,
         done_by TEXT,
         is_deleted INTEGER DEFAULT 0
       )
@@ -95,33 +98,45 @@ void main() {
     await db.insert('sales_invoices', {
       'entry_no': 'INV-001',
       'date': dateStr,
+      'customer_acc': 'CASH',
       'payment_mode': 'CASH',
+      'is_paid': 1,
       'grand_total': 1000.0,
       'terminal_id': 'POS-01',
+      'agent': 'Cashier 1',
       'done_by': 'Cashier 1',
     });
     await db.insert('sales_invoices', {
       'entry_no': 'INV-002',
       'date': dateStr,
+      'customer_acc': 'UPI',
       'payment_mode': 'UPI',
+      'is_paid': 1,
       'grand_total': 500.0,
       'terminal_id': 'POS-01',
+      'agent': 'Cashier 1',
       'done_by': 'Cashier 1',
     });
     await db.insert('sales_invoices', {
       'entry_no': 'INV-003',
       'date': dateStr,
+      'customer_acc': 'CARD',
       'payment_mode': 'CARD',
+      'is_paid': 1,
       'grand_total': 300.0,
       'terminal_id': 'POS-02',
+      'agent': 'Cashier 2',
       'done_by': 'Cashier 2',
     });
     await db.insert('sales_invoices', {
       'entry_no': 'INV-004',
       'date': dateStr,
+      'customer_acc': 'CREDIT',
       'payment_mode': 'CREDIT',
+      'is_paid': 0,
       'grand_total': 200.0,
       'terminal_id': 'POS-02',
+      'agent': 'Cashier 2',
       'done_by': 'Cashier 2',
     });
 

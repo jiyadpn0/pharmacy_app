@@ -19,8 +19,11 @@ class DashboardScreen extends StatelessWidget {
     final c = AppColors.of(context);
     final app = Provider.of<AppProvider>(context, listen: false);
 
-    return Consumer<PharmacyProvider>(
-      builder: (context, pharmacy, child) {
+    return ListenableBuilder(
+      listenable: ServerConfigService.instance,
+      builder: (context, _) {
+        return Consumer<PharmacyProvider>(
+          builder: (context, pharmacy, child) {
         return Scaffold(
           backgroundColor: c.background,
           body: LayoutBuilder(
@@ -67,6 +70,8 @@ class DashboardScreen extends StatelessWidget {
         );
       },
     );
+  },
+);
   }
 
   Widget _buildHeader(BuildContext context, AppThemeColors c, bool isCompact) {

@@ -6,24 +6,29 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/app_provider.dart';
+import '../database/db_helper.dart';
 import '../services/server_config_service.dart';
 import '../services/supabase_sync_service.dart';
 import '../services/pure_cloud_service.dart';
+import '../services/product_history_cache.dart';
+import '../services/blocking_dependency_service.dart';
 
 import '../windows/window_spawner.dart';
 import '../utils/app_dialogs.dart';
+import '../utils/app_validators.dart';
 import '../utils/invoice_pdf_generator.dart';
 import '../utils/printer_service.dart';
 import '../utils/app_formatters.dart';
 import '../utils/tax_calculator.dart';
 import '../widgets/app_date_picker.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../widgets/erp_tooltip.dart';
 import '../widgets/fluent_nav_button.dart';
 import '../utils/search_debouncer.dart';
 import '../widgets/purchase/purchase_footer.dart';
 import '../utils/unsaved_handler.dart';
-import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/erp_grid_text_field.dart';
 
 class PurchaseReturnScreen extends StatefulWidget {
@@ -95,6 +100,8 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
   final bool _showEntryNoCol = false;
 
   String _entryNo = "";
+  String _entryTerminalId = "";
+  String _loadedEntryUpdatedAt = "";
   PurchaseReturnEntry? _originalLoadedReturn;
 
   final TextEditingController _supplierCtrl = TextEditingController();
@@ -756,7 +763,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
     final isShift = HardwareKeyboard.instance.isShiftPressed;
     final isCtrl = HardwareKeyboard.instance.isControlPressed;
 
-    if (key == LogicalKeyboardKey.f2 || (HardwareKeyboard.instance.isAltPressed && key == LogicalKeyboardKey.arrowDown)) {
+    if (HardwareKeyboard.instance.isAltPressed && key == LogicalKeyboardKey.arrowDown) {
       if (_focusedColIndex == 1) {
         _startProductSearch(_getGridCtrl(_focusedRowIndex, 1).text);
         return true;
@@ -769,12 +776,22 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
       _moveFocus(_items.length, 1);
       return true;
     }
-    if (key == LogicalKeyboardKey.f6 || key == LogicalKeyboardKey.f7 || key == LogicalKeyboardKey.f10 || key == LogicalKeyboardKey.f12) {
-      if (!_isDeleted) _saveReturn(isEdit: _isExistingEntry);
+    if (key == LogicalKeyboardKey.f6 || key == LogicalKeyboardKey.f7 || key == LogicalKeyboardKey.f10) {
+      if (_isExistingEntry) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("Save shortcut is for NEW entries only. Use Edit to update an existing return.")),
+        );
+      } else {
+        _saveReturn(isEdit: false);
+      }
+      return true;
+    }
+    if (key == LogicalKeyboardKey.f12) {
+      if (!_isDeleted) _exportToPdf();
       return true;
     }
     if (key == LogicalKeyboardKey.f2) {
-      _navigateEntry('next');
+      _resetPage();
       return true;
     }
     if (key == LogicalKeyboardKey.f3) {
@@ -1306,12 +1323,109 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
 
 
 
+  Future<void> _fetchExpiredStockForSupplier() async {
+    final String currentSupplier = _supplierCtrl.text.trim();
+    if (currentSupplier.isEmpty) {
+      AppDialogs.showFastDialog(
+        context: context,
+        title: "Supplier Required",
+        content: "Please select a Supplier/Wholesaler first before fetching expired stock.",
+      );
+      return;
+    }
+
+    final now = DateTime.now();
+    final db = await DbHelper.instance.database;
+    final List<Map<String, dynamic>> results = await db.rawQuery('''
+      SELECT b.product_id, p.name as product_name, b.batch_number, b.expiry_date, b.current_stock, b.purchase_rate, b.mrp, p.hsn_code, p.packing
+      FROM stock_batches b
+      JOIN product_master p ON b.product_id = p.id
+      WHERE b.current_stock > 0
+        AND (p.preferred_wholesale = ? COLLATE NOCASE OR b.supplier_name = ? COLLATE NOCASE)
+      ORDER BY b.expiry_date ASC
+    ''', [currentSupplier, currentSupplier]);
+
+    final expiredBatches = results.where((r) {
+      final expStr = r['expiry_date']?.toString() ?? '';
+      return AppValidators.isExpired(expStr, asOf: now) || AppValidators.isNearExpiry(expStr, thresholdDays: 30, asOf: now);
+    }).toList();
+
+    if (expiredBatches.isEmpty) {
+      if (mounted) {
+        AppDialogs.showFastDialog(
+          context: context,
+          title: "No Expired Stock",
+          content: "No expired or near-expiry batches found for wholesaler '$currentSupplier'.",
+        );
+      }
+      return;
+    }
+
+    setState(() {
+      for (var r in expiredBatches) {
+        final pName = r['product_name']?.toString() ?? 'Unknown Product';
+        final batch = r['batch_number']?.toString() ?? '';
+        final exp = r['expiry_date']?.toString() ?? '';
+        final stock = (r['current_stock'] as num?)?.toInt() ?? 0;
+        final pRate = (r['purchase_rate'] as num?)?.toDouble() ?? 0.0;
+        final mrp = (r['mrp'] as num?)?.toDouble() ?? 0.0;
+        final packin = (r['packing'] as num?)?.toInt() ?? 1;
+
+        final item = PurchaseReturnItem(
+          product: Product(
+            id: r['product_id'].toString(),
+            name: pName,
+            batch: batch,
+            expiry: exp,
+            packSize: packin,
+            mrp: mrp,
+            purchaseRate: pRate,
+            hsnCode: r['hsn_code']?.toString() ?? '',
+          ),
+        )
+          ..qty = stock ~/ (packin > 0 ? packin : 1)
+          ..looseQty = stock % (packin > 0 ? packin : 1)
+          ..pRate = pRate
+          ..mrp = mrp
+          ..packin = packin
+          ..reason = "EXPIRED STOCK RETURN";
+        _items.add(item);
+      }
+      _isDirty = true;
+    });
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text("FETCHED ${expiredBatches.length} EXPIRED BATCHES FOR $currentSupplier!"),
+          backgroundColor: Colors.orange.shade800,
+        ),
+      );
+    }
+  }
+
   void _saveReturn({bool isEdit = false}) async {
     if (_isSaving || _isLoading) return;
+    if (!isEdit && _isExistingEntry) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Save is for NEW entries only. Use Edit to modify an existing return.")),
+      );
+      return;
+    }
+    if (isEdit && !_isExistingEntry) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Open an existing Purchase Return before clicking Edit.")),
+      );
+      return;
+    }
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
     _isSaving = true;
     if (mounted) setState(() {});
 
     try {
+      DbHelper.setBillingActive(true);
       final p = Provider.of<PharmacyProvider>(context, listen: false);
 
       final supplierInput = _supplierCtrl.text.trim();
@@ -1329,6 +1443,16 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           content: "Please select a proper Wholesaler / Supplier from the dropdown list before saving.",
         );
         _supplierFocus.requestFocus();
+        return;
+      }
+
+      final validItems = _items.where((it) => it.product.name.trim().isNotEmpty && (it.qty > 0 || it.looseQty > 0 || it.fQty > 0)).toList();
+      if (validItems.isEmpty) {
+        AppDialogs.showFastDialog(
+          context: context,
+          title: "Cannot Save Empty Entry",
+          content: "Please add at least one valid returned item with quantity before saving.",
+        );
         return;
       }
 
@@ -1372,8 +1496,9 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
 
         int pack = it.packin > 0 ? it.packin : 1;
         int totalReturnLoose = (it.qty * pack) + it.looseQty + (it.fQty * pack);
-        int availableStockLoose = it.product.stock;
-        if (totalReturnLoose > availableStockLoose && !_isExistingEntry) {
+        int origQty = _getOriginalQtyForBatch(it.product);
+        int availableStockLoose = it.product.stock + (_isDeleted ? 0 : origQty);
+        if (totalReturnLoose > availableStockLoose) {
           errors.add("Row ${i + 1} (${it.product.name}): Return qty ($totalReturnLoose loose units) exceeds available stock ($availableStockLoose units)");
           _markRowError(i);
         }
@@ -1385,19 +1510,13 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         return;
       }
 
-      final validItems = _items.where((it) => it.product.name.trim().isNotEmpty && (it.qty > 0 || it.looseQty > 0)).toList();
-      if (validItems.isEmpty) {
-        AppDialogs.showFastDialog(context: context, title: "No Items", content: "Please enter at least one valid item to return.");
-        return;
-      }
-
       final double totalAmount = _grandTotalNotifier.value;
       if (totalAmount < 1.0) {
         AppDialogs.showFastDialog(context: context, title: "Invalid Total", content: "Grand total must be at least ₹1.00.");
         return;
       }
 
-      if (isEdit || _isExistingEntry) {
+      if (isEdit) {
         if (mounted) {
           _isSaving = false;
           if (mounted) setState(() {});
@@ -1406,15 +1525,20 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
             barrierDismissible: false,
             builder: (ctx) => AlertDialog(
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-              title: const Row(
+              title: Row(
                 children: [
-                  Icon(Icons.save_rounded, color: Colors.blue, size: 28),
-                  SizedBox(width: 10),
-                  Text("Update Purchase Return", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+                  Icon(Icons.save_rounded, color: _isDeleted ? Colors.deepOrange : Colors.blue, size: 28),
+                  const SizedBox(width: 10),
+                  Text(
+                    _isDeleted ? "Update & Restore Purchase Return" : "Update Purchase Return",
+                    style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
+                  ),
                 ],
               ),
               content: Text(
-                "Are you sure you want to update Return PRET-$_entryNo?\nAll modifications will be saved to your stock and supplier ledger.",
+                _isDeleted
+                    ? "Are you sure you want to modify & restore deleted Return #$_entryNo?\n(No PIN required. Status will become ACTIVE and stock/ledger will be updated.)"
+                    : "Are you sure you want to update Return $_entryNo?\nNet stock modifications will be saved to your inventory and supplier ledger.",
                 style: const TextStyle(fontSize: 14, height: 1.4),
               ),
               actions: [
@@ -1425,35 +1549,29 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                 ElevatedButton(
                   onPressed: () => Navigator.pop(ctx, true),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.blue.shade800,
+                    backgroundColor: _isDeleted ? Colors.deepOrange : Colors.blue.shade800,
                     foregroundColor: Colors.white,
                     padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
                   ),
-                  child: const Text("Update Return", style: TextStyle(fontWeight: FontWeight.bold)),
+                  child: Text(
+                    _isDeleted ? "Restore & Save" : "Update Return",
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
                 ),
               ],
             ),
           );
-          if (confirmed != true) return;
+          if (!mounted || confirmed != true) return;
           _isSaving = true;
           if (mounted) setState(() {});
         }
-      }
-
-      if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
-        if (!mounted) return;
-        AppDialogs.showFastDialog(
-          context: context,
-          title: "Pure Cloud Live Disconnected",
-          content: "Cannot save purchase return while disconnected from Supabase Cloud Server.\n\nPlease check your internet connection.",
-        );
-        return;
       }
 
       String targetEntryNo = isEdit ? _entryNo : "";
       if (!isEdit) {
         String requested = cleanEntryNo(_entryNo);
         try {
+          p.releaseEntryNo(requested);
           if (ServerConfigService.instance.isConnected) {
             final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
               'purchase_return_entries',
@@ -1465,7 +1583,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           }
           final bool taken = await p.isEntryTaken('purchase_return_entries', requested);
           if (taken || requested.isEmpty || requested == "AUTO") {
-            requested = await p.resolveGuaranteedNextEntryNo('purchase_return_entries', requested.isNotEmpty ? requested : "1", checkCloud: true);
+            requested = await p.resolveGuaranteedNextEntryNo('purchase_return_entries', requested.isNotEmpty ? requested : "1", checkCloud: false);
           }
         } catch (_) {}
 
@@ -1473,6 +1591,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         _entryNo = requested;
       }
 
+      if (!mounted) return;
       setState(() => _isLoading = true);
 
       final entry = PurchaseReturnEntry(
@@ -1482,7 +1601,9 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         originalPurchaseNo: _originalInvCtrl.text.trim(),
         doneBy: _doneByCtrl.text.trim().isEmpty ? "Admin" : _doneByCtrl.text.trim(),
         gstMode: _gstMode,
+        financialYear: p.selectedFinancialYear,
         items: validItems.map((it) => PurchaseItem(
+          id: it.product.id,
           productName: it.product.name, batch: it.product.batch, expiry: it.product.expiry,
           packin: it.packin, qty: it.qty, looseQty: it.looseQty, fQty: it.fQty,
           pRate: it.pRate, mrp: it.mrp,
@@ -1493,15 +1614,30 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         grandTotal: totalAmount,
       );
 
-      final assignedNo = await p.savePurchaseReturn(entry, isEdit: isEdit);
+      final res = await PharmacyConvergenceHelper.saveOrEditPurchaseReturn(
+        context,
+        p,
+        entry,
+        isEditMode: isEdit,
+        expectedUpdatedAt: _loadedEntryUpdatedAt,
+        editReason: _isDeleted ? 'Restored & Edited from Purchase Return' : 'Edited from Purchase Return',
+      );
+      final assignedNo = res['entry_no']?.toString() ?? targetEntryNo;
+      final restored = res['restored_from_deleted'] == true;
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(isEdit ? "Return $assignedNo Updated!" : "Return $assignedNo Saved!"),
+          content: Text(restored
+              ? "Deleted Return #$assignedNo Restored & Updated!"
+              : (isEdit ? "Return $assignedNo Updated!" : "Return $assignedNo Saved!")),
           backgroundColor: Colors.green.shade800,
         ));
         _isDirty = false;
         _resetPage();
+      }
+    } on BlockingEntriesException catch (blk) {
+      if (mounted) {
+        await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
       }
     } catch (e) {
       debugPrint("Error: $e");
@@ -1509,6 +1645,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         AppDialogs.showFastDialog(context: context, title: "Save Blocked", content: e.toString());
       }
     } finally {
+      DbHelper.setBillingActive(false);
       if (mounted) {
         setState(() {
           _isSaving = false;
@@ -1537,11 +1674,30 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
     _closeAllDropdowns();
     if (!mounted) return;
     final p = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!_isExistingEntry) {
+      PureCloudService.invalidateNavCache();
+      p.invalidateNavCache('purchase_return_entries');
+    }
     setState(() => _isLoading = true);
 
     try {
       String targetNo = searchNo ?? _entryNo;
-      final data = await p.navigateInvoice(targetNo, dir, isPurchaseReturn: true);
+      Map<String, dynamic>? data;
+      if (dir == 'find') {
+        data = await PureCloudService.instance.findDocument(
+          'purchase_return_entries',
+          targetNo,
+          fy: p.selectedFinancialYear,
+          includeDeleted: true,
+        );
+      }
+      data ??= await p.navigateInvoice(
+        targetNo, 
+        dir, 
+        isPurchaseReturn: true,
+        targetFinancialYear: p.selectedFinancialYear,
+        isExistingEntry: _isExistingEntry,
+      );
       
       if (data != null && mounted) {
         if (data['is_blank'] == true) {
@@ -1550,6 +1706,8 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           if (cleanNo.startsWith("PRET-")) cleanNo = cleanNo.substring(5);
           if (cleanNo.contains('_')) cleanNo = cleanNo.substring(cleanNo.indexOf('_') + 1);
           _entryNo = cleanNo;
+          _entryTerminalId = "";
+          _loadedEntryUpdatedAt = "";
           setState(() {});
         } else {
           String actualNo = data['entry_no']?.toString() ?? targetNo;
@@ -1565,17 +1723,19 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
               cleanNo = cleanNo.substring(cleanNo.indexOf('_') + 1);
             }
             _entryNo = cleanNo;
-            _date = DateTime.tryParse(data['date'].toString()) ?? DateTime.now();
-            _supplierCtrl.text = data['supplier_name']?.toString() ?? '';
-            _originalInvCtrl.text = data['original_purchase_no']?.toString() ?? '';
-            _doneByCtrl.text = data['done_by']?.toString() ?? '';
-            _gstMode = (data['gst_mode'] as num?)?.toInt() ?? 1;
+            _entryTerminalId = data?['terminal_id']?.toString() ?? '';
+            _loadedEntryUpdatedAt = data?['updated_at']?.toString() ?? data?['date']?.toString() ?? '';
+            _date = DateTime.tryParse(data?['date'].toString() ?? '') ?? DateTime.now();
+            _supplierCtrl.text = data?['supplier_name']?.toString() ?? '';
+            _originalInvCtrl.text = data?['original_purchase_no']?.toString() ?? '';
+            _doneByCtrl.text = data?['done_by']?.toString() ?? '';
+            _gstMode = (data?['gst_mode'] as num?)?.toInt() ?? 1;
 
             _items.clear();
             _clearGridMaps();
 
             for (var m in items) {
-              _items.add(PurchaseReturnItem(product: Product(id: '', name: m['product_name'] ?? '', batch: m['batch'] ?? ''))
+              _items.add(PurchaseReturnItem(product: Product(id: m['product_id']?.toString() ?? '', name: m['product_name'] ?? '', batch: m['batch'] ?? ''))
                 ..hsncode = m['hsn_code'] ?? ''
                 ..qty = m['qty'] ?? 0
                 ..looseQty = m['loose_qty'] ?? 0
@@ -1604,6 +1764,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
               doneBy: _doneByCtrl.text.trim().isEmpty ? "Admin" : _doneByCtrl.text.trim(),
               gstMode: _gstMode,
               items: _items.where((it) => it.product.name.trim().isNotEmpty).map((it) => PurchaseItem(
+                id: it.product.id,
                 productName: it.product.name,
                 batch: it.product.batch,
                 expiry: it.product.expiry,
@@ -1667,6 +1828,9 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         _isExistingEntry = false;
         _isDeleted = false;
         _isDirty = false; // Reset dirty flag
+        _entryTerminalId = "";
+        _loadedEntryUpdatedAt = "";
+        _originalLoadedReturn = null;
         _items.clear();
         _errorCells.clear();
         _entryNo = nextNo;
@@ -1741,27 +1905,11 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
               children: [
                 _buildTopToolbar(),
                 if (_isDeleted)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                    color: const Color(0xFF7F1D1D),
-                    child: Row(
-                      children: [
-                        const Icon(Icons.delete_forever_rounded, color: Colors.amberAccent, size: 20),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            "🗑️ DELETED ENTRY: Purchase Return Entry #$_entryNo is marked as DELETED and is Read-Only.",
-                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13, letterSpacing: 0.5),
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                          decoration: BoxDecoration(color: const Color(0xFF450A0A), borderRadius: BorderRadius.circular(4), border: Border.all(color: Colors.amberAccent)),
-                          child: const Text("READ-ONLY", style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-                        ),
-                      ],
-                    ),
+                  DeletedEntryStyle.deletedEntryBanner(
+                    label: 'Purchase Return',
+                    entryNo: _entryNo,
+                    terminalId: _entryTerminalId,
+                    onEditRestore: () => _saveReturn(isEdit: true),
                   ),
                 _buildHeader(),
                 Expanded(
@@ -1817,12 +1965,13 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
   }
 
   Widget _buildTopToolbar() {
-    final bool isPureCloud = ServerConfigService.instance.isPureCloud;
-    final bool isCloudConnected = ServerConfigService.instance.isConnected;
-    final bool isOfflineBlocked = isPureCloud && !isCloudConnected;
+    final bool isOfflineBlocked = ServerConfigService.instance.isOfflineModeSelected ||
+        !ServerConfigService.instance.isConnected;
 
     bool canSave = !isOfflineBlocked && !_isExistingEntry && !_isDeleted;
-    bool canEdit = !isOfflineBlocked && _isExistingEntry && !_isDeleted;
+    bool canEdit = !isOfflineBlocked && _isExistingEntry;
+    bool canDelete = !isOfflineBlocked && _isExistingEntry && !_isDeleted;
+    bool canPrint = !_isDeleted;
 
     return Container(
       height: 52,
@@ -1837,12 +1986,16 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
               mainAxisSize: MainAxisSize.min,
               children: [
                 const Text("PURCHASE RETURN ENTRY", style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Colors.black87)),
-                if (_isDeleted)
+                if (_isDeleted) ...[
+                  const SizedBox(width: 8),
+                  DeletedEntryStyle.deletedBadge(compact: false),
+                ],
+                if (isOfflineBlocked)
                   Container(
                     margin: const EdgeInsets.only(left: 8),
                     padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(color: const Color(0xFF7F1D1D), borderRadius: BorderRadius.circular(4)),
-                    child: const Text("DELETED", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
+                    decoration: BoxDecoration(color: Colors.orange.shade800, borderRadius: BorderRadius.circular(4)),
+                    child: const Text("OFFLINE (READ-ONLY)", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
                   ),
               ],
             ),
@@ -1852,11 +2005,56 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               _topActionBtn(Icons.add_box_rounded, "New (F2)", Colors.blue, onTap: _resetPage),
-              _topActionBtn(Icons.check_circle_rounded, "Save (F6)", canSave ? Colors.green : Colors.grey.shade400, onTap: canSave ? () => _saveReturn(isEdit: false) : null),
-              _topActionBtn(Icons.edit_document, "Edit", canEdit ? Colors.orange : Colors.grey.shade400, onTap: canEdit ? () => _saveReturn(isEdit: true) : null),
-              _topActionBtn(Icons.delete_forever_rounded, "Delete", canEdit ? const Color(0xFFD32F2F) : Colors.grey.shade400, onTap: canEdit ? _showDeleteConfirm : null),
+              _topActionBtn(
+                Icons.check_circle_rounded,
+                "Save (F6)",
+                canSave ? Colors.green : Colors.grey.shade400,
+                enabled: canSave,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canSave) {
+                    _saveReturn(isEdit: false);
+                  } else if (_isExistingEntry && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text("Save is for NEW entries only. Use Edit to modify an existing return.")),
+                    );
+                  }
+                },
+              ),
+              _topActionBtn(
+                Icons.edit_document,
+                _isDeleted ? "Edit & Restore (No PIN)" : "Edit",
+                canEdit ? (_isDeleted ? Colors.deepOrange : Colors.orange) : Colors.grey.shade400,
+                enabled: canEdit,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canEdit) {
+                    _saveReturn(isEdit: true);
+                  } else if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text("Open an existing Purchase Return to edit.")),
+                    );
+                  }
+                },
+              ),
+              _topActionBtn(
+                Icons.delete_forever_rounded,
+                "Delete",
+                canDelete ? const Color(0xFFD32F2F) : Colors.grey.shade400,
+                enabled: canDelete,
+                onTap: () async {
+                  if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                  if (canDelete) _showDeleteConfirm();
+                },
+              ),
               _topActionBtn(Icons.search_rounded, "Find (F3)", const Color(0xFF3F51B5), onTap: _showFindDialog),
-              _topActionBtn(Icons.print_rounded, "Print", Colors.blueGrey, onTap: _exportToPdf),
+              _topActionBtn(
+                Icons.print_rounded,
+                "Print",
+                canPrint ? Colors.blueGrey : Colors.grey.shade400,
+                enabled: canPrint,
+                onTap: canPrint ? _exportToPdf : null,
+              ),
               _topActionBtn(Icons.file_download_outlined, "Export", Colors.green.shade800, onTap: _exportToExcel),
             ],
           ),
@@ -1867,63 +2065,99 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
 
   void _showDeleteConfirm() async {
     if (!_isExistingEntry || _isDeleted) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
 
     final p = Provider.of<PharmacyProvider>(context, listen: false);
 
-    if (p.securityToggles['require_pin_delete_purchases'] == true) {
-      bool isUnlocked = await PinUnlockDialog.show(
-        context,
-        p,
-        title: "Confirm Deletion",
-        message: "Enter Master Password to permanently delete Purchase Return Entry #$_entryNo."
-      );
-      if (!mounted) return;
-      if (!isUnlocked) return;
-    }
-
-    if (!mounted) return;
+    final hasPerm = await PharmacyConvergenceHelper.verifyDeletePermission(
+      context,
+      p,
+      entryDate: _date,
+      fromAnalysisOrReport: false,
+      entryLabel: 'Purchase Return #$_entryNo',
+    );
+    if (!hasPerm || !mounted) return;
 
     final res = await AppDialogs.showConfirmDialog(
       context: context,
       title: "Delete Entry?",
-      content: "Are you sure you want to delete Purchase Return Entry #$_entryNo? Stock will be restored.",
+      content: "Are you sure you want to soft-delete Purchase Return #$_entryNo?\nOriginal items and totals remain visible with a deleted badge, and stock will be restored.",
       isDangerous: true,
     );
 
-    if (res == true) {
+    if (res == true && mounted) {
       try {
         setState(() => _isLoading = true);
-        if (PureCloudService.instance.isActive) {
-          await PureCloudService.instance.deleteDocument(
-            table: 'purchase_return_entries',
-            itemsTable: 'purchase_return_items',
-            foreignKey: 'entry_no',
-            entryNo: _entryNo,
+        DbHelper.setBillingActive(true);
+        await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+          context,
+          p,
+          table: 'purchase_return_entries',
+          entryNo: _entryNo,
+          expectedUpdatedAt: _loadedEntryUpdatedAt,
+          productNameHint: _items.isNotEmpty ? _items.first.product.name : '',
+        );
+        if (mounted) {
+          _isDirty = false;
+          _navigateEntry('find', searchNo: _entryNo);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Purchase Return #$_entryNo marked as DELETED"), backgroundColor: Colors.red),
           );
         }
-        await p.deletePurchaseReturn(_entryNo);
-        p.logAudit('DELETE_PURCHASE_RETURN', 'Purchase Return Entry $_entryNo deleted by ${_doneByCtrl.text.isNotEmpty ? _doneByCtrl.text : "Admin"}.', userId: _doneByCtrl.text.isNotEmpty ? _doneByCtrl.text : "Admin");
+      } on BlockingEntriesException catch (blk) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Purchase Return Entry Deleted"), backgroundColor: Colors.red),
-          );
-          _isDirty = false;
-          _isExistingEntry = false;
-          _resetPage();
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
         }
       } catch (e) {
         if (mounted) {
           AppDialogs.showFastDialog(context: context, title: "Delete Failed", content: e.toString());
         }
       } finally {
+        DbHelper.setBillingActive(false);
         if (mounted) setState(() => _isLoading = false);
       }
     }
   }
 
   void _showFindDialog() {
-    final TextEditingController findCtrl = TextEditingController();
-    final FocusNode findFocusNode = FocusNode();
+    final TextEditingController entryNoCtrl = TextEditingController();
+    final TextEditingController supplierCtrl = TextEditingController();
+    final TextEditingController origInvCtrl = TextEditingController();
+    final ValueNotifier<List<Map<String, dynamic>>> searchResults = ValueNotifier([]);
+    final ValueNotifier<bool> isSearching = ValueNotifier(false);
+    final SearchDebouncer findDebouncer = SearchDebouncer(milliseconds: 180);
+    int querySeq = 0;
+
+    void runQuery({bool immediate = false}) {
+      Future<void> execute() async {
+        final seq = ++querySeq;
+        isSearching.value = true;
+        try {
+          final results = await PharmacyConvergenceHelper.searchPurchaseReturnsIncludingDeleted(
+            entryNo: entryNoCtrl.text,
+            supplier: supplierCtrl.text,
+            origInvNo: origInvCtrl.text,
+          );
+          if (!mounted || seq != querySeq) return;
+          searchResults.value = results;
+        } finally {
+          if (mounted && seq == querySeq) {
+            isSearching.value = false;
+          }
+        }
+      }
+
+      if (immediate) {
+        findDebouncer.cancel();
+        execute();
+      } else {
+        findDebouncer.run(execute);
+      }
+    }
+
+    runQuery(immediate: true);
+
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1936,22 +2170,173 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           ],
         ),
         content: SizedBox(
-          width: 380,
+          width: 720,
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(
-                controller: findCtrl,
-                focusNode: findFocusNode,
-                autofocus: true,
-                keyboardType: TextInputType.text,
-                decoration: const InputDecoration(
-                  labelText: "Entry Number",
-                  hintText: "Enter Entry No (e.g. 1 or PRET-1)...",
-                  prefixIcon: Icon(Icons.search, color: Colors.blue),
-                  border: OutlineInputBorder(),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: entryNoCtrl,
+                      autofocus: true,
+                      decoration: const InputDecoration(
+                        labelText: "Entry No",
+                        prefixIcon: Icon(Icons.receipt_long, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                      onSubmitted: (v) {
+                        if (v.trim().isNotEmpty) Navigator.pop(ctx, v.trim());
+                      },
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: TextField(
+                      controller: supplierCtrl,
+                      decoration: const InputDecoration(
+                        labelText: "Wholesaler / Supplier",
+                        prefixIcon: Icon(Icons.local_shipping, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: TextField(
+                      controller: origInvCtrl,
+                      decoration: const InputDecoration(
+                        labelText: "Pur Inv No",
+                        prefixIcon: Icon(Icons.numbers, size: 18),
+                        isDense: true,
+                        border: OutlineInputBorder(),
+                      ),
+                      onChanged: (_) => runQuery(),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Container(
+                height: 240,
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.blue.shade800, width: 1.5),
+                  borderRadius: BorderRadius.circular(6),
                 ),
-                onSubmitted: (v) { Navigator.pop(ctx, v); },
+                child: Column(
+                  children: [
+                    Container(
+                      height: 30,
+                      color: Colors.blue.shade900,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: const Row(
+                        children: [
+                          SizedBox(width: 90, child: Text("Entry No", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 65, child: Text("PC", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 85, child: Text("Date", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          Expanded(flex: 3, child: Text("Wholesaler", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          Expanded(flex: 2, child: Text("Pur Inv", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                          SizedBox(width: 90, child: Text("Total", textAlign: TextAlign.right, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                        ],
+                      ),
+                    ),
+                    Expanded(
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: isSearching,
+                        builder: (ctx, loading, _) {
+                          if (loading) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+                          return ValueListenableBuilder<List<Map<String, dynamic>>>(
+                            valueListenable: searchResults,
+                            builder: (ctx, list, _) {
+                              if (list.isEmpty) {
+                                return const Center(child: Text("No matching purchase returns", style: TextStyle(color: Colors.grey)));
+                              }
+                              return ListView.builder(
+                                padding: EdgeInsets.zero,
+                                itemCount: list.length,
+                                itemBuilder: (ctx, i) {
+                                  final row = list[i];
+                                  final String rawEn = row['entry_no']?.toString() ?? '';
+                                  final String en = cleanEntryNo(rawEn);
+                                  final String pcId = row['terminal_id']?.toString() ?? '';
+                                  final bool isRowDeleted = (row['is_deleted'] == 1 || row['is_deleted'] == true || row['is_deleted'] == '1');
+                                  String dtStr = "";
+                                  try {
+                                    final dt = DateTime.tryParse(row['date']?.toString() ?? '');
+                                    if (dt != null) dtStr = DateFormat('dd/MM/yyyy').format(dt);
+                                  } catch (_) {}
+                                  final String sup = row['supplier_name']?.toString() ?? '';
+                                  final String purInv = row['original_purchase_no']?.toString() ?? '';
+                                  final double tot = (row['grand_total'] as num?)?.toDouble() ?? 0.0;
+
+                                  return InkWell(
+                                    onTap: () => Navigator.pop(ctx, rawEn),
+                                    child: DeletedEntryStyle.strikethroughRow(
+                                      isDeleted: isRowDeleted,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                        decoration: BoxDecoration(
+                                          color: isRowDeleted
+                                              ? Colors.transparent
+                                              : (i % 2 == 0 ? Colors.white : Colors.blue.shade50.withValues(alpha: 0.4)),
+                                          border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            SizedBox(
+                                              width: 90,
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Flexible(
+                                                    child: Text(
+                                                      en,
+                                                      overflow: TextOverflow.ellipsis,
+                                                      style: DeletedEntryStyle.textStyle(
+                                                        isDeleted: isRowDeleted,
+                                                        fontSize: 12,
+                                                        fontWeight: FontWeight.bold,
+                                                        color: Colors.blue,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  if (isRowDeleted) ...[
+                                                    const SizedBox(width: 2),
+                                                    DeletedEntryStyle.deletedBadge(),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                            SizedBox(
+                                              width: 65,
+                                              child: Align(
+                                                alignment: Alignment.centerLeft,
+                                                child: DeletedEntryStyle.terminalBadge(pcId, isDeleted: isRowDeleted),
+                                              ),
+                                            ),
+                                            SizedBox(width: 85, child: Text(dtStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600))),
+                                            Expanded(flex: 3, child: Text(sup, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.bold))),
+                                            Expanded(flex: 2, child: Text(purInv, overflow: TextOverflow.ellipsis, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600))),
+                                            SizedBox(width: 90, child: Text("₹${tot.toStringAsFixed(2)}", textAlign: TextAlign.right, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.bold))),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              );
+                            },
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -1963,20 +2348,28 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
               backgroundColor: const Color(0xFF3F51B5),
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
             ),
-            onPressed: () => Navigator.pop(ctx, findCtrl.text),
+            onPressed: () {
+              if (entryNoCtrl.text.trim().isNotEmpty) {
+                Navigator.pop(ctx, entryNoCtrl.text.trim());
+              } else {
+                runQuery(immediate: true);
+              }
+            },
             child: const Text("SEARCH", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
           ),
         ],
       ),
     ).then((val) {
+      findDebouncer.cancel();
       if (val != null && val.toString().trim().isNotEmpty) {
         _navigateEntry('find', searchNo: val.toString().trim());
       }
     });
   }
 
-  Widget _topActionBtn(IconData icon, String label, Color color, {VoidCallback? onTap}) {
+  Widget _topActionBtn(IconData icon, String label, Color color, {bool enabled = true, VoidCallback? onTap}) {
     bool isBusy = _isSaving || _isLoading;
+    bool dimmed = isBusy || !enabled;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12),
       child: InkWell(
@@ -1984,9 +2377,9 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, size: 28, color: isBusy ? Colors.grey : color),
+            Icon(icon, size: 28, color: dimmed ? Colors.grey.shade400 : color),
             const SizedBox(height: 2),
-            Text(label, style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: isBusy ? Colors.grey : Colors.black)),
+            Text(label, style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: dimmed ? Colors.grey.shade400 : Colors.black)),
           ],
         ),
       ),
@@ -2032,9 +2425,9 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                     padding: const EdgeInsets.symmetric(horizontal: 2),
                     alignment: Alignment.center,
                     decoration: BoxDecoration(
-                      color: Colors.white,
+                      color: _isDeleted ? DeletedEntryStyle.glowBg : Colors.white,
                       border: Border.all(
-                        color: _isNavigating ? Colors.blue.shade600 : Colors.grey.shade400,
+                        color: _isNavigating ? Colors.blue.shade600 : (_isDeleted ? DeletedEntryStyle.glowBorder : Colors.grey.shade400),
                         width: _isNavigating ? 1.5 : 1.0,
                       ),
                       borderRadius: BorderRadius.circular(3),
@@ -2049,11 +2442,15 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                             fit: BoxFit.scaleDown,
                             child: Text(
                               formatSaleDisplayNo(_entryNo),
-                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                              style: DeletedEntryStyle.textStyle(isDeleted: _isDeleted, fontSize: 12, fontWeight: FontWeight.bold, color: Colors.black87),
                               maxLines: 1,
                             ),
                           ),
                   ),
+                  if (_entryTerminalId.trim().isNotEmpty) ...[
+                    const SizedBox(width: 4),
+                    DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted, compact: true),
+                  ],
                   const SizedBox(width: 3),
                   FluentNavButton(
                     icon: Icons.chevron_right_rounded,
@@ -2070,9 +2467,10 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                 children: [
                   _headerColumn("Date", Builder(
                     builder: (btnCtx) => InkWell(
-                      onTap: _isDeleted ? null : () async {
+                      onTap: () async {
                         final picked = await showAppDatePicker(context: btnCtx, initialDate: _date, firstDate: DateTime(2000), lastDate: DateTime(2100));
                         if (picked != null) {
+                          _markDirty();
                           setState(() => _date = DateTime(picked.year, picked.month, picked.day, _date.hour, _date.minute));
                         }
                       },
@@ -2136,7 +2534,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                       _headerField(
                         _supplierCtrl,
                         _supplierFocus,
-                        width: 260,
+                        width: 220,
                         height: 28,
                         link: _supplierLayer,
                         hint: "",
@@ -2147,8 +2545,19 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                           Provider.of<AppProvider>(context, listen: false).openSupplierRegistration();
                         },
                         child: Padding(
-                          padding: const EdgeInsets.only(left: 4, right: 6),
+                          padding: const EdgeInsets.only(left: 4, right: 4),
                           child: Text("+", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.blue.shade800)),
+                        ),
+                      ),
+                      ElevatedButton.icon(
+                        onPressed: _fetchExpiredStockForSupplier,
+                        icon: const Icon(Icons.history_toggle_off, size: 12),
+                        label: const Text("Fetch Expired", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.orange.shade800,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 0),
+                          minimumSize: const Size(0, 28),
                         ),
                       ),
                     ],
@@ -2439,7 +2848,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
   Widget _buildGrid() => ListView.builder(
     controller: _verticalGridScrollCtrl,
     itemExtent: 30.0,
-    itemCount: _items.length + (_isDeleted ? 0 : 1),
+    itemCount: _items.length + 1,
     itemBuilder: (ctx, i) => RepaintBoundary(
       child: i < _items.length ? _buildRow(i) : _buildActiveRow(),
     ),
@@ -2453,34 +2862,40 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         bool isRowActive = focus?.row == row;
         Color rowBg = isRowActive ? const Color(0xFFF0F7FF) : (row % 2 == 0 ? Colors.white : const Color(0xFFF9FAFB));
 
-        return Container(
-          height: 30,
-          decoration: BoxDecoration(color: rowBg, border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5))),
-          child: Row(
-            children: [
-              _cell(row, 0, _isDeleted ? "" : "${row + 1}", _colWidths[0]!, align: TextAlign.center),
-              _cell(row, 1, _isDeleted ? "" : it.product.name.toUpperCase(), _colWidths[1]!, isInput: true, fontWeight: FontWeight.bold, onChanged: (v) { _saveUndoState(); it.product.name = v; _startProductSearch(v); }),
-              _cell(row, 2, _isDeleted ? "" : it.hsncode.toUpperCase(), _colWidths[2]!),
-              _cell(row, 3, _isDeleted ? "" : cleanBatch(it.product.batch).toUpperCase(), _colWidths[3]!, isInput: true, onChanged: (v) { _saveUndoState(); it.product.batch = v; _startBatchSearch(row, v); }),
-              _cell(row, 4, _isDeleted ? "" : it.product.expiry, _colWidths[4]!, align: TextAlign.center),
-              if (_showSupplierCol) _cell(row, 5, _isDeleted ? "" : it.supplier.toUpperCase(), _colWidths[5]!, isInput: true, onChanged: (v) { _saveUndoState(); it.supplier = v; }),
-              if (_showInvNoCol) _cell(row, 6, _isDeleted ? "" : it.supInvNo.toUpperCase(), _colWidths[6]!, isInput: true, onChanged: (v) { _saveUndoState(); it.supInvNo = v; }),
-              if (_showEntryNoCol) _cell(row, 7, _isDeleted ? "" : _entryNo, _colWidths[7]!, align: TextAlign.center),
-              _cell(row, 8, _isDeleted ? "" : it.packin.toString(), _colWidths[8]!, align: TextAlign.right),
-              _cell(row, 9, _isDeleted ? "" : it.qty.toString(), _colWidths[9]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.qty = int.tryParse(v) ?? 0; _calculateItem(row); }),
-              _cell(row, 10, _isDeleted ? "" : it.looseQty.toString(), _colWidths[10]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.looseQty = int.tryParse(v) ?? 0; _calculateItem(row); }),
-              _cell(row, 11, _isDeleted ? "" : it.fQty.toString(), _colWidths[11]!, isInput: true, align: TextAlign.right),
-              _cell(row, 12, _isDeleted ? "" : it.pRate.toStringAsFixed(2), _colWidths[12]!, align: TextAlign.right),
-              _cell(row, 13, _isDeleted ? "" : it.mrp.toStringAsFixed(2), _colWidths[13]!, align: TextAlign.right),
-              _cell(row, 14, _isDeleted ? "" : it.gross.toStringAsFixed(2), _colWidths[14]!, align: TextAlign.right),
-              _cell(row, 15, _isDeleted ? "" : it.discPercent.toStringAsFixed(2), _colWidths[15]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.discPercent = double.tryParse(v) ?? 0.0; _calculateItem(row); }),
-              _cell(row, 16, _isDeleted ? "" : it.net.toStringAsFixed(2), _colWidths[16]!, align: TextAlign.right),
-              _cell(row, 17, _isDeleted ? "" : it.gstAmt.toStringAsFixed(2), _colWidths[17]!, align: TextAlign.right),
-              _cell(row, 18, _isDeleted ? "" : (TaxCalculator.roundGstPercent(it.gstPercent) % 1 == 0 ? TaxCalculator.roundGstPercent(it.gstPercent).toInt().toString() : TaxCalculator.roundGstPercent(it.gstPercent).toStringAsFixed(1)), _colWidths[18]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.gstPercent = TaxCalculator.roundGstPercent(double.tryParse(v) ?? 0.0); _calculateItem(row); }),
-              _cell(row, 19, _isDeleted ? "" : it.total.toStringAsFixed(2), _colWidths[19]!, align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blue.shade900),
-              _cell(row, 20, _isDeleted ? "" : it.reason, _colWidths[20]!, isInput: true, onChanged: (v) { _saveUndoState(); it.reason = v; }),
-              Container(width: _colWidths[21]!, alignment: Alignment.center, child: IconButton(icon: const Icon(Icons.close, color: Colors.red, size: 16), padding: EdgeInsets.zero, onPressed: () => _deleteRow(row))),
-            ],
+        return DeletedEntryStyle.strikethroughRow(
+          isDeleted: _isDeleted,
+          child: Container(
+            height: 30,
+            decoration: BoxDecoration(
+              color: _isDeleted ? Colors.transparent : rowBg,
+              border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
+            ),
+            child: Row(
+              children: [
+                _cell(row, 0, "${row + 1}", _colWidths[0]!, align: TextAlign.center),
+                _cell(row, 1, it.product.name.toUpperCase(), _colWidths[1]!, isInput: true, fontWeight: FontWeight.bold, onChanged: (v) { _saveUndoState(); it.product.name = v; _startProductSearch(v); }),
+                _cell(row, 2, it.hsncode.toUpperCase(), _colWidths[2]!),
+                _cell(row, 3, cleanBatch(it.product.batch).toUpperCase(), _colWidths[3]!, isInput: true, onChanged: (v) { _saveUndoState(); it.product.batch = v; _startBatchSearch(row, v); }),
+                _cell(row, 4, it.product.expiry, _colWidths[4]!, align: TextAlign.center),
+                if (_showSupplierCol) _cell(row, 5, it.supplier.toUpperCase(), _colWidths[5]!, isInput: true, onChanged: (v) { _saveUndoState(); it.supplier = v; }),
+                if (_showInvNoCol) _cell(row, 6, it.supInvNo.toUpperCase(), _colWidths[6]!, isInput: true, onChanged: (v) { _saveUndoState(); it.supInvNo = v; }),
+                if (_showEntryNoCol) _cell(row, 7, _entryNo, _colWidths[7]!, align: TextAlign.center),
+                _cell(row, 8, it.packin.toString(), _colWidths[8]!, align: TextAlign.right),
+                _cell(row, 9, it.qty.toString(), _colWidths[9]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.qty = int.tryParse(v) ?? 0; _calculateItem(row); }),
+                _cell(row, 10, it.looseQty.toString(), _colWidths[10]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.looseQty = int.tryParse(v) ?? 0; _calculateItem(row); }),
+                _cell(row, 11, it.fQty.toString(), _colWidths[11]!, isInput: true, align: TextAlign.right),
+                _cell(row, 12, it.pRate.toStringAsFixed(2), _colWidths[12]!, align: TextAlign.right),
+                _cell(row, 13, it.mrp.toStringAsFixed(2), _colWidths[13]!, align: TextAlign.right),
+                _cell(row, 14, it.gross.toStringAsFixed(2), _colWidths[14]!, align: TextAlign.right),
+                _cell(row, 15, it.discPercent.toStringAsFixed(2), _colWidths[15]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.discPercent = double.tryParse(v) ?? 0.0; _calculateItem(row); }),
+                _cell(row, 16, it.net.toStringAsFixed(2), _colWidths[16]!, align: TextAlign.right),
+                _cell(row, 17, it.gstAmt.toStringAsFixed(2), _colWidths[17]!, align: TextAlign.right),
+                _cell(row, 18, (TaxCalculator.roundGstPercent(it.gstPercent) % 1 == 0 ? TaxCalculator.roundGstPercent(it.gstPercent).toInt().toString() : TaxCalculator.roundGstPercent(it.gstPercent).toStringAsFixed(1)), _colWidths[18]!, isInput: true, align: TextAlign.right, onChanged: (v) { _saveUndoState(); it.gstPercent = TaxCalculator.roundGstPercent(double.tryParse(v) ?? 0.0); _calculateItem(row); }),
+                _cell(row, 19, it.total.toStringAsFixed(2), _colWidths[19]!, align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blue.shade900),
+                _cell(row, 20, it.reason, _colWidths[20]!, isInput: true, onChanged: (v) { _saveUndoState(); it.reason = v; }),
+                Container(width: _colWidths[21]!, alignment: Alignment.center, child: IconButton(icon: const Icon(Icons.close, color: Colors.red, size: 16), padding: EdgeInsets.zero, onPressed: () { _markDirty(); _deleteRow(row); })),
+              ],
+            ),
           ),
         );
       },
@@ -2643,8 +3058,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           ctrl.text = val;
         }
 
-        const bool isEntryLocked = false;
-        bool isActuallyInput = isInput && !_isDeleted && !isEntryLocked;
+        bool isActuallyInput = isInput;
         bool renderAsTextField = isActuallyInput;
 
         final provider = Provider.of<PharmacyProvider>(context, listen: false);
@@ -2772,13 +3186,21 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
                   }
                 },
                 textCapitalization: (col == 4 || col == 5 || col == 10) ? TextCapitalization.none : TextCapitalization.characters,
-                style: TextStyle(fontSize: 12, fontWeight: fontWeight ?? FontWeight.bold, color: ruleStyle?.text ?? color ?? Colors.black),
+                style: _isDeleted
+                    ? DeletedEntryStyle.textStyle(isDeleted: true, fontSize: 12, fontWeight: fontWeight ?? FontWeight.bold)
+                    : TextStyle(fontSize: 12, fontWeight: fontWeight ?? FontWeight.bold, color: ruleStyle?.text ?? color ?? Colors.black),
                 decoration: InputDecoration(isDense: true, border: InputBorder.none, contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8), hintText: hint, hintStyle: const TextStyle(fontSize: 10, color: Colors.grey)),
               )
             : Container(
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 alignment: align == TextAlign.center ? Alignment.center : (align == TextAlign.right ? Alignment.centerRight : Alignment.centerLeft),
-                child: Text(val.toUpperCase(), style: TextStyle(fontSize: 12, color: ruleStyle?.text ?? color ?? Colors.black, fontWeight: fontWeight ?? FontWeight.normal), overflow: TextOverflow.ellipsis),
+                child: Text(
+                  val.toUpperCase(),
+                  style: _isDeleted
+                      ? DeletedEntryStyle.textStyle(isDeleted: true, fontSize: 12, fontWeight: fontWeight ?? FontWeight.normal)
+                      : TextStyle(fontSize: 12, color: ruleStyle?.text ?? color ?? Colors.black, fontWeight: fontWeight ?? FontWeight.normal),
+                  overflow: TextOverflow.ellipsis,
+                ),
               );
 
         Widget content = Container(
@@ -3023,7 +3445,8 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
   String _fmt(double v) => v.toStringAsFixed(2);
 
   void _updateHistory(String productName) {
-    if (productName.trim().isEmpty) {
+    final cleanName = productName.trim();
+    if (cleanName.isEmpty) {
       if (_historyProductName.isNotEmpty || _productHistory.isNotEmpty || _salesHistory.isNotEmpty) {
         setState(() {
           _productHistory = [];
@@ -3033,15 +3456,33 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
       }
       return;
     }
+
+    final cachedPur = ProductHistoryCache.instance.getPurchaseHistory(cleanName);
+    final cachedSale = ProductHistoryCache.instance.getSalesHistory(cleanName);
+    if (cachedPur != null && cachedSale != null) {
+      if (mounted) {
+        setState(() {
+          _productHistory = cachedPur;
+          _salesHistory = cachedSale;
+          _historyProductName = cleanName;
+        });
+      }
+      return;
+    }
+
     _historyDebouncer.run(() async {
       final p = Provider.of<PharmacyProvider>(context, listen: false);
-      final purHistory = await p.getProductPurchaseHistory(productName);
-      final saleHistory = await p.getProductSaleHistory(productName);
+      final purHistory = cachedPur ?? await p.getProductPurchaseHistory(cleanName);
+      final saleHistory = cachedSale ?? await p.getProductSaleHistory(cleanName);
+
+      ProductHistoryCache.instance.putPurchaseHistory(cleanName, purHistory);
+      ProductHistoryCache.instance.putSalesHistory(cleanName, saleHistory);
+
       if (mounted) {
         setState(() {
           _productHistory = purHistory;
           _salesHistory = saleHistory;
-          _historyProductName = productName;
+          _historyProductName = cleanName;
         });
       }
     });
@@ -3154,7 +3595,10 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
             Row(children: [
               const Text("GRAND TOTAL:", style: TextStyle(fontSize: 14, fontWeight: FontWeight.w900, color: Colors.blue)),
               const Spacer(),
-              Text("₹ ${_fmt(total)}", style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Colors.blue)),
+              Text(
+                "₹ ${_fmt(total)}",
+                style: DeletedEntryStyle.textStyle(isDeleted: _isDeleted, fontSize: 18, fontWeight: FontWeight.w900, color: Colors.blue),
+              ),
             ]),
           ]),
         );
@@ -3193,9 +3637,34 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
     return name;
   }
 
-  void _openHistoryWindow(String productName, bool isSales) {
+  String _getActiveProductId() {
+    final p = Provider.of<PharmacyProvider>(context, listen: false);
+    if (_searchList.value.isNotEmpty) {
+      final idx = _searchIdx.value.clamp(0, _searchList.value.length - 1);
+      return _searchList.value[idx].id;
+    }
+    int row = _focusedRowIndex;
+    if (row >= 0 && row < _items.length && _items[row].product.id.trim().isNotEmpty) {
+      return _items[row].product.id.trim();
+    }
+    final name = _getActiveProductName().trim();
+    if (name.isNotEmpty) {
+      final matches = p.searchProducts(name, includeGenerics: false);
+      if (matches.isNotEmpty) return matches.first.id;
+    }
+    return "";
+  }
+
+  void _openHistoryWindow(String productName, bool isSales, {String? productId}) {
     if (productName.trim().isEmpty) return;
-    spawnOSWindow(isSales ? "sales_history" : "purchase_history", productName.trim());
+    final resolvedId = (productId != null && productId.trim().isNotEmpty)
+        ? productId.trim()
+        : _getActiveProductId();
+    spawnOSWindow(
+      isSales ? "sales_history" : "purchase_history",
+      productName.trim(),
+      productId: resolvedId.isNotEmpty ? resolvedId : null,
+    );
   }
 
   Widget _buildFooter() {

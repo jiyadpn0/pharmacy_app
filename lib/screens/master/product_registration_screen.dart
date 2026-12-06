@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../providers/app_provider.dart';
 import '../../widgets/pin_unlock_dialog.dart';
 import '../../widgets/app_strict_autocomplete.dart';
@@ -359,6 +360,11 @@ class _ProductRegistrationScreenState extends State<ProductRegistrationScreen> {
       return;
     }
 
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_product_master')) {
+      return;
+    }
+    if (!mounted) return;
+
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
 
     if (provider.securityToggles['require_pin_edit_master'] == true) {
@@ -554,6 +560,11 @@ class _ProductRegistrationScreenState extends State<ProductRegistrationScreen> {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: Colors.green, content: Text("Product Registered!")));
     }
     provider.trackProductModified(p);
+    PharmacyConvergenceHelper.notifyBulkImportCompleted(
+      provider,
+      categories: {'products'},
+      triggerCloudPush: false,
+    );
 
     if (widget.isCompact || widget.initialName != null) {
       if (!mounted) return;
@@ -1412,10 +1423,57 @@ class _ProductRegistrationScreenState extends State<ProductRegistrationScreen> {
             }
           }),
           const SizedBox(width: 8),
-          _toolbarButton(Icons.delete_outline, "DELETE", Colors.red, onTap: () {
-            if (_editingProduct != null) {
-              provider.deleteProduct(_editingProduct!.id);
+          _toolbarButton(Icons.delete_outline, "DELETE", Colors.red, onTap: () async {
+            final prod = _editingProduct;
+            if (prod == null) return;
+            if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+              context,
+              opKey: 'delete_product_${prod.id}',
+            )) {
+              return;
+            }
+            if (!mounted) return;
+            final isUnlocked = await PinUnlockDialog.show(
+              context,
+              provider,
+              title: "Master Password Required",
+              message: "Enter Master PIN to delete '${prod.name}'.",
+            );
+            if (!isUnlocked || !mounted) return;
+            final confirm = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: const Text("Confirm Delete Product"),
+                content: Text("Are you sure you want to deactivate/delete '${prod.name}'?"),
+                actions: [
+                  TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("CANCEL")),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text("DELETE"),
+                  ),
+                ],
+              ),
+            );
+            if (confirm != true || !mounted) return;
+            try {
+              await PharmacyConvergenceHelper.deleteProductOnlineFirst(context, provider, prod.id);
+              if (!mounted) return;
               _clear();
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text("Product '${prod.name}' deactivated and synced."),
+                  backgroundColor: Colors.green,
+                ),
+              );
+            } catch (e) {
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(e.toString()),
+                  backgroundColor: Colors.red.shade700,
+                ),
+              );
             }
           }),
           if (!isCompact) ...[

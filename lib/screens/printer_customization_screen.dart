@@ -276,10 +276,17 @@ class _PrinterCustomizationScreenState extends State<PrinterCustomizationScreen>
 
       final bytes = await ThermalReceiptGenerator.buildThermalReceipt(sampleInvoice, company);
       if (targetPrinter != null) {
-        await Printing.directPrintPdf(
-          printer: targetPrinter,
+        final tp = targetPrinter;
+        await Future(() => Printing.directPrintPdf(
+          printer: tp,
           onLayout: (_) async => bytes,
           name: 'Test_Receipt',
+        )).timeout(
+          const Duration(seconds: 4),
+          onTimeout: () {
+            debugPrint("Test print directPrintPdf timed out after 4s");
+            return false;
+          },
         );
       } else {
         await Printing.layoutPdf(

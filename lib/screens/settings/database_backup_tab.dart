@@ -7,11 +7,14 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../database/db_helper.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../services/backup_service.dart';
 import '../../services/database_maintenance_service.dart';
+import '../../services/server_config_service.dart';
 import '../../services/update_checker_service.dart';
 import '../../utils/app_dialogs.dart';
 import '../../utils/theme_constants.dart';
+import '../../widgets/pin_unlock_dialog.dart';
 
 class DatabaseBackupTab extends StatefulWidget {
   final Function(String, {bool isError}) showSnackBar;
@@ -92,6 +95,21 @@ class _DatabaseBackupTabState extends State<DatabaseBackupTab> {
   }
 
   Future<void> _runAutoHealing(PharmacyProvider provider) async {
+    if (ServerConfigService.instance.isServerModeEnabled) {
+      if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'auto_healing')) {
+        return;
+      }
+      if (!mounted) return;
+    }
+
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to run Database Auto-Healing and stock reconciliation.",
+    );
+    if (!isUnlocked || !mounted) return;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -159,7 +177,12 @@ class _DatabaseBackupTabState extends State<DatabaseBackupTab> {
         vacuumAndReindex: true,
       );
 
-      await provider.loadFromDatabase();
+      if (mounted && ServerConfigService.instance.isServerModeEnabled) {
+        await PharmacyConvergenceHelper.reconcileBranchStockOnlineFirst(context, provider);
+      } else {
+        await provider.loadFromDatabase();
+      }
+      PharmacyConvergenceHelper.invalidateCachesAfterRestore(provider);
       await _fetchHealthReport();
       final freshAudit = await DatabaseMaintenanceService.instance.runPreFlightAudit();
 
@@ -1229,15 +1252,27 @@ class _DatabaseBackupTabState extends State<DatabaseBackupTab> {
     }
   }
 
-  void _confirmAndRestore(PharmacyProvider provider, File file) {
+  Future<void> _confirmAndRestore(PharmacyProvider provider, File file) async {
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to restore a database backup snapshot.",
+    );
+    if (!isUnlocked || !mounted) return;
+
+    final bool serverEnabled = ServerConfigService.instance.isServerModeEnabled;
     showDialog(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text("Confirm Database Restore"),
-        content: const Text(
-          "WARNING: Restoring a backup will OVERWRITE all current database records! "
-          "The app will restart after restore completes.\n\nAre you sure you want to proceed?",
-          style: TextStyle(color: Colors.red, fontWeight: FontWeight.bold),
+        content: Text(
+          serverEnabled
+              ? "WARNING: Restoring a backup will OVERWRITE all local SQLite records on this PC! "
+                "Cloud data on Supabase will NOT be overwritten automatically and may re-sync unless pushed.\n\nAre you sure you want to proceed?"
+              : "WARNING: Restoring a backup will OVERWRITE all current database records! "
+                "The app will restart after restore completes.\n\nAre you sure you want to proceed?",
+          style: const TextStyle(color: Colors.red, fontWeight: FontWeight.bold),
         ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")),
@@ -1260,6 +1295,7 @@ class _DatabaseBackupTabState extends State<DatabaseBackupTab> {
               if (isSuccess) {
                 widget.showSnackBar("Database restored successfully! Restarting data layers...");
                 await provider.loadFromDatabase();
+                PharmacyConvergenceHelper.invalidateCachesAfterRestore(provider);
               } else {
                 widget.showErrorDialog("Restore Failed", errMsg);
               }
@@ -1345,7 +1381,23 @@ class _DatabaseBackupTabState extends State<DatabaseBackupTab> {
     );
   }
 
-  void _runBatchConsolidation(PharmacyProvider provider) async {
+  Future<void> _runBatchConsolidation(PharmacyProvider provider) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'batch_consolidation_ui',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to consolidate and clean duplicate stock batches.",
+    );
+    if (!isUnlocked || !mounted) return;
+
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -1353,7 +1405,10 @@ class _DatabaseBackupTabState extends State<DatabaseBackupTab> {
     );
 
     try {
-      final resultMsg = await provider.auditAndConsolidateStockBatches();
+      final resultMsg = await PharmacyConvergenceHelper.consolidateStockBatchesOnlineFirst(
+        context,
+        provider,
+      );
       if (!mounted) return;
       Navigator.pop(context);
 

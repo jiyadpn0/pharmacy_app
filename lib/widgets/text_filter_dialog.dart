@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../utils/theme_constants.dart';
 
 class TextFilterDialog extends StatefulWidget {
   final String columnName;
@@ -17,11 +18,19 @@ class TextFilterDialog extends StatefulWidget {
 class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerProviderStateMixin {
   late TabController _tabController;
   String _selectedCondition = "Begins With";
+  String _customOp1 = "Contains";
+  String _customOp2 = "Does Not Contain";
+  bool _customMatchAll = true;
   final TextEditingController _textCtrl = TextEditingController();
+  final TextEditingController _customText2Ctrl = TextEditingController();
   final List<String> _textConditions = [
     "Equals", "Does Not Equal", "Contains", "Does Not Contain",
     "Begins With", "Ends With", "Is like", "Is not like",
     "Is Blank", "Is Not Blank", "Custom Filter"
+  ];
+  final List<String> _customClauseOps = [
+    "Equals", "Does Not Equal", "Contains", "Does Not Contain",
+    "Begins With", "Ends With", "Is Blank", "Is Not Blank"
   ];
   final TextEditingController _searchCtrl = TextEditingController();
   List<String> _displayValues = [];
@@ -40,6 +49,7 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
   void dispose() {
     _tabController.dispose();
     _textCtrl.dispose();
+    _customText2Ctrl.dispose();
     _searchCtrl.dispose();
     super.dispose();
   }
@@ -58,28 +68,44 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final size = MediaQuery.of(context).size;
+    final double dialogWidth = 260.0.clamp(180.0, (size.width - 24).clamp(180.0, 320.0));
+    final double dialogHeight = 320.0.clamp(220.0, (size.height - 24).clamp(220.0, 420.0));
+
     return Container(
-      width: 140,
-      height: 225,
+      width: dialogWidth,
+      height: dialogHeight,
       decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(4),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: c.border),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: c.isDark ? 0.35 : 0.14),
+            blurRadius: 10,
+            offset: const Offset(0, 4),
+          ),
+        ],
       ),
-      child: Column(
-        children: [
+      child: Material(
+        color: c.cardBg,
+        borderRadius: BorderRadius.circular(5),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          children: [
           Container(
-            height: 35,
-            color: Colors.grey.shade200,
+            height: 36,
+            color: c.headerBg,
             child: TabBar(
               controller: _tabController,
-              labelColor: Colors.blue,
-              unselectedLabelColor: Colors.grey,
-              indicatorColor: Colors.blue,
-              labelStyle: const TextStyle(fontSize: 9, fontWeight: FontWeight.bold),
+              labelColor: Colors.blueAccent,
+              unselectedLabelColor: c.secondaryText,
+              indicatorColor: Colors.blueAccent,
+              labelStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
               labelPadding: EdgeInsets.zero,
               tabs: const [
-                Tab(text: "Vals"),
-                Tab(text: "Txt"),
+                Tab(text: "Values"),
+                Tab(text: "Text Filter"),
               ],
             ),
           ),
@@ -87,33 +113,50 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
             child: TabBarView(
               controller: _tabController,
               children: [
-                _buildValuesTab(),
-                _buildTextFiltersTab(),
+                _buildValuesTab(c),
+                _buildTextFiltersTab(c),
               ],
             ),
           ),
           Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-            decoration: BoxDecoration(border: Border(top: BorderSide(color: Colors.grey.shade300))),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: c.headerBg,
+              border: Border(top: BorderSide(color: c.border)),
+              borderRadius: const BorderRadius.vertical(bottom: Radius.circular(6)),
+            ),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 SizedBox(
-                  height: 22,
+                  height: 26,
                   child: OutlinedButton(
                     onPressed: () => Navigator.pop(context, {'condition': 'Clear'}),
-                    style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 4)),
-                    child: const Text("Clear", style: TextStyle(color: Colors.grey, fontSize: 9)),
+                    style: OutlinedButton.styleFrom(
+                      side: BorderSide(color: c.border),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    child: Text("Clear", style: TextStyle(color: c.secondaryText, fontSize: 11)),
                   ),
                 ),
                 SizedBox(
-                  height: 22,
+                  height: 26,
                   child: ElevatedButton(
                     onPressed: () {
                       if (_tabController.index == 0) {
                         Navigator.pop(context, {
                           'type': 'checklist',
                           'values': _selectedValues.toList(),
+                        });
+                      } else if (_selectedCondition == "Custom Filter") {
+                        Navigator.pop(context, {
+                          'type': 'text_custom',
+                          'condition': 'Custom Filter',
+                          'logicalOperator': _customMatchAll ? 'AND' : 'OR',
+                          'clauses': [
+                            {'condition': _customOp1, 'value': _textCtrl.text},
+                            {'condition': _customOp2, 'value': _customText2Ctrl.text},
+                          ],
                         });
                       } else {
                         Navigator.pop(context, {
@@ -124,38 +167,41 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
                       }
                     },
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.grey.shade200,
-                      foregroundColor: Colors.black,
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      backgroundColor: Colors.blue.shade700,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
                     ),
-                    child: const Text("OK", style: TextStyle(fontSize: 9)),
+                    child: const Text("OK", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                   ),
                 ),
               ],
             ),
           )
-        ],
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildValuesTab() {
+  Widget _buildValuesTab(AppThemeColors c) {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(4.0),
+          padding: const EdgeInsets.all(6.0),
           child: SizedBox(
-            height: 24,
+            height: 28,
             child: TextField(
               controller: _searchCtrl,
               onChanged: _filterChecklist,
-              style: const TextStyle(fontSize: 10),
-              decoration: const InputDecoration(
+              style: TextStyle(fontSize: 11, color: c.primaryText),
+              decoration: InputDecoration(
                 hintText: "Search...",
-                hintStyle: TextStyle(fontSize: 10),
-                suffixIcon: Icon(Icons.search, size: 12),
-                border: OutlineInputBorder(),
-                contentPadding: EdgeInsets.only(left: 4, bottom: 12),
+                hintStyle: TextStyle(fontSize: 11, color: c.secondaryText),
+                suffixIcon: Icon(Icons.search, size: 14, color: c.secondaryText),
+                filled: true,
+                fillColor: c.inputBg,
+                border: const OutlineInputBorder(),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
               ),
             ),
           ),
@@ -166,7 +212,7 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
             children: [
               CheckboxListTile(
                 value: _isAllSelected,
-                title: const Text("(All)", style: TextStyle(fontSize: 10)),
+                title: Text("(All)", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: c.primaryText)),
                 controlAffinity: ListTileControlAffinity.leading,
                 dense: true,
                 visualDensity: const VisualDensity(horizontal: -4, vertical: -4),
@@ -184,7 +230,7 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
               ..._displayValues.map((value) {
                 return CheckboxListTile(
                   value: _selectedValues.contains(value),
-                  title: Text(value, style: const TextStyle(fontSize: 10)),
+                  title: Text(value, style: TextStyle(fontSize: 11, color: c.primaryText)),
                   controlAffinity: ListTileControlAffinity.leading,
                   dense: true,
                   visualDensity: const VisualDensity(horizontal: -4, vertical: -4),
@@ -207,45 +253,109 @@ class _TextFilterDialogState extends State<TextFilterDialog> with SingleTickerPr
     );
   }
 
-  Widget _buildTextFiltersTab() {
-    return Padding(
-      padding: const EdgeInsets.all(8.0),
+  Widget _buildTextFiltersTab(AppThemeColors c) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(10.0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade400)),
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(
+              color: c.inputBg,
+              borderRadius: BorderRadius.circular(4),
+              border: Border.all(color: c.border),
+            ),
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String>(
                 value: _selectedCondition,
                 isExpanded: true,
-                icon: const Icon(Icons.arrow_drop_down, size: 16),
-                style: const TextStyle(fontSize: 10, color: Colors.black87),
+                dropdownColor: c.surface,
+                icon: Icon(Icons.arrow_drop_down, size: 18, color: c.secondaryText),
+                style: TextStyle(fontSize: 11, color: c.primaryText),
                 items: _textConditions.map((String value) {
-                  return DropdownMenuItem<String>(value: value, child: Text(value));
+                  return DropdownMenuItem<String>(value: value, child: Text(value, overflow: TextOverflow.ellipsis));
                 }).toList(),
                 onChanged: (newValue) => setState(() => _selectedCondition = newValue!),
               ),
             ),
           ),
-          const SizedBox(height: 12),
-          if (!["Is Blank", "Is Not Blank"].contains(_selectedCondition))
-            SizedBox(
-              height: 24,
-              child: TextField(
-                controller: _textCtrl,
-                style: const TextStyle(fontSize: 10),
-                decoration: const InputDecoration(
-                    hintText: "Value...",
-                    hintStyle: TextStyle(fontSize: 10),
-                    border: OutlineInputBorder(),
-                    contentPadding: EdgeInsets.symmetric(horizontal: 4, vertical: 8)
+          const SizedBox(height: 10),
+          if (_selectedCondition == "Custom Filter") ...[
+            _buildClauseDropdown(c, _customOp1, (v) => setState(() => _customOp1 = v)),
+            const SizedBox(height: 6),
+            if (!["Is Blank", "Is Not Blank"].contains(_customOp1))
+              _buildFilterInput(c, _textCtrl, "First value..."),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                ChoiceChip(
+                  label: const Text("AND", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                  selected: _customMatchAll,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) => setState(() => _customMatchAll = true),
                 ),
-              ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: const Text("OR", style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold)),
+                  selected: !_customMatchAll,
+                  visualDensity: VisualDensity.compact,
+                  onSelected: (_) => setState(() => _customMatchAll = false),
+                ),
+              ],
             ),
+            const SizedBox(height: 8),
+            _buildClauseDropdown(c, _customOp2, (v) => setState(() => _customOp2 = v)),
+            const SizedBox(height: 6),
+            if (!["Is Blank", "Is Not Blank"].contains(_customOp2))
+              _buildFilterInput(c, _customText2Ctrl, "Second value..."),
+          ] else if (!["Is Blank", "Is Not Blank"].contains(_selectedCondition))
+            _buildFilterInput(c, _textCtrl, "Value..."),
         ],
+      ),
+    );
+  }
+
+  Widget _buildClauseDropdown(AppThemeColors c, String current, ValueChanged<String> onChanged) {
+    return Container(
+      height: 30,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: c.inputBg,
+        borderRadius: BorderRadius.circular(4),
+        border: Border.all(color: c.border),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          value: current,
+          isExpanded: true,
+          dropdownColor: c.surface,
+          icon: Icon(Icons.arrow_drop_down, size: 16, color: c.secondaryText),
+          style: TextStyle(fontSize: 11, color: c.primaryText),
+          items: _customClauseOps.map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+          onChanged: (v) {
+            if (v != null) onChanged(v);
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFilterInput(AppThemeColors c, TextEditingController ctrl, String hint) {
+    return SizedBox(
+      height: 30,
+      child: TextField(
+        controller: ctrl,
+        style: TextStyle(fontSize: 11, color: c.primaryText),
+        decoration: InputDecoration(
+          hintText: hint,
+          hintStyle: TextStyle(fontSize: 11, color: c.secondaryText),
+          filled: true,
+          fillColor: c.inputBg,
+          border: const OutlineInputBorder(),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        ),
       ),
     );
   }

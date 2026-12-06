@@ -5,6 +5,7 @@ import 'package:desktop_multi_window/desktop_multi_window.dart';
 import '../utils/app_formatters.dart';
 import '../utils/theme_constants.dart';
 import '../database/db_helper.dart';
+import 'deleted_entry_style.dart';
 
 class HistoryWindowContent extends StatefulWidget {
   final String productName;
@@ -23,22 +24,23 @@ class HistoryWindowContent extends StatefulWidget {
     final cleanName = productName.trim();
     final cleanId = productId?.trim() ?? '';
     final List<dynamic> whereArgs = [cleanName, cleanName];
-    String whereClause =
-        "WHERE (p.name = ? COLLATE NOCASE OR TRIM(i.product_name) = ? COLLATE NOCASE)";
+    String productCondition =
+        "(p.name = ? COLLATE NOCASE OR TRIM(i.product_name) = ? COLLATE NOCASE)";
 
     if (cleanId.isNotEmpty) {
-      whereClause += " OR (p.id = ? OR i.product_id = ?)";
+      productCondition = "($productCondition OR (p.id = ? OR i.product_id = ?))";
       whereArgs.add(cleanId);
       whereArgs.add(cleanId);
     }
 
     return await db.rawQuery('''
-      SELECT i.invoice_no as entry_no, e.date, i.batch_number as batch, i.expiry_date as expiry, 
+      SELECT i.invoice_no as entry_no, IFNULL(e.terminal_id, '') as terminal_id,
+             e.date, i.batch_number as batch, i.expiry_date as expiry, 
              i.qty, 0 as f_qty, i.mrp, i.s_rate, i.supplier_name, e.doctor, e.patient, i.disc_percent
       FROM sales_items i
       JOIN sales_invoices e ON i.invoice_no = e.entry_no
       LEFT JOIN product_master p ON i.product_id = p.id
-      $whereClause
+      WHERE $productCondition
         AND IFNULL(e.is_deleted, 0) = 0
       ORDER BY e.date DESC, CAST(SUBSTR(SUBSTR(e.entry_no, INSTR(e.entry_no, '_') + 1), INSTR(SUBSTR(e.entry_no, INSTR(e.entry_no, '_') + 1), '-') + 1) AS INTEGER) DESC
       LIMIT 50
@@ -50,17 +52,18 @@ class HistoryWindowContent extends StatefulWidget {
     final cleanName = productName.trim();
     final cleanId = productId?.trim() ?? '';
     final List<dynamic> whereArgs = [cleanName, cleanName];
-    String whereClause =
-        "WHERE (p.name = ? COLLATE NOCASE OR TRIM(i.product_name) = ? COLLATE NOCASE)";
+    String productCondition =
+        "(p.name = ? COLLATE NOCASE OR TRIM(i.product_name) = ? COLLATE NOCASE)";
 
     if (cleanId.isNotEmpty) {
-      whereClause += " OR (p.id = ? OR i.product_id = ?)";
+      productCondition = "($productCondition OR (p.id = ? OR i.product_id = ?))";
       whereArgs.add(cleanId);
       whereArgs.add(cleanId);
     }
 
     return await db.rawQuery('''
       SELECT e.entry_no, 
+             IFNULL(e.terminal_id, '') as terminal_id,
              e.date,
              e.supplier_name, 
              i.qty, 
@@ -70,7 +73,7 @@ class HistoryWindowContent extends StatefulWidget {
       FROM purchase_items i
       JOIN purchase_entries e ON i.entry_no = e.entry_no
       LEFT JOIN product_master p ON i.product_id = p.id
-      $whereClause
+      WHERE $productCondition
         AND IFNULL(e.is_deleted, 0) = 0
       ORDER BY e.date DESC, CAST(SUBSTR(SUBSTR(e.entry_no, INSTR(e.entry_no, '_') + 1), INSTR(SUBSTR(e.entry_no, INSTR(e.entry_no, '_') + 1), '-') + 1) AS INTEGER) DESC
       LIMIT 50
@@ -149,15 +152,15 @@ class _HistoryWindowContentState extends State<HistoryWindowContent> {
                   color: c.tableHeaderBg,
                   child: _buildRow(
                     context,
-                    "Entry No", "Date", "Batch", "Expiry", "Qty", "MRP", 
-                    "Rate", widget.isSales ? "Doctor" : "Supplier", 
+                    "Entry No", "PC", "Date", "Batch", "Expiry", "Qty", "MRP",
+                    "Rate", widget.isSales ? "Doctor" : "Supplier",
                     widget.isSales ? "Patient" : "L.Cost",
-                    widget.isSales ? "" : "Profit%(Rate)", 
-                    isHeader: true
+                    widget.isSales ? "" : "Profit%(Rate)",
+                    isHeader: true,
                   ),
                 );
               }
-              
+
               final item = history[i - 1];
               String dateStr = "";
               if (item['date'] != null) {
@@ -172,7 +175,7 @@ class _HistoryWindowContentState extends State<HistoryWindowContent> {
                   }
                 }
               }
-              
+
               double mrp = double.tryParse(item['mrp']?.toString() ?? "0") ?? 0.0;
               double rate = double.tryParse(item['s_rate']?.toString() ?? item['p_rate']?.toString() ?? "0") ?? 0.0;
               double pRate = double.tryParse(item['p_rate']?.toString() ?? "0") ?? 0.0;
@@ -187,7 +190,8 @@ class _HistoryWindowContentState extends State<HistoryWindowContent> {
                 ),
                 child: _buildRow(
                   context,
-                  item['entry_no']?.toString() ?? "",
+                  formatSaleDisplayNo(item['entry_no']?.toString() ?? ""),
+                  item['terminal_id']?.toString() ?? "",
                   dateStr,
                   cleanBatch(item['batch']?.toString() ?? ""),
                   item['expiry']?.toString() ?? "",
@@ -206,12 +210,21 @@ class _HistoryWindowContentState extends State<HistoryWindowContent> {
     );
   }
 
-  Widget _buildRow(BuildContext context, String c1, String c2, String c3, String c4, String c5, String c6, String c7, String c8, String c9, String c10, {bool isHeader = false}) {
+  Widget _buildRow(BuildContext context, String c1, String cPc, String c2, String c3, String c4, String c5, String c6, String c7, String c8, String c9, String c10, {bool isHeader = false}) {
     final c = AppColors.of(context);
     final style = TextStyle(fontSize: 12.5, fontWeight: isHeader ? FontWeight.bold : FontWeight.w600, color: isHeader ? c.primaryText : c.primaryText.withValues(alpha: 0.95));
     return Row(
       children: [
         Expanded(flex: 2, child: Padding(padding: const EdgeInsets.only(left: 12), child: Text(c1, style: style))),
+        Expanded(
+          flex: 2,
+          child: isHeader
+              ? Text(cPc, style: style)
+              : Align(
+                  alignment: Alignment.centerLeft,
+                  child: DeletedEntryStyle.terminalBadge(cPc),
+                ),
+        ),
         Expanded(flex: 3, child: Text(c2, style: style)),
         Expanded(flex: 3, child: Text(c3, style: style)),
         Expanded(flex: 2, child: Text(c4, style: style)),

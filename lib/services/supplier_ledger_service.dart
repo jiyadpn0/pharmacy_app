@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import '../database/db_helper.dart';
+import 'server_config_service.dart';
 
 /// SupplierLedgerService
 ///
@@ -8,6 +9,26 @@ import '../database/db_helper.dart';
 class SupplierLedgerService {
   SupplierLedgerService._();
   static final SupplierLedgerService instance = SupplierLedgerService._();
+
+  Future<String> _buildBranchAndDeleteFilter(
+    dynamic db,
+    String table,
+    List<dynamic> args,
+  ) async {
+    final cols = await DbHelper.getTableColumns(db, table);
+    final clauses = <String>[];
+    if (cols.contains('is_deleted')) {
+      clauses.add('IFNULL(is_deleted, 0) = 0');
+    }
+    if (cols.contains('branch_id')) {
+      final branch = ServerConfigService.instance.storeBranchId.trim().isEmpty
+          ? 'MAIN_STORE'
+          : ServerConfigService.instance.storeBranchId.trim();
+      clauses.add("(branch_id = ? OR branch_id IS NULL OR branch_id = '')");
+      args.add(branch);
+    }
+    return clauses.isEmpty ? '' : ' AND ${clauses.join(' AND ')}';
+  }
 
   /// Fetches the unified, chronological ledger statement for [supplierName].
   ///
@@ -23,10 +44,12 @@ class SupplierLedgerService {
 
     // 1. Purchases (Inward Invoices)
     try {
+      final purArgs = <dynamic>[supplierName];
+      final purExtra = await _buildBranchAndDeleteFilter(db, 'purchase_entries', purArgs);
       final List<Map<String, dynamic>> purchases = await db.query(
         'purchase_entries',
-        where: 'supplier_name = ? COLLATE NOCASE AND (is_deleted = 0 OR is_deleted IS NULL)',
-        whereArgs: [supplierName],
+        where: 'supplier_name = ? COLLATE NOCASE$purExtra',
+        whereArgs: purArgs,
         orderBy: 'date ASC',
       );
 
@@ -70,10 +93,12 @@ class SupplierLedgerService {
 
     // 2. Direct Supplier Payments (Accounts Payable vouchers)
     try {
+      final payArgs = <dynamic>[supplierName];
+      final payExtra = await _buildBranchAndDeleteFilter(db, 'supplier_payments', payArgs);
       final List<Map<String, dynamic>> payments = await db.query(
         'supplier_payments',
-        where: 'supplier_name = ? COLLATE NOCASE',
-        whereArgs: [supplierName],
+        where: 'supplier_name = ? COLLATE NOCASE$payExtra',
+        whereArgs: payArgs,
         orderBy: 'date ASC',
       );
       for (var pay in payments) {
@@ -95,10 +120,12 @@ class SupplierLedgerService {
 
     // 3. Supplier Credit Notes
     try {
+      final cnArgs = <dynamic>[supplierName];
+      final cnExtra = await _buildBranchAndDeleteFilter(db, 'supplier_credit_notes', cnArgs);
       final List<Map<String, dynamic>> creditNotes = await db.query(
         'supplier_credit_notes',
-        where: 'supplier_name = ? COLLATE NOCASE',
-        whereArgs: [supplierName],
+        where: 'supplier_name = ? COLLATE NOCASE$cnExtra',
+        whereArgs: cnArgs,
         orderBy: 'date ASC',
       );
       for (var cn in creditNotes) {
@@ -120,10 +147,12 @@ class SupplierLedgerService {
 
     // 4. Purchase Returns (Debit Notes)
     try {
+      final retArgs = <dynamic>[supplierName];
+      final retExtra = await _buildBranchAndDeleteFilter(db, 'purchase_return_entries', retArgs);
       final List<Map<String, dynamic>> returns = await db.query(
         'purchase_return_entries',
-        where: 'supplier_name = ? COLLATE NOCASE AND (is_deleted = 0 OR is_deleted IS NULL)',
-        whereArgs: [supplierName],
+        where: 'supplier_name = ? COLLATE NOCASE$retExtra',
+        whereArgs: retArgs,
         orderBy: 'date ASC',
       );
 

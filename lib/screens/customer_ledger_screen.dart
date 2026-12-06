@@ -4,10 +4,13 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/app_provider.dart';
 import '../services/server_config_service.dart';
 import '../services/customer_ledger_service.dart';
+import '../services/report_cache_service.dart';
 import '../services/sync_event_bus.dart';
+import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/app_date_picker.dart';
 import '../widgets/erp_tooltip.dart';
 import '../utils/search_debouncer.dart';
@@ -541,7 +544,8 @@ class _CustomerLedgerScreenState extends State<CustomerLedgerScreen> {
     final TextEditingController amountCtrl = TextEditingController(text: isEdit ? existing.amount.toString() : "");
     final TextEditingController invoiceCtrl = TextEditingController(text: isEdit ? existing.invoiceNo : "");
     final TextEditingController remarksCtrl = TextEditingController(text: isEdit ? existing.remarks : "");
-    final TextEditingController noCtrl = TextEditingController(text: isEdit ? existing.id : "REC-${DateTime.now().millisecondsSinceEpoch.toString().substring(7)}");
+    final String termPrefix = ServerConfigService.instance.terminalPrefix;
+    final TextEditingController noCtrl = TextEditingController(text: isEdit ? existing.id : "REC-${termPrefix.isNotEmpty ? '${termPrefix}_' : ''}${DateTime.now().millisecondsSinceEpoch}");
     DateTime paymentDate = isEdit ? existing.date : DateTime.now();
     String method = isEdit ? existing.paymentMethod : "CASH";
 
@@ -614,6 +618,13 @@ class _CustomerLedgerScreenState extends State<CustomerLedgerScreen> {
             ElevatedButton(
               onPressed: () async {
                 if (amountCtrl.text.isEmpty || isSaving) return;
+                if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+                  ctx,
+                  opKey: 'save_customer_receipt',
+                )) {
+                  return;
+                }
+                if (!ctx.mounted || !mounted) return;
                 setDialogState(() => isSaving = true);
                 try {
                   final provider = Provider.of<PharmacyProvider>(context, listen: false);
@@ -632,9 +643,13 @@ class _CustomerLedgerScreenState extends State<CustomerLedgerScreen> {
                   } else {
                     await provider.addPatientPayment(payObj);
                   }
+                  ReportCacheService.instance.invalidate();
+                  SyncEventBus.instance.notifyTableChanged('patient_payments');
+                  SyncEventBus.instance.notifyTableChanged('patients');
                   if (ctx.mounted) Navigator.pop(ctx);
                   if (!mounted) return;
                   _fetchLedgerData();
+                  _recomputePatientCache();
                 } finally {
                   if (ctx.mounted) setDialogState(() => isSaving = false);
                 }
@@ -1104,7 +1119,24 @@ class _CustomerLedgerScreenState extends State<CustomerLedgerScreen> {
     );
   }
 
-  void _showDeleteConfirm(String refId) {
+  void _showDeleteConfirm(String refId) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'delete_customer_receipt_$refId',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final unlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to delete customer receipt $refId.",
+    );
+    if (!unlocked || !mounted) return;
+
     final c = AppColors.of(context);
     showDialog(
       context: context,
@@ -1115,10 +1147,16 @@ class _CustomerLedgerScreenState extends State<CustomerLedgerScreen> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: Text("CANCEL", style: TextStyle(color: c.secondaryText))),
           ElevatedButton(
-            onPressed: () {
-              Provider.of<PharmacyProvider>(context, listen: false).deletePatientPayment(refId);
-              Navigator.pop(ctx);
-              if (mounted) _fetchLedgerData();
+            onPressed: () async {
+              await provider.deletePatientPayment(refId);
+              ReportCacheService.instance.invalidate();
+              SyncEventBus.instance.notifyTableChanged('patient_payments');
+              SyncEventBus.instance.notifyTableChanged('patients');
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (mounted) {
+                _fetchLedgerData();
+                _recomputePatientCache();
+              }
             },
             style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
             child: const Text("DELETE"),

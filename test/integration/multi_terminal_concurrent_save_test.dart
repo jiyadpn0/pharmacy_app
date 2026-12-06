@@ -15,7 +15,7 @@ void main() {
     };
 
     final timestamp = DateTime.now().millisecondsSinceEpoch;
-    final testEntry1 = 'TEST_CONCURRENT_$timestamp';
+    final int testEntry1 = 900000000 + (timestamp % 99999999);
 
     // PC 1 Payload (POS-01)
     final pc1Payload = jsonEncode({

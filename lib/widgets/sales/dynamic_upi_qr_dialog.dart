@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:qr/qr.dart';
 import '../../utils/theme_constants.dart';
 
 class DynamicUpiQrDialog extends StatefulWidget {
@@ -99,45 +100,52 @@ class _DynamicUpiQrDialogState extends State<DynamicUpiQrDialog> {
             color: isDark ? const Color(0xFF1E2638) : Colors.white,
             borderRadius: BorderRadius.circular(16),
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Header Title
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.green.withValues(alpha: 0.15),
-                          shape: BoxShape.circle,
-                        ),
-                        child: const Icon(Icons.qr_code_2_rounded, color: Colors.green, size: 28),
-                      ),
-                      const SizedBox(width: 12),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Header Title
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Row(
                         children: [
-                          const Text(
-                            "Dynamic UPI Payment",
-                            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: Colors.green.withValues(alpha: 0.15),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(Icons.qr_code_2_rounded, color: Colors.green, size: 28),
                           ),
-                          Text(
-                            "Scan using BHIM, Paytm, PhonePe, GPay",
-                            style: TextStyle(fontSize: 11, color: Colors.grey[600]),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  "Dynamic UPI Payment",
+                                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                Text(
+                                  "Scan using BHIM, Paytm, PhonePe, GPay",
+                                  style: TextStyle(fontSize: 11, color: Colors.grey[600]),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ],
+                            ),
                           ),
                         ],
                       ),
-                    ],
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.of(context).pop(false),
-                  ),
-                ],
-              ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(context).pop(false),
+                    ),
+                  ],
+                ),
               const Divider(height: 24),
 
               // Amount Card
@@ -192,7 +200,7 @@ class _DynamicUpiQrDialogState extends State<DynamicUpiQrDialog> {
                   ],
                 ),
                 child: CustomPaint(
-                  painter: _SimpleQrPainter(payload: _upiPayload),
+                  painter: _RealUpiQrPainter(payload: _upiPayload),
                   child: Container(),
                 ),
               ),
@@ -241,7 +249,8 @@ class _DynamicUpiQrDialogState extends State<DynamicUpiQrDialog> {
                   ),
                 ],
               ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -249,55 +258,43 @@ class _DynamicUpiQrDialogState extends State<DynamicUpiQrDialog> {
   }
 }
 
-/// Dynamic Custom Painter generating a recognizable QR visual grid
-class _SimpleQrPainter extends CustomPainter {
+/// Real ISO/IEC 18004 QR Code CustomPainter using the `qr` package.
+class _RealUpiQrPainter extends CustomPainter {
   final String payload;
 
-  _SimpleQrPainter({required this.payload});
+  _RealUpiQrPainter({required this.payload});
 
   @override
   void paint(Canvas canvas, Size size) {
-    final paint = Paint()..color = Colors.black;
-    const int grid = 21;
-    final double cellSize = size.width / grid;
+    final qrCode = QrCode.fromData(
+      data: payload,
+      errorCorrectLevel: QrErrorCorrectLevel.M,
+    );
+    final qrImage = QrImage(qrCode);
+    final int moduleCount = qrImage.moduleCount;
+    if (moduleCount <= 0) return;
 
-    // Helper to draw position detection patterns (corners)
-    void drawPositionFinder(double left, double top) {
-      final outerRect = RRect.fromRectAndRadius(
-        Rect.fromLTWH(left * cellSize, top * cellSize, 7 * cellSize, 7 * cellSize),
-        const Radius.circular(2),
-      );
-      final innerWhite = RRect.fromRectAndRadius(
-        Rect.fromLTWH((left + 1) * cellSize, (top + 1) * cellSize, 5 * cellSize, 5 * cellSize),
-        const Radius.circular(1),
-      );
-      final innerBlack = RRect.fromRectAndRadius(
-        Rect.fromLTWH((left + 2) * cellSize, (top + 2) * cellSize, 3 * cellSize, 3 * cellSize),
-        const Radius.circular(1),
-      );
+    final double cellSize = size.width / moduleCount;
+    final darkPaint = Paint()
+      ..color = Colors.black
+      ..style = PaintingStyle.fill;
 
-      canvas.drawRRect(outerRect, paint);
-      canvas.drawRRect(innerWhite, Paint()..color = Colors.white);
-      canvas.drawRRect(innerBlack, paint);
-    }
+    canvas.drawRect(
+      Rect.fromLTWH(0, 0, size.width, size.height),
+      Paint()..color = Colors.white,
+    );
 
-    // Draw the 3 standard QR finder patterns
-    drawPositionFinder(0, 0);
-    drawPositionFinder(14, 0);
-    drawPositionFinder(0, 14);
-
-    // Pseudorandom data module matrix generation based on hash code of payload
-    final hash = payload.hashCode.abs();
-    for (int r = 0; r < grid; r++) {
-      for (int c = 0; c < grid; c++) {
-        // Skip position finder pattern zones
-        if ((r < 8 && c < 8) || (r < 8 && c >= 13) || (r >= 13 && c < 8)) continue;
-
-        bool isFilled = ((r * 31 + c * 17 + hash) % 3 == 0) || ((r + c + hash) % 5 == 0);
-        if (isFilled) {
+    for (int r = 0; r < moduleCount; r++) {
+      for (int c = 0; c < moduleCount; c++) {
+        if (qrImage.isDark(r, c)) {
           canvas.drawRect(
-            Rect.fromLTWH(c * cellSize, r * cellSize, cellSize - 0.5, cellSize - 0.5),
-            paint,
+            Rect.fromLTWH(
+              c * cellSize,
+              r * cellSize,
+              cellSize + 0.25,
+              cellSize + 0.25,
+            ),
+            darkPaint,
           );
         }
       }
@@ -305,5 +302,5 @@ class _SimpleQrPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _SimpleQrPainter oldDelegate) => oldDelegate.payload != payload;
+  bool shouldRepaint(covariant _RealUpiQrPainter oldDelegate) => oldDelegate.payload != payload;
 }

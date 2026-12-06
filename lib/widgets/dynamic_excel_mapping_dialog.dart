@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/pharmacy_provider.dart';
 
 class DynamicExcelMappingDialog extends StatefulWidget {
@@ -410,6 +411,7 @@ class _DynamicExcelMappingDialogState extends State<DynamicExcelMappingDialog> {
                     return TextField(
                       controller: controller,
                       focusNode: focusNode,
+                      onChanged: (val) => _wholesalerNameCtrl.text = val,
                       onEditingComplete: onEditingComplete,
                       decoration: InputDecoration(
                         labelText: "Save this Format As (e.g. SAKTHI WHOLESALE)",
@@ -712,7 +714,7 @@ class _DynamicExcelMappingDialogState extends State<DynamicExcelMappingDialog> {
                 const SizedBox(width: 15),
                 ElevatedButton(
                   style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
-                  onPressed: () {
+                  onPressed: () async {
                     if (_wholesalerNameCtrl.text.trim().isEmpty) {
                       if (_scrollController.hasClients) {
                         _scrollController.animateTo(0, duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
@@ -725,6 +727,10 @@ class _DynamicExcelMappingDialogState extends State<DynamicExcelMappingDialog> {
                           duration: Duration(seconds: 3),
                         ),
                       );
+                      return;
+                    }
+
+                    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_import_mapping')) {
                       return;
                     }
 
@@ -755,12 +761,13 @@ class _DynamicExcelMappingDialogState extends State<DynamicExcelMappingDialog> {
                     );
 
                     if (widget.mappingIndex != null) {
-                      widget.provider.updateImportMapping(widget.mappingIndex!, newMapping);
+                      await widget.provider.updateImportMapping(widget.mappingIndex!, newMapping);
                     } else {
-                      widget.provider.addImportMapping(newMapping);
+                      await widget.provider.addImportMapping(newMapping);
                     }
                     widget.onImportComplete(newMapping);
 
+                    if (!context.mounted) return;
                     if (widget.closeWindow != null) {
                       widget.closeWindow!(newMapping);
                     } else if (Navigator.canPop(context)) {

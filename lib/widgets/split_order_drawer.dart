@@ -3,8 +3,8 @@ import 'package:provider/provider.dart';
 import 'dart:math' as math;
 import '../providers/pharmacy_provider.dart';
 import '../providers/app_provider.dart';
+import '../services/whatsapp_service.dart';
 import '../widgets/app_strict_autocomplete.dart';
-import '../utils/app_dialogs.dart';
 
 class SplitOrderDrawer extends StatefulWidget {
   const SplitOrderDrawer({super.key});
@@ -22,12 +22,37 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
   String _searchQuery = "";
   String _selectedWholesaler = "ALL WHOLESALERS";
 
+  final Map<String, TextEditingController> _qtyControllers = {};
+  final Map<String, FocusNode> _qtyFocusNodes = {};
+
+  TextEditingController _getQtyController(String key, int currentQty) {
+    final text = "$currentQty";
+    final ctrl = _qtyControllers.putIfAbsent(key, () => TextEditingController(text: text));
+    final focus = _qtyFocusNodes[key];
+    if ((focus == null || !focus.hasFocus) && ctrl.text != text) {
+      ctrl.text = text;
+    }
+    return ctrl;
+  }
+
+  FocusNode _getQtyFocusNode(String key) {
+    return _qtyFocusNodes.putIfAbsent(key, () => FocusNode());
+  }
+
   @override
   void dispose() {
     _extraProductCtrl.dispose();
     _extraQtyCtrl.dispose();
     _extraProductFocus.dispose();
     _searchCtrl.dispose();
+    for (final c in _qtyControllers.values) {
+      c.dispose();
+    }
+    _qtyControllers.clear();
+    for (final f in _qtyFocusNodes.values) {
+      f.dispose();
+    }
+    _qtyFocusNodes.clear();
     super.dispose();
   }
 
@@ -374,11 +399,9 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
     );
   }
 
-  Widget _buildReorderTableView(PharmacyProvider pharmacy, bool isDark) {
-    // 1. Gather custom extra items + low stock products matching threshold
+  List<Map<String, dynamic>> _buildReorderRows(PharmacyProvider pharmacy) {
     final List<Map<String, dynamic>> rows = [];
 
-    // Custom extra items
     for (var extra in pharmacy.customExtraOrderItems) {
       rows.add({
         'key': extra['key'],
@@ -390,14 +413,13 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
       });
     }
 
-    // Low stock items matching System Stock / Pack Size <= Reorder Rank
     for (var p in pharmacy.productMaster) {
       double packSize = p.packSize > 0 ? p.packSize.toDouble() : 1.0;
       double systemPacks = p.stock / packSize;
       double reorderRank = p.reorderLevel > 0 ? p.reorderLevel.toDouble() : 5.0;
 
       if (systemPacks <= reorderRank) {
-        double targetRank = reorderRank * 2; // Target Rank
+        double targetRank = reorderRank * 2;
         int autoQty = math.max(1, (targetRank - systemPacks).ceil());
 
         String key = "LOW_${p.id}";
@@ -413,13 +435,24 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
       }
     }
 
-    // Apply Wholesaler & Search Filters
-    final filtered = rows.where((r) {
+    return rows.where((r) {
       final nameMatches = r['name'].toString().toLowerCase().contains(_searchQuery);
       final compMatches = _selectedWholesaler == "ALL WHOLESALERS" ||
           r['company'].toString().toUpperCase() == _selectedWholesaler;
       return nameMatches && compMatches;
     }).toList();
+  }
+
+  List<Map<String, dynamic>> _buildSpecialOrderRows(PharmacyProvider pharmacy) {
+    return pharmacy.specialOrders.where((s) {
+      final name = (s['productName'] ?? s['product_name'] ?? "").toString().toLowerCase();
+      final patient = (s['patientName'] ?? s['customer_name'] ?? "").toString().toLowerCase();
+      return name.contains(_searchQuery) || patient.contains(_searchQuery);
+    }).toList();
+  }
+
+  Widget _buildReorderTableView(PharmacyProvider pharmacy, bool isDark) {
+    final filtered = _buildReorderRows(pharmacy);
 
     if (filtered.isEmpty) {
       return Center(
@@ -493,7 +526,8 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
                         height: 32,
                         child: TextField(
                           key: ValueKey("QTY_$key"),
-                          controller: TextEditingController(text: "$currentQty"),
+                          focusNode: _getQtyFocusNode(key),
+                          controller: _getQtyController(key, currentQty),
                           keyboardType: TextInputType.number,
                           textAlign: TextAlign.center,
                           style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
@@ -520,11 +554,7 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
   }
 
   Widget _buildSpecialOrdersTableView(PharmacyProvider pharmacy, bool isDark) {
-    final filtered = pharmacy.specialOrders.where((s) {
-      final name = (s['productName'] ?? s['product_name'] ?? "").toString().toLowerCase();
-      final patient = (s['patientName'] ?? s['customer_name'] ?? "").toString().toLowerCase();
-      return name.contains(_searchQuery) || patient.contains(_searchQuery);
-    }).toList();
+    final filtered = _buildSpecialOrderRows(pharmacy);
 
     if (filtered.isEmpty) {
       return Center(
@@ -600,7 +630,8 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
                         height: 32,
                         child: TextField(
                           key: ValueKey("QTY_$key"),
-                          controller: TextEditingController(text: "$currentQty"),
+                          focusNode: _getQtyFocusNode(key),
+                          controller: _getQtyController(key, currentQty),
                           keyboardType: TextInputType.number,
                           textAlign: TextAlign.center,
                           style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
@@ -626,9 +657,45 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
     );
   }
 
+  List<Map<String, dynamic>> _collectOrderDraftItems(PharmacyProvider pharmacy) {
+    final List<Map<String, dynamic>> items = [];
+    if (pharmacy.orderPanelActiveTab == 0) {
+      for (final s in _buildSpecialOrderRows(pharmacy)) {
+        final String name = (s['productName'] ?? s['product_name'] ?? 'Product').toString();
+        final String key = "SPEC_${s['entryNo']}_$name";
+        final int defaultQty = int.tryParse(s['qty']?.toString() ?? "1") ?? 1;
+        final int qty = pharmacy.orderOverrideQtys[key] ?? defaultQty;
+        if (qty > 0) {
+          items.add({'name': name, 'qty': qty});
+        }
+      }
+    } else {
+      for (final r in _buildReorderRows(pharmacy)) {
+        final String key = r['key'].toString();
+        final int defaultQty = (r['autoQty'] as num?)?.toInt() ?? 1;
+        final int qty = pharmacy.orderOverrideQtys[key] ?? defaultQty;
+        if (qty > 0) {
+          items.add({'name': r['name'], 'qty': qty});
+        }
+      }
+    }
+    return items;
+  }
+
+  String _resolveWholesalerPhone(PharmacyProvider pharmacy) {
+    if (_selectedWholesaler == "ALL WHOLESALERS") return "";
+    final target = _selectedWholesaler.trim().toLowerCase();
+    for (final sup in pharmacy.supplierMaster) {
+      if (sup.name.trim().toLowerCase() == target && sup.phone.trim().isNotEmpty) {
+        return sup.phone.trim();
+      }
+    }
+    return "";
+  }
+
   Widget _buildFooter(BuildContext context, PharmacyProvider pharmacy, bool isDark) {
-    int totalOrderedPacks = 0;
-    pharmacy.orderOverrideQtys.forEach((_, q) => totalOrderedPacks += q.toInt());
+    final draftItems = _collectOrderDraftItems(pharmacy);
+    final int totalOrderedPacks = draftItems.fold<int>(0, (sum, item) => sum + ((item['qty'] as int?) ?? 0));
 
     return Container(
       padding: const EdgeInsets.all(12),
@@ -654,13 +721,27 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: () {
-                    AppDialogs.showFastDialog(
-                      context: context,
-                      title: "WhatsApp Order Sent",
-                      content: "Dispatched order draft ($totalOrderedPacks packs) to $_selectedWholesaler!",
-                    );
-                  },
+                  onPressed: draftItems.isEmpty
+                      ? null
+                      : () async {
+                          final defaultPhone = _resolveWholesalerPhone(pharmacy);
+                          final enteredPhone = await WhatsAppService.promptReceiverPhone(
+                            context: context,
+                            title: "Send Purchase Order via WhatsApp",
+                            defaultPhone: defaultPhone,
+                            recipientName: _selectedWholesaler,
+                          );
+                          if (enteredPhone == null || enteredPhone.trim().isEmpty || !context.mounted) {
+                            return;
+                          }
+                          await WhatsAppService.sendPurchaseOrder(
+                            context: context,
+                            supplierName: _selectedWholesaler,
+                            supplierMobile: enteredPhone.trim(),
+                            companyName: pharmacy.companyProfile.name,
+                            items: draftItems,
+                          );
+                        },
                   icon: const Icon(Icons.chat_bubble_outline_rounded, size: 16),
                   label: const Text("WhatsApp", style: TextStyle(fontSize: 11)),
                 ),
@@ -672,13 +753,20 @@ class _SplitOrderDrawerState extends State<SplitOrderDrawer> {
                     backgroundColor: Colors.teal,
                     foregroundColor: Colors.white,
                   ),
-                  onPressed: () {
-                    AppDialogs.showFastDialog(
-                      context: context,
-                      title: "Converted to Purchase Entry",
-                      content: "Transferred $totalOrderedPacks packs into Purchase Entry screen!",
-                    );
-                  },
+                  onPressed: draftItems.isEmpty
+                      ? null
+                      : () {
+                          pharmacy.minimizeOrderPanel();
+                          Provider.of<AppProvider>(context, listen: false).openPurchase();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                "Opened Purchase Entry for ${draftItems.length} order item(s) ($totalOrderedPacks packs).",
+                              ),
+                              backgroundColor: Colors.teal,
+                            ),
+                          );
+                        },
                   icon: const Icon(Icons.add_shopping_cart_rounded, size: 16),
                   label: const Text("Purchase Entry", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
                 ),

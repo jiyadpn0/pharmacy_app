@@ -35,8 +35,17 @@ class _TableDropdownCellState extends State<TableDropdownCell> {
     widget.focusNode.addListener(_handleFocusChange);
   }
 
+  @override
+  void didUpdateWidget(covariant TableDropdownCell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode) {
+      oldWidget.focusNode.removeListener(_handleFocusChange);
+      widget.focusNode.addListener(_handleFocusChange);
+    }
+  }
+
   void _handleFocusChange() {
-    if (widget.focusNode.hasFocus) {
+    if (mounted && widget.focusNode.hasFocus) {
       widget.onDropdownTrigger();
     }
   }
@@ -51,10 +60,15 @@ class _TableDropdownCellState extends State<TableDropdownCell> {
   Widget build(BuildContext context) {
     return Focus(
       onKeyEvent: (node, event) {
-        // Open dropdown on Arrow Down or Enter keypress
+        // Open dropdown on Arrow Down; only open on Enter when there is no submit handler
         if (event is KeyDownEvent) {
-          if (event.logicalKey == LogicalKeyboardKey.arrowDown ||
-              event.logicalKey == LogicalKeyboardKey.enter) {
+          if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+            widget.onDropdownTrigger();
+            return KeyEventResult.handled;
+          }
+          if ((event.logicalKey == LogicalKeyboardKey.enter ||
+                  event.logicalKey == LogicalKeyboardKey.numpadEnter) &&
+              widget.onSubmitted == null) {
             widget.onDropdownTrigger();
             return KeyEventResult.handled;
           }

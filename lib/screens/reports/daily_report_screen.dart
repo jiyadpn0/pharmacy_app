@@ -1244,9 +1244,9 @@ class _DailyReportScreenState extends State<DailyReportScreen> {
     final startOfDay = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 0, 0, 0);
     final endOfDay = DateTime(_selectedDate.year, _selectedDate.month, _selectedDate.day, 23, 59, 59);
 
-    final sales = await p.fetchSalesInDateRange(startOfDay, endOfDay, loadItems: false, limit: 1000, offset: 0, tryOnlineFirst: true);
-    final purchases = await p.fetchPurchasesInDateRange(startOfDay, endOfDay, loadItems: false, limit: 1000, offset: 0, tryOnlineFirst: true);
-    final returns = await p.fetchSaleReturnsInDateRange(startOfDay, endOfDay, loadItems: false, limit: 1000, offset: 0);
+    final sales = await p.fetchSalesInDateRange(startOfDay, endOfDay, loadItems: false, offset: 0, tryOnlineFirst: true);
+    final purchases = await p.fetchPurchasesInDateRange(startOfDay, endOfDay, loadItems: false, offset: 0, tryOnlineFirst: true);
+    final returns = await p.fetchSaleReturnsInDateRange(startOfDay, endOfDay, loadItems: false, offset: 0);
 
     final supplierPays = p.supplierPayments.where((sp) {
       final spd = DateTime(sp.date.year, sp.date.month, sp.date.day);
@@ -3441,7 +3441,7 @@ class _DailyReportScreenState extends State<DailyReportScreen> {
             Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
+                Flexible(
                   child: FittedBox(
                     fit: BoxFit.scaleDown,
                     alignment: Alignment.centerLeft,

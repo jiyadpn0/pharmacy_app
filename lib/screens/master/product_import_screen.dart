@@ -3,7 +3,9 @@ import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../providers/mdi_controller.dart';
+import '../../services/server_config_service.dart';
 import '../../utils/app_dialogs.dart';
 import '../../widgets/pin_unlock_dialog.dart';
 import '../../widgets/import_widgets.dart';
@@ -113,6 +115,14 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
   }
 
   Future<void> _handleAction(int option) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'product_import_action_$option',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
 
     if (provider.securityToggles['require_pin_db_reset_imports'] == true) {
@@ -145,9 +155,9 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
         noLabel: "CANCEL",
         isDangerous: false,
       );
-      if (res == true) {
+      if (res == true && currentCtx.mounted) {
         setState(() => _isImporting = true);
-        final cleanRes = await provider.cleanupInvalidProductsAndStock();
+        final cleanRes = await PharmacyConvergenceHelper.cleanupInvalidProductsOnlineFirst(currentCtx, provider);
         if (!mounted) return;
         setState(() {
           _isImporting = false;
@@ -163,14 +173,26 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
     } else if (option == 3) {
       _confirmWipe("PRODUCT MASTER", () async {
         setState(() => _isImporting = true);
-        await Provider.of<PharmacyProvider>(context, listen: false).clearProductMaster();
+        final prov = Provider.of<PharmacyProvider>(context, listen: false);
+        if (ServerConfigService.instance.isServerModeEnabled) {
+          await prov.performFullSystemWipe(selectedCategories: {'products', 'batches'});
+        } else {
+          await prov.clearProductMaster();
+        }
+        PharmacyConvergenceHelper.invalidateCachesAfterRestore(prov);
         if (!mounted) return;
         setState(() => _isImporting = false);
       });
     } else if (option == 4) {
       _confirmWipe("INVENTORY / BATCHES", () async {
         setState(() => _isImporting = true);
-        await Provider.of<PharmacyProvider>(context, listen: false).clearInventoryOnly();
+        final prov = Provider.of<PharmacyProvider>(context, listen: false);
+        if (ServerConfigService.instance.isServerModeEnabled) {
+          await prov.performFullSystemWipe(selectedCategories: {'batches'});
+        } else {
+          await prov.clearInventoryOnly();
+        }
+        PharmacyConvergenceHelper.invalidateCachesAfterRestore(prov);
         if (!mounted) return;
         setState(() => _isImporting = false);
       });
@@ -193,7 +215,14 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
       );
 
       if (mounted) {
-        await Provider.of<PharmacyProvider>(context, listen: false).loadFromDatabase();
+        final prov = Provider.of<PharmacyProvider>(context, listen: false);
+        await prov.loadFromDatabase();
+        if (importRes['success'] == true) {
+          PharmacyConvergenceHelper.notifyBulkImportCompleted(
+            prov,
+            categories: {'products'},
+          );
+        }
         setState(() {
           _isImporting = false;
           _result = importRes;
@@ -239,6 +268,13 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
           );
         }
 
+        if (importResult['success'] == true) {
+          PharmacyConvergenceHelper.notifyBulkImportCompleted(
+            provider,
+            categories: type == 0 ? {'products'} : {'products', 'batches'},
+          );
+        }
+
         setState(() {
           _isImporting = false;
           _result = importResult;
@@ -258,9 +294,20 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
                   unknownItems: unmapped,
                   provider: provider,
                   onImportRequested: (mappedItems) async {
-                    Provider.of<MdiController>(context, listen: false).closeWindow("mapping_unknown_inventory");
                     if (mappedItems != null && mappedItems.isNotEmpty) {
+                      if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+                        context,
+                        opKey: 'commit_mapped_stock_import',
+                      )) {
+                        return;
+                      }
+                      if (!mounted) return;
+                      Provider.of<MdiController>(context, listen: false).closeWindow("mapping_unknown_inventory");
                       await provider.commitMappedStockImport(mappedItems);
+                      PharmacyConvergenceHelper.notifyBulkImportCompleted(
+                        provider,
+                        categories: {'products', 'batches'},
+                      );
                       if (mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
@@ -269,6 +316,8 @@ class _StockManagementScreenState extends State<StockManagementScreen> {
                           )
                         );
                       }
+                    } else {
+                      Provider.of<MdiController>(context, listen: false).closeWindow("mapping_unknown_inventory");
                     }
                   },
                 ),

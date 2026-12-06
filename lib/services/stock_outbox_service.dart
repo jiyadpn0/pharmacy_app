@@ -398,41 +398,27 @@ class StockOutboxService extends ChangeNotifier {
 
     _isDraining = true;
     try {
-      final db = await DbHelper.instance.database;
-
-      // 1. Crash recovery: reclaim stale in_flight operations older than 90 seconds (with lock retry)
+      // 1. Crash recovery: reclaim stale in_flight operations older than 90 seconds (with robust serialized retry)
       int reclaimed = 0;
       List<Map<String, dynamic>> rows = [];
-      int lockRetries = 0;
 
-      while (lockRetries < 4) {
-        try {
-          final staleThreshold = DateTime.now().subtract(const Duration(seconds: 90)).toIso8601String();
-          reclaimed = await db.rawUpdate('''
-            UPDATE stock_outbox
-            SET status = 'retryable',
-                updated_at = ?
-            WHERE status = 'in_flight'
-              AND (last_attempt_at IS NULL OR last_attempt_at < ?)
-          ''', [DateTime.now().toIso8601String(), staleThreshold]);
+      await DbHelper.executeSerializedWrite((db) async {
+        final staleThreshold = DateTime.now().subtract(const Duration(seconds: 90)).toIso8601String();
+        reclaimed = await db.rawUpdate('''
+          UPDATE stock_outbox
+          SET status = 'retryable',
+              updated_at = ?
+          WHERE status = 'in_flight'
+            AND (last_attempt_at IS NULL OR last_attempt_at < ?)
+        ''', [DateTime.now().toIso8601String(), staleThreshold]);
 
-          rows = await db.query(
-            'stock_outbox',
-            where: "status IN ('pending', 'retryable')",
-            orderBy: 'created_at ASC',
-            limit: 20,
-          );
-          break;
-        } catch (e) {
-          if (e.toString().contains('database is locked') || e.toString().contains('code 5')) {
-            lockRetries++;
-            await Future.delayed(Duration(milliseconds: 300 * lockRetries));
-            if (lockRetries >= 4) rethrow;
-          } else {
-            rethrow;
-          }
-        }
-      }
+        rows = await db.query(
+          'stock_outbox',
+          where: "status IN ('pending', 'retryable')",
+          orderBy: 'created_at ASC',
+          limit: 20,
+        );
+      });
 
       if (reclaimed > 0) {
         AppLogger.instance.supabase("♻️ Reclaimed $reclaimed stale in_flight outbox operations after crash/timeout.");
@@ -444,9 +430,9 @@ class StockOutboxService extends ChangeNotifier {
       }
 
       // Stagger burst drains across multi-terminals on reconnect (e.g. POS-01=0ms, POS-02=800ms, POS-03=1600ms)
-      final termDigits = config.terminalPrefix.replaceAll(RegExp(r'\D'), '');
+      final termDigits = config.terminalId.replaceAll(RegExp(r'\D'), '');
       final termNum = int.tryParse(termDigits) ?? 1;
-      final staggerMs = (termNum - 1) * 800;
+      final staggerMs = (termNum - 1).clamp(0, 20) * 800;
       if (staggerMs > 0 && rows.length > 5) {
         await Future.delayed(Duration(milliseconds: staggerMs));
       }
@@ -471,35 +457,37 @@ class StockOutboxService extends ChangeNotifier {
           }
         }
 
-        // Mark in-flight
-        await db.update(
-          'stock_outbox',
-          {
-            'status': 'in_flight',
-            'last_attempt_at': DateTime.now().toIso8601String(),
-            'updated_at': DateTime.now().toIso8601String(),
-          },
-          where: 'id = ?',
-          whereArgs: [entry.id],
-        );
-
-        final result = await _dispatchRpc(entry);
-
-        if (result['success'] == true) {
-          // Operation accepted by server
+        // Mark in-flight using safe write queue
+        await DbHelper.executeSerializedWrite((db) async {
           await db.update(
             'stock_outbox',
             {
-              'status': 'accepted',
-              'error_message': null,
+              'status': 'in_flight',
+              'last_attempt_at': DateTime.now().toIso8601String(),
               'updated_at': DateTime.now().toIso8601String(),
             },
             where: 'id = ?',
             whereArgs: [entry.id],
           );
+        });
 
-          // Mark local records synced
-          await _markLocalEntrySynced(db, entry);
+        final result = await _dispatchRpc(entry);
+
+        if (result['success'] == true) {
+          // Operation accepted by server
+          await DbHelper.executeSerializedWrite((db) async {
+            await db.update(
+              'stock_outbox',
+              {
+                'status': 'accepted',
+                'error_message': null,
+                'updated_at': DateTime.now().toIso8601String(),
+              },
+              where: 'id = ?',
+              whereArgs: [entry.id],
+            );
+            await _markLocalEntrySynced(db, entry);
+          });
           AppLogger.instance.supabase("✅ Outbox operation ${entry.operationType} (#${entry.referenceNo}) accepted by server.");
 
           // Broadcast LAN event so other PCs update instantly post-cloud confirmation
@@ -515,16 +503,18 @@ class StockOutboxService extends ChangeNotifier {
         } else if (result['is_business_rejection'] == true) {
           // Rejected by server due to validation or insufficient stock
           final msg = result['message']?.toString() ?? 'Server rejected stock operation';
-          await db.update(
-            'stock_outbox',
-            {
-              'status': 'rejected',
-              'error_message': msg,
-              'updated_at': DateTime.now().toIso8601String(),
-            },
-            where: 'id = ?',
-            whereArgs: [entry.id],
-          );
+          await DbHelper.executeSerializedWrite((db) async {
+            await db.update(
+              'stock_outbox',
+              {
+                'status': 'rejected',
+                'error_message': msg,
+                'updated_at': DateTime.now().toIso8601String(),
+              },
+              where: 'id = ?',
+              whereArgs: [entry.id],
+            );
+          });
           AppLogger.instance.error(
             'OUTBOX_REJECTION',
             "❌ Server REJECTED ${entry.operationType} #${entry.referenceNo}: $msg",
@@ -535,17 +525,19 @@ class StockOutboxService extends ChangeNotifier {
         } else if (result['is_rate_limited'] == true) {
           // Supabase HTTP 429 Too Many Requests: Immediately stop pounding server
           final retryAfter = (result['retry_after_sec'] as int?) ?? 10;
-          await db.update(
-            'stock_outbox',
-            {
-              'status': 'retryable',
-              'retry_count': entry.retryCount + 1,
-              'error_message': 'HTTP 429: Rate limited. Cooling down for ${retryAfter}s',
-              'updated_at': DateTime.now().toIso8601String(),
-            },
-            where: 'id = ?',
-            whereArgs: [entry.id],
-          );
+          await DbHelper.executeSerializedWrite((db) async {
+            await db.update(
+              'stock_outbox',
+              {
+                'status': 'retryable',
+                'retry_count': entry.retryCount + 1,
+                'error_message': 'HTTP 429: Rate limited. Cooling down for ${retryAfter}s',
+                'updated_at': DateTime.now().toIso8601String(),
+              },
+              where: 'id = ?',
+              whereArgs: [entry.id],
+            );
+          });
           AppLogger.instance.warn(
             'OUTBOX',
             "⚠️ Supabase rate limited (429). Halting outbox drain immediately for ${retryAfter}s.",
@@ -553,17 +545,19 @@ class StockOutboxService extends ChangeNotifier {
           break; // Stop loop immediately to protect connection pool
         } else {
           // Network error or timeout: mark retryable with exponential retry counter
-          await db.update(
-            'stock_outbox',
-            {
-              'status': 'retryable',
-              'retry_count': entry.retryCount + 1,
-              'error_message': result['message']?.toString() ?? 'Network timeout / connection error',
-              'updated_at': DateTime.now().toIso8601String(),
-            },
-            where: 'id = ?',
-            whereArgs: [entry.id],
-          );
+          await DbHelper.executeSerializedWrite((db) async {
+            await db.update(
+              'stock_outbox',
+              {
+                'status': 'retryable',
+                'retry_count': entry.retryCount + 1,
+                'error_message': result['message']?.toString() ?? 'Network timeout / connection error',
+                'updated_at': DateTime.now().toIso8601String(),
+              },
+              where: 'id = ?',
+              whereArgs: [entry.id],
+            );
+          });
           AppLogger.instance.warn(
             'OUTBOX',
             "⚠️ Outbox operation ${entry.operationType} (#${entry.referenceNo}) failed (attempt ${entry.retryCount + 1}). Retrying later.",
@@ -603,12 +597,13 @@ class StockOutboxService extends ChangeNotifier {
         };
         break;
       case 'PURCHASE':
-        rpcName = 'fn_save_purchase_entry_atomic';
+        rpcName = 'fn_process_purchase_atomic';
         final pHeader = Map<String, dynamic>.from(entry.payload['header'] ?? entry.payload);
-        pHeader['is_edit'] = true;
+        pHeader['is_edit'] = (pHeader['is_edit'] == true || pHeader['is_edit'] == 1);
         rpcPayload = {
           'p_purchase': pHeader,
           'p_items': entry.payload['items'] ?? [],
+          'p_idempotency_key': entry.idempotencyKey,
         };
         break;
       case 'SALES_RETURN':
@@ -680,7 +675,22 @@ class StockOutboxService extends ChangeNotifier {
           if (decoded['success'] == true) {
             return {'success': true, 'data': decoded};
           } else {
-            // If server returned business rejection/validation error, attempt resilient REST fallback
+            final reason = (decoded['reason']?.toString() ?? '').toUpperCase();
+            final isStrictBusinessRejection = reason == 'CONFLICT_STALE_VERSION' ||
+                reason == 'INSUFFICIENT_STOCK' ||
+                reason == 'STOCK_ALREADY_CONSUMED' ||
+                reason == 'STOCK_CONSUMED' ||
+                reason == 'VALIDATION_ERROR';
+            if (isStrictBusinessRejection) {
+              return {
+                'success': false,
+                'is_business_rejection': true,
+                'reason': decoded['reason'],
+                'message': decoded['message'] ?? 'Server rejected operation',
+                'data': decoded,
+              };
+            }
+            // Only fall back to REST for non-lock/non-stock transient notices
             if (entry.operationType == 'PURCHASE') {
               try {
                 final header = Map<String, dynamic>.from(entry.payload['header'] ?? entry.payload);
@@ -965,8 +975,7 @@ class StockOutboxService extends ChangeNotifier {
         final List list = jsonDecode(response.body) as List;
         if (list.isEmpty) break;
 
-        final db = await DbHelper.instance.database;
-        await db.transaction((txn) async {
+        await DbHelper.instance.runWriteTransaction((txn) async {
           // Group items by product_id and batch_number to avoid duplicate row race conditions
           final Map<String, Map<String, dynamic>> consolidated = {};
           for (var item in list) {
@@ -1062,5 +1071,30 @@ class StockOutboxService extends ChangeNotifier {
     } finally {
       _isReconcilingStock = false;
     }
+  }
+
+  /// Prunes successfully accepted outbox items older than [olderThan] (default 7 days)
+  /// to prevent the local SQLite database from accumulating unbounded sync history.
+  Future<int> pruneAcceptedEntries({Duration olderThan = const Duration(days: 7)}) async {
+    return await DbHelper.executeSerializedWrite((db) async {
+      try {
+        final cutoff = DateTime.now().subtract(olderThan).toIso8601String();
+        final count = await db.delete(
+          'stock_outbox',
+          where: "status = 'accepted' AND updated_at < ?",
+          whereArgs: [cutoff],
+        );
+        if (count > 0) {
+          AppLogger.instance.info(
+            "HOUSEKEEPING",
+            "🧹 Pruned $count accepted outbox records older than ${olderThan.inDays} days.",
+          );
+        }
+        return count;
+      } catch (e) {
+        debugPrint("StockOutboxService pruneAcceptedEntries note: $e");
+        return 0;
+      }
+    });
   }
 }

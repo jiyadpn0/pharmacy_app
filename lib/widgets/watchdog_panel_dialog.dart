@@ -33,6 +33,34 @@ class WatchdogPanelDialog extends StatefulWidget {
 class _WatchdogPanelDialogState extends State<WatchdogPanelDialog> {
   String _selectedCategory = 'all';
   String _selectedAction = 'all';
+  late Future<int> _unsyncedCountFuture;
+  DateTime _lastCountRefresh = DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  void initState() {
+    super.initState();
+    _unsyncedCountFuture = SupabaseSyncService.instance.getUnsyncedTotalCount();
+    _lastCountRefresh = DateTime.now();
+    AppNotificationService.instance.addListener(_onWatchdogOrSyncChanged);
+    ServerConfigService.instance.addListener(_onWatchdogOrSyncChanged);
+  }
+
+  @override
+  void dispose() {
+    AppNotificationService.instance.removeListener(_onWatchdogOrSyncChanged);
+    ServerConfigService.instance.removeListener(_onWatchdogOrSyncChanged);
+    super.dispose();
+  }
+
+  void _onWatchdogOrSyncChanged() {
+    final now = DateTime.now();
+    if (now.difference(_lastCountRefresh).inSeconds < 2) return;
+    _lastCountRefresh = now;
+    if (!mounted) return;
+    setState(() {
+      _unsyncedCountFuture = SupabaseSyncService.instance.getUnsyncedTotalCount();
+    });
+  }
 
   Color _getCategoryColor(String category) {
     switch (category.toUpperCase()) {
@@ -201,7 +229,7 @@ class _WatchdogPanelDialogState extends State<WatchdogPanelDialog> {
                                   ),
                                   const SizedBox(width: 3),
                                   FutureBuilder<int>(
-                                    future: SupabaseSyncService.instance.getUnsyncedTotalCount(),
+                                    future: _unsyncedCountFuture,
                                     builder: (context, snapshot) {
                                       final unsynced = snapshot.data ?? 0;
                                       final String text = !isConnected
@@ -343,7 +371,7 @@ class _WatchdogPanelDialogState extends State<WatchdogPanelDialog> {
                       TextButton.icon(
                         onPressed: watchdogLogs.isNotEmpty
                             ? () {
-                                service.clearAll();
+                                service.clearByType(NotificationType.watchdog);
                               }
                             : null,
                         icon: const Icon(Icons.delete_sweep_rounded, size: 14, color: Colors.red),

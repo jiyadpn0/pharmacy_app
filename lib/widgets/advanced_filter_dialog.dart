@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../models/filter_models.dart';
+import '../utils/theme_constants.dart';
 
 class AdvancedFilterDialog extends StatefulWidget {
   final String columnName;
@@ -44,6 +45,14 @@ class _AdvancedFilterDialogState extends State<AdvancedFilterDialog> {
     }
   }
 
+  @override
+  void dispose() {
+    _val1Ctrl.dispose();
+    _val2Ctrl.dispose();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
   void _applyFilter() {
     final rule = AdvancedFilterRule(
       type: widget.columnType,
@@ -61,12 +70,17 @@ class _AdvancedFilterDialogState extends State<AdvancedFilterDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     String filterTabName = widget.columnType == ColumnType.text
         ? "Text Filters"
         : widget.columnType == ColumnType.number ? "Numeric Filters" : "Date Filters";
 
     return Dialog(
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(4)),
+      backgroundColor: c.cardBg,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(8),
+        side: BorderSide(color: c.border),
+      ),
       child: SizedBox(
         width: 320,
         height: 450,
@@ -77,21 +91,25 @@ class _AdvancedFilterDialogState extends State<AdvancedFilterDialog> {
               // HEADER
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                color: Colors.grey.shade200,
+                decoration: BoxDecoration(
+                  color: c.headerBg,
+                  borderRadius: const BorderRadius.vertical(top: Radius.circular(8)),
+                  border: Border(bottom: BorderSide(color: c.border)),
+                ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text("Filter: ${widget.columnName}", style: const TextStyle(fontWeight: FontWeight.bold)),
-                    InkWell(onTap: () => Navigator.pop(context), child: const Icon(Icons.close, size: 18)),
+                    Text("Filter: ${widget.columnName}", style: TextStyle(fontWeight: FontWeight.bold, color: c.primaryText)),
+                    InkWell(onTap: () => Navigator.pop(context), child: Icon(Icons.close, size: 18, color: c.secondaryText)),
                   ],
                 ),
               ),
 
               // TABS
               TabBar(
-                labelColor: Colors.blue.shade700,
-                unselectedLabelColor: Colors.grey.shade700,
-                indicatorColor: Colors.blue.shade700,
+                labelColor: Colors.blueAccent,
+                unselectedLabelColor: c.secondaryText,
+                indicatorColor: Colors.blueAccent,
                 tabs: [
                   const Tab(text: "Values"),
                   Tab(text: filterTabName),
@@ -109,8 +127,13 @@ class _AdvancedFilterDialogState extends State<AdvancedFilterDialog> {
               ),
 
               // BOTTOM ACTIONS
-              Padding(
+              Container(
                 padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: c.headerBg,
+                  border: Border(top: BorderSide(color: c.border)),
+                  borderRadius: const BorderRadius.vertical(bottom: Radius.circular(8)),
+                ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [

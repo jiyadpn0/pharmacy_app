@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'dart:convert';
 import 'dart:math';
 import 'package:intl/intl.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../providers/pharmacy_provider.dart';
 import '../../providers/app_provider.dart';
 import '../../services/buy_planning_service.dart';
@@ -203,6 +204,25 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
 
   final ScrollController _leftVerticalScroll = ScrollController();
   final ScrollController _rightVerticalScroll = ScrollController();
+  final ScrollController _orderHorizontalScroll = ScrollController();
+  final ScrollController _specialHorizontalScroll = ScrollController();
+  final ScrollController _specialVerticalScroll = ScrollController();
+  final Map<dynamic, TextEditingController> _orderQtyControllers = {};
+  final Map<dynamic, FocusNode> _orderQtyFocusNodes = {};
+
+  TextEditingController _getOrderQtyController(dynamic itemId, String textValue) {
+    final ctrl = _orderQtyControllers.putIfAbsent(itemId, () => TextEditingController(text: textValue));
+    final focus = _orderQtyFocusNodes[itemId];
+    final hasFocus = focus != null && focus.hasFocus;
+    if (!hasFocus && ctrl.text != textValue) {
+      ctrl.text = textValue;
+    }
+    return ctrl;
+  }
+
+  FocusNode _getOrderQtyFocusNode(dynamic itemId) {
+    return _orderQtyFocusNodes.putIfAbsent(itemId, () => FocusNode());
+  }
 
   String _formatOffer(String offer) {
     if (offer == '-' || offer.trim().isEmpty) return '-';
@@ -260,6 +280,17 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
     _wholesalerFocusNode.dispose();
     _leftVerticalScroll.dispose();
     _rightVerticalScroll.dispose();
+    _orderHorizontalScroll.dispose();
+    _specialHorizontalScroll.dispose();
+    _specialVerticalScroll.dispose();
+    for (final c in _orderQtyControllers.values) {
+      c.dispose();
+    }
+    _orderQtyControllers.clear();
+    for (final f in _orderQtyFocusNodes.values) {
+      f.dispose();
+    }
+    _orderQtyFocusNodes.clear();
     super.dispose();
   }
 
@@ -578,6 +609,10 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
     }
 
     final appProvider = Provider.of<AppProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'order_book_generate_po')) {
+      return;
+    }
+
     final createdOrders = await BuyPlanningService.instance.generatePurchaseOrders(
       selectedItems: itemsToOrder,
       orderDate: _selectedDate,
@@ -1386,7 +1421,6 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
     const headerColor = Color(0xFF0F172A); // Dark navy PHARMA PRO header color
     final oddRowColor = _isDarkMode ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
 
-    final ScrollController horizontalScroll = ScrollController();
     final double leftPaneWidth = 45 + _colWidths['product']! + _colWidths['packSize']!;
 
     return Column(
@@ -1462,10 +1496,10 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
               // RIGHT SCROLLABLE PANE
               Expanded(
                 child: Scrollbar(
-                  controller: horizontalScroll,
+                  controller: _orderHorizontalScroll,
                   thumbVisibility: true,
                   child: SingleChildScrollView(
-                    controller: horizontalScroll,
+                    controller: _orderHorizontalScroll,
                     scrollDirection: Axis.horizontal,
                     child: SizedBox(
                       width: rightTotalWidth,
@@ -1670,10 +1704,14 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
                                                 child: SizedBox(
                                                   height: 26,
                                                   child: TextFormField(
-                                                    key: ValueKey("ord_qty_${item['id']}_${_orderedQtys[item['id']] ?? (_orderedIds.contains(item['id']) ? pendingOrderQty : 0)}"),
-                                                    initialValue: _orderedIds.contains(item['id'])
-                                                        ? (_orderedQtys[item['id']] ?? pendingOrderQty).toString()
-                                                        : "",
+                                                    key: ValueKey("ord_qty_${item['id']}"),
+                                                    focusNode: _getOrderQtyFocusNode(item['id']),
+                                                    controller: _getOrderQtyController(
+                                                      item['id'],
+                                                      _orderedIds.contains(item['id'])
+                                                          ? (_orderedQtys[item['id']] ?? pendingOrderQty).toString()
+                                                          : "",
+                                                    ),
                                                     keyboardType: TextInputType.number,
                                                     inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                                                     textAlign: TextAlign.center,
@@ -1819,7 +1857,7 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
                                                 }
 
                                                 return Autocomplete<String>(
-                                                  key: ValueKey("wh_auto_${itemId}_$currentVal"),
+                                                  key: ValueKey("wh_auto_${itemId}_$headerWholesaler"),
                                                   initialValue: TextEditingValue(text: currentVal),
                                                   optionsBuilder: (TextEditingValue textEditingValue) {
                                                     final String query = textEditingValue.text.trim().toLowerCase();
@@ -2108,9 +2146,6 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
     const headerColor = Color(0xFF0F172A);
     final oddRowColor = _isDarkMode ? const Color(0xFF0F172A) : const Color(0xFFF8FAFC);
 
-    final ScrollController horizontalScroll = ScrollController();
-    final ScrollController verticalScroll = ScrollController();
-
     return Column(
       children: [
         // CONSOLIDATE STOCK POSITION BUTTON BAR (Matching Exact Photo Styling)
@@ -2164,10 +2199,10 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
         ),
         Expanded(
           child: Scrollbar(
-            controller: horizontalScroll,
+            controller: _specialHorizontalScroll,
             thumbVisibility: true,
             child: SingleChildScrollView(
-              controller: horizontalScroll,
+              controller: _specialHorizontalScroll,
               scrollDirection: Axis.horizontal,
               child: SizedBox(
                 width: totalWidth,
@@ -2192,10 +2227,10 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
                     ),
                     Expanded(
                       child: Scrollbar(
-                        controller: verticalScroll,
+                        controller: _specialVerticalScroll,
                         thumbVisibility: true,
                         child: ListView.builder(
-                          controller: verticalScroll,
+                          controller: _specialVerticalScroll,
                           itemCount: filtered.length,
                           itemExtent: 36.0,
                           itemBuilder: (context, index) {
@@ -2237,6 +2272,9 @@ class _SpecialOrdersScreenState extends State<SpecialOrdersScreen> {
 
                                           if (confirm == true) {
                                             if (context.mounted) {
+                                              if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'delete_special_order')) {
+                                                return;
+                                              }
                                               await pharmacy.deleteSpecialOrderItem(item['entry_no'], item['product']);
                                               if (context.mounted) _fetchData();
                                             }

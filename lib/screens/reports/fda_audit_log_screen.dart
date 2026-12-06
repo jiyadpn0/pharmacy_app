@@ -13,9 +13,12 @@ class FdaAuditLogScreen extends StatefulWidget {
 }
 
 class _FdaAuditLogScreenState extends State<FdaAuditLogScreen> {
+  static const int _pageSize = 500;
   List<Map<String, dynamic>> _logs = [];
+  int _totalLogCount = 0;
   final TextEditingController _searchCtrl = TextEditingController();
   bool _isLoading = false;
+  bool _isLoadingMore = false;
 
   @override
   void initState() {
@@ -29,24 +32,45 @@ class _FdaAuditLogScreenState extends State<FdaAuditLogScreen> {
     super.dispose();
   }
 
-  Future<void> _fetchAuditLogs() async {
-    setState(() => _isLoading = true);
+  Future<void> _fetchAuditLogs({bool loadMore = false, bool loadAll = false}) async {
+    if (loadMore || loadAll) {
+      setState(() => _isLoadingMore = true);
+    } else {
+      setState(() => _isLoading = true);
+    }
     final db = await DbHelper.instance.database;
 
     try {
+      final cntRows = await db.rawQuery('SELECT COUNT(*) as cnt FROM system_audit_logs');
+      final total = (cntRows.isNotEmpty ? (cntRows.first['cnt'] as num?)?.toInt() : null) ?? 0;
+
+      final int offset = (loadMore || loadAll) ? _logs.length : 0;
       final rows = await db.query(
         'system_audit_logs',
         orderBy: 'id DESC',
-        limit: 500,
+        limit: loadAll ? null : _pageSize,
+        offset: offset,
       );
 
-      setState(() {
-        _logs = List<Map<String, dynamic>>.from(rows);
-      });
+      if (mounted) {
+        setState(() {
+          _totalLogCount = total;
+          if (loadMore || loadAll) {
+            _logs.addAll(List<Map<String, dynamic>>.from(rows));
+          } else {
+            _logs = List<Map<String, dynamic>>.from(rows);
+          }
+        });
+      }
     } catch (e) {
       debugPrint("Error loading audit logs: $e");
     } finally {
-      if (mounted) setState(() => _isLoading = false);
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+          _isLoadingMore = false;
+        });
+      }
     }
   }
 
@@ -108,6 +132,7 @@ class _FdaAuditLogScreenState extends State<FdaAuditLogScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final hasMore = _logs.length < _totalLogCount;
 
     return Scaffold(
       backgroundColor: isDark ? const Color(0xFF1E2638) : const Color(0xFFF8FAFC),
@@ -124,7 +149,7 @@ class _FdaAuditLogScreenState extends State<FdaAuditLogScreen> {
           IconButton(
             icon: const Icon(Icons.refresh_rounded),
             tooltip: "Refresh Logs",
-            onPressed: _fetchAuditLogs,
+            onPressed: () => _fetchAuditLogs(),
           ),
           const SizedBox(width: 8),
         ],
@@ -157,9 +182,20 @@ class _FdaAuditLogScreenState extends State<FdaAuditLogScreen> {
                     ),
                   ),
                   Text(
-                    "Total Logs: ${_filteredLogs.length}",
+                    "Showing ${_filteredLogs.length} (Loaded ${_logs.length} of $_totalLogCount)",
                     style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.blueGrey),
                   ),
+                  if (hasMore) ...[
+                    const SizedBox(width: 10),
+                    TextButton(
+                      onPressed: _isLoadingMore ? null : () => _fetchAuditLogs(loadMore: true),
+                      child: Text(_isLoadingMore ? "Loading..." : "Load Next $_pageSize"),
+                    ),
+                    TextButton(
+                      onPressed: _isLoadingMore ? null : () => _fetchAuditLogs(loadAll: true),
+                      child: const Text("Load All"),
+                    ),
+                  ],
                 ],
               ),
             ),

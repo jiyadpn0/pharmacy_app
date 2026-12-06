@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../services/clinical_interaction_service.dart';
+import '../../utils/theme_constants.dart';
 
 class ClinicalInteractionDialog extends StatefulWidget {
   final List<ClinicalInteractionWarning> warnings;
@@ -64,6 +65,7 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     final bool hasSevere = widget.warnings.any((w) => w.severity == InteractionSeverity.severe);
     final Color headerColor = hasSevere ? Colors.red.shade700 : Colors.orange.shade800;
 
@@ -78,8 +80,9 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
           width: 650,
           constraints: const BoxConstraints(maxHeight: 550),
           decoration: BoxDecoration(
-            color: Colors.white,
+            color: c.cardBg,
             borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: c.border),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -138,8 +141,12 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
                   itemBuilder: (ctx, i) {
                     final w = widget.warnings[i];
                     final isCritical = w.severity == InteractionSeverity.severe;
-                    final Color cardColor = isCritical ? const Color(0xFFFEF2F2) : const Color(0xFFFFFBEB);
-                    final Color borderColor = isCritical ? Colors.red.shade300 : Colors.amber.shade300;
+                    final Color cardColor = c.isDark
+                        ? (isCritical ? Colors.red.withValues(alpha: 0.14) : Colors.amber.withValues(alpha: 0.12))
+                        : (isCritical ? const Color(0xFFFEF2F2) : const Color(0xFFFFFBEB));
+                    final Color borderColor = c.isDark
+                        ? (isCritical ? Colors.red.shade700 : Colors.amber.shade700)
+                        : (isCritical ? Colors.red.shade300 : Colors.amber.shade300);
                     final Color badgeBg = isCritical ? Colors.red.shade600 : Colors.orange.shade700;
 
                     return Container(
@@ -176,7 +183,9 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
                                   style: TextStyle(
                                     fontWeight: FontWeight.w800,
                                     fontSize: 12,
-                                    color: isCritical ? Colors.red.shade900 : Colors.brown.shade900,
+                                    color: c.isDark
+                                        ? (isCritical ? Colors.red.shade200 : Colors.amber.shade200)
+                                        : (isCritical ? Colors.red.shade900 : Colors.brown.shade900),
                                   ),
                                 ),
                               ),
@@ -188,21 +197,21 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                             decoration: BoxDecoration(
-                              color: Colors.white,
+                              color: c.surface,
                               borderRadius: BorderRadius.circular(6),
-                              border: Border.all(color: Colors.grey.shade300),
+                              border: Border.all(color: c.border),
                             ),
                             child: Row(
                               children: [
-                                const Icon(Icons.medication_liquid_rounded, size: 16, color: Colors.blueGrey),
+                                Icon(Icons.medication_liquid_rounded, size: 16, color: c.secondaryText),
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
                                     "${w.drugA} ⚡ ${w.drugB}",
-                                    style: const TextStyle(
+                                    style: TextStyle(
                                       fontWeight: FontWeight.bold,
                                       fontSize: 12,
-                                      color: Color(0xFF1E293B),
+                                      color: c.primaryText,
                                     ),
                                   ),
                                 ),
@@ -216,7 +225,7 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
                             "Clinical Impact: ${w.clinicalImpact}",
                             style: TextStyle(
                               fontSize: 11,
-                              color: Colors.grey.shade900,
+                              color: c.primaryText,
                               height: 1.3,
                             ),
                           ),
@@ -226,7 +235,7 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
                           Row(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Icon(Icons.lightbulb_outline_rounded, size: 14, color: Colors.blue.shade700),
+                              Icon(Icons.lightbulb_outline_rounded, size: 14, color: c.isDark ? Colors.lightBlueAccent : Colors.blue.shade700),
                               const SizedBox(width: 4),
                               Expanded(
                                 child: Text(
@@ -234,7 +243,7 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
                                   style: TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.bold,
-                                    color: Colors.blue.shade900,
+                                    color: c.isDark ? Colors.lightBlue.shade200 : Colors.blue.shade900,
                                   ),
                                 ),
                               ),
@@ -251,49 +260,59 @@ class _ClinicalInteractionDialogState extends State<ClinicalInteractionDialog> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
                 decoration: BoxDecoration(
-                  color: Colors.grey.shade100,
-                  border: Border(top: BorderSide(color: Colors.grey.shade300)),
+                  color: c.headerBg,
+                  border: Border(top: BorderSide(color: c.border)),
                   borderRadius: const BorderRadius.only(
                     bottomLeft: Radius.circular(12),
                     bottomRight: Radius.circular(12),
                   ),
                 ),
-                child: Row(
+                child: Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 10,
+                  runSpacing: 8,
                   children: [
-                    const Text(
+                    Text(
                       "[← / →] Navigate  |  [Enter] Select  |  [Esc] Cancel",
-                      style: TextStyle(fontSize: 11, color: Colors.blueGrey, fontWeight: FontWeight.bold),
+                      style: TextStyle(fontSize: 11, color: c.secondaryText, fontWeight: FontWeight.bold),
                     ),
-                    const Spacer(),
-                    OutlinedButton(
-                      onPressed: () => Navigator.of(context).pop(false),
-                      style: OutlinedButton.styleFrom(
-                        backgroundColor: _selectedButtonIndex == 0 ? Colors.blue.shade50 : Colors.white,
-                        side: BorderSide(
-                          color: _selectedButtonIndex == 0 ? Colors.blue.shade700 : Colors.grey.shade400,
-                          width: _selectedButtonIndex == 0 ? 2 : 1,
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        OutlinedButton(
+                          onPressed: () => Navigator.of(context).pop(false),
+                          style: OutlinedButton.styleFrom(
+                            backgroundColor: _selectedButtonIndex == 0
+                                ? (c.isDark ? Colors.blue.withValues(alpha: 0.25) : Colors.blue.shade50)
+                                : c.surface,
+                            side: BorderSide(
+                              color: _selectedButtonIndex == 0 ? Colors.blue.shade500 : c.border,
+                              width: _selectedButtonIndex == 0 ? 2 : 1,
+                            ),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                          ),
+                          child: Text(
+                            "MODIFY CART (Esc)",
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: c.primaryText),
+                          ),
                         ),
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                      ),
-                      child: const Text(
-                        "MODIFY CART (Esc)",
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, color: Colors.black87),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    ElevatedButton(
-                      onPressed: () => Navigator.of(context).pop(true),
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: _selectedButtonIndex == 1 ? (hasSevere ? Colors.red.shade700 : Colors.amber.shade800) : Colors.grey.shade600,
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                      ),
-                      child: const Text(
-                        "ACKNOWLEDGE & PROCEED",
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11),
-                      ),
+                        const SizedBox(width: 10),
+                        ElevatedButton(
+                          onPressed: () => Navigator.of(context).pop(true),
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: _selectedButtonIndex == 1 ? (hasSevere ? Colors.red.shade700 : Colors.amber.shade800) : Colors.grey.shade600,
+                            foregroundColor: Colors.white,
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                          ),
+                          child: const Text(
+                            "ACKNOWLEDGE & PROCEED",
+                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),

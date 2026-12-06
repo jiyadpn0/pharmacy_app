@@ -105,6 +105,20 @@ class SalesFooter extends StatelessWidget {
           ),
           const SizedBox(width: 16),
 
+          // RESET / NEW BILL BUTTON
+          OutlinedButton.icon(
+            onPressed: onResetPressed,
+            icon: const Icon(Icons.restart_alt_rounded, size: 16),
+            label: const Text("NEW\n(F1)", textAlign: TextAlign.center, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 11, height: 1.1)),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: c.primaryText,
+              side: BorderSide(color: c.border),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+          ),
+          const SizedBox(width: 10),
+
           // SAVE & PRINT CHECKOUT BUTTON
           ElevatedButton.icon(
             onPressed: onSaveAndPrintPressed,

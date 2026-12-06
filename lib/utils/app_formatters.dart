@@ -138,35 +138,12 @@ String cleanBatch(String batch) {
   return batch.replaceAll(RegExp(r'\s*\(\*\d+\)'), '').trim();
 }
 
-/// Formats any transaction entry number (Sales, Purchase, Returns, Adjustments) for user display as a plain number (e.g., "1", "15", "23").
-/// Preserves the underlying canonical invoice key (e.g., "T2-1", "T1-15", "SO-5") for internal database & cloud sync logic.
+/// Formats any transaction entry number (Sales, Purchase, Returns, Adjustments) for user display as a plain pure integer (e.g., "1", "15", "23").
 String formatSaleDisplayNo(String? entryNo) {
   if (entryNo == null || entryNo.trim().isEmpty) return "";
-  String clean = entryNo.trim();
-  if (clean.contains('_')) {
-    clean = clean.substring(clean.lastIndexOf('_') + 1);
-  }
-  // Remove terminal and module prefixes like T1-, T2-, T01-, POS-01-, SO-, SALE-, PUR-, SRET-, PRET-, ADJ-
-  clean = clean.replaceAll(RegExp(r'^(T\d+|POS[-_]?\d+|SALE|PUR|SO|ORD|SRET|PRET|ADJ)[-_]', caseSensitive: false), '');
+  final clean = entryNo.trim();
   final match = RegExp(r'(\d+)$').firstMatch(clean);
-  if (match != null) {
-    String res = match.group(1)!;
-    // Strip accidental 6-digit financial year prefix (e.g. 2026272 -> 2)
-    if (res.length > 6 && RegExp(r'^20\d{4}').hasMatch(res)) {
-      final stripped = res.replaceFirst(RegExp(r'^20\d{4}'), '');
-      if (stripped.isNotEmpty) return stripped;
-    }
-    return res;
-  }
-  final digits = clean.replaceAll(RegExp(r'^\D+'), '').replaceAll(RegExp(r'\D+$'), '');
-  if (digits.isNotEmpty) {
-    if (digits.length > 6 && RegExp(r'^20\d{4}').hasMatch(digits)) {
-      final stripped = digits.replaceFirst(RegExp(r'^20\d{4}'), '');
-      if (stripped.isNotEmpty) return stripped;
-    }
-    return digits;
-  }
-  return clean;
+  return match != null ? match.group(1)! : clean;
 }
 
 String cleanEntryNo(String entryNo) {
@@ -177,7 +154,7 @@ String cleanEntryNo(String entryNo) {
     clean = clean.substring(clean.lastIndexOf('_') + 1);
   }
 
-  // Strip all module & terminal prefixes (T1-, T2-, T3-, POS-01-, SO-, SALE-, PUR-, SRET-, PRET-, ADJ-)
+  // Strip all module & terminal prefixes completely
   clean = clean.replaceAll(RegExp(r'^(T\d+|POS[-_]?\d+|SALE|PUR|SO|ORD|SRET|PRET|ADJ)[-_]', caseSensitive: false), '');
 
   final match = RegExp(r'(\d+)$').firstMatch(clean);

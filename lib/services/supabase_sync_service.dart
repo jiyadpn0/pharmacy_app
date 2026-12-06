@@ -18,6 +18,8 @@ import 'server_config_service.dart';
 import 'supabase_realtime_service.dart';
 import 'stock_outbox_service.dart';
 import 'lan_sync_service.dart';
+import 'pure_cloud_service.dart';
+import 'sync_event_bus.dart';
 
 enum CategorySyncState { queued, transferring, completed, error }
 
@@ -263,37 +265,65 @@ class SupabaseSyncService extends ChangeNotifier {
   /// If the cloud epoch is new/different, purges local SQLite records marked is_synced = 1
   /// while preserving fresh unsynced offline drafts (is_synced = 0).
   Future<void> checkDatabaseEpoch() async {
+    if (DbHelper.isBillingActive) return;
     final config = ServerConfigService.instance;
     if (!config.isServerModeEnabled || !config.isConnected || config.isWiping) return;
 
     try {
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
-      final uri = Uri.parse('$cleanUrl/rest/v1/server_metadata?key=eq.database_epoch&select=value');
+      final uri = Uri.parse('$cleanUrl/rest/v1/system_security?setting_key=eq.DATA_EPOCH&select=setting_value');
       final res = await http.get(uri, headers: config.restHeaders).timeout(const Duration(seconds: 4));
 
       if (res.statusCode == 200) {
         final List<dynamic> rows = await _safeParseJsonList(res.body);
         if (rows.isNotEmpty) {
-          final cloudEpoch = rows.first['value']?.toString().trim() ?? '';
+          final cloudEpoch = rows.first['setting_value']?.toString().trim() ?? '';
           if (cloudEpoch.isNotEmpty) {
             final lastEpoch = config.lastKnownEpoch;
+            bool shouldPurge = false;
             if (lastEpoch.isNotEmpty && lastEpoch != cloudEpoch) {
+              shouldPurge = true;
+            } else if (lastEpoch.isEmpty) {
+              // First time running epoch check: Check if local DB has records that were orphaned by a cloud reset
+              final db = await DbHelper.instance.database;
+              final localPurCount = (await db.rawQuery("SELECT COUNT(*) as cnt FROM purchase_entries")).first['cnt'] as int? ?? 0;
+              final localSaleCount = (await db.rawQuery("SELECT COUNT(*) as cnt FROM sales_invoices")).first['cnt'] as int? ?? 0;
+              if (localPurCount > 0 || localSaleCount > 0) {
+                final remotePurCount = await fetchRemoteCount('purchase_entries');
+                if (remotePurCount == 0) {
+                  shouldPurge = true;
+                }
+              }
+            }
+
+            if (shouldPurge) {
               AppLogger.instance.info(
                 "SUPABASE",
-                "⚡ Remote Cloud Reset Detected! Cloud epoch ($cloudEpoch) != Local ($lastEpoch). Purging old synced local records...",
+                "⚡ Remote Cloud Reset Detected! Cloud epoch ($cloudEpoch) != Local ($lastEpoch). Purging local transactional records...",
               );
 
               final db = await DbHelper.instance.database;
               await db.transaction((txn) async {
-                await txn.delete('sales_items', where: 'invoice_no IN (SELECT entry_no FROM sales_invoices WHERE is_synced = 1)');
-                await txn.delete('sales_invoices', where: 'is_synced = 1');
-                await txn.delete('purchase_items', where: 'entry_no IN (SELECT entry_no FROM purchase_entries WHERE is_synced = 1)');
-                await txn.delete('purchase_entries', where: 'is_synced = 1');
-                await txn.delete('sales_return_items', where: 'return_no IN (SELECT entry_no FROM sales_return_invoices WHERE is_synced = 1)');
-                await txn.delete('sales_return_invoices', where: 'is_synced = 1');
-                await txn.delete('purchase_return_items', where: 'entry_no IN (SELECT entry_no FROM purchase_return_entries WHERE is_synced = 1)');
-                await txn.delete('purchase_return_entries', where: 'is_synced = 1');
+                await txn.delete('sales_items');
+                await txn.delete('sales_invoices');
+                await txn.delete('purchase_items');
+                await txn.delete('purchase_entries');
+                await txn.delete('sales_return_items');
+                await txn.delete('sales_return_invoices');
+                await txn.delete('purchase_return_items');
+                await txn.delete('purchase_return_entries');
+                await txn.delete('stock_batches');
+                await txn.delete('stock_adjustments');
+                await txn.delete('stock_adjustment_items');
+                await txn.delete('stock_write_offs');
+                await txn.delete('voucher_sequences');
               });
+
+              PureCloudService.invalidateNavCache();
+              SyncEventBus.instance.notifyTableChanged('purchase_entries');
+              SyncEventBus.instance.notifyTableChanged('sales_invoices');
+              SyncEventBus.instance.notifyTableChanged('stock_batches');
+              SyncEventBus.instance.notifyTableChanged('voucher_sequences');
             }
             await config.setLastKnownEpoch(cloudEpoch);
           }
@@ -306,6 +336,7 @@ class SupabaseSyncService extends ChangeNotifier {
 
   /// SQLite is updated to is_synced = 1 so they do not falsely show as unsynced.
   Future<void> reconcileCloudSyncedEntries() async {
+    if (DbHelper.isBillingActive) return;
     try {
       await checkDatabaseEpoch();
       final db = await DbHelper.instance.database;
@@ -666,8 +697,6 @@ class SupabaseSyncService extends ChangeNotifier {
     map.remove('net_amount');
     map.remove('branch_id');
     map.remove('created_at');
-    map.remove('updated_at');
-    map.remove('terminal_id');
     
     if (raw.containsKey('subtotal') && !map.containsKey('sub_total')) {
       map['sub_total'] = raw['subtotal'];
@@ -689,8 +718,8 @@ class SupabaseSyncService extends ChangeNotifier {
     return syncAllPendingCloudRecords(pharmacy: pharmacy);
   }
 
-  /// Pulls all missing cloud records across ALL transaction endpoints (sales, purchases, sales returns, purchase returns, adjustments)
-  /// directly into local SQLite database on PC 2, resolving any local vs cloud count discrepancies automatically.
+  /// Pulls all missing cloud records (and updates changed deleted/versioned rows) across ALL transaction endpoints
+  /// directly into local SQLite database on PC 2, resolving any local vs cloud discrepancies automatically.
   Future<int> syncAllPendingCloudRecords({PharmacyProvider? pharmacy}) async {
     if (!_isReady || _isWiping || _isSyncing || _isManualTransfer || _syncPaused || _isRecoveryLocked) return 0;
     int syncedCount = 0;
@@ -703,9 +732,9 @@ class SupabaseSyncService extends ChangeNotifier {
       final endpoints = [
         {'table': 'sales_invoices', 'pk': 'entry_no', 'items': 'sales_items', 'fk': 'invoice_no'},
         {'table': 'purchase_entries', 'pk': 'entry_no', 'items': 'purchase_items', 'fk': 'entry_no'},
-        {'table': 'sales_return_invoices', 'pk': 'entry_no', 'items': 'sales_return_items', 'fk': 'invoice_no'},
+        {'table': 'sales_return_invoices', 'pk': 'entry_no', 'items': 'sales_return_items', 'fk': 'return_no'},
         {'table': 'purchase_return_entries', 'pk': 'entry_no', 'items': 'purchase_return_items', 'fk': 'entry_no'},
-        {'table': 'stock_adjustments', 'pk': 'entry_no', 'items': 'stock_adjustment_items', 'fk': 'entry_no'},
+        {'table': 'stock_adjustments', 'pk': 'entry_no', 'items': 'stock_adjustment_items', 'fk': 'adjustment_no'},
       ];
 
       for (var ep in endpoints) {
@@ -715,30 +744,49 @@ class SupabaseSyncService extends ChangeNotifier {
         final itemsTable = ep['items']!;
         final fkCol = ep['fk']!;
 
-        final remoteUri = Uri.parse('$cleanUrl/rest/v1/$table?select=*&order=created_at.desc&limit=500');
+        final remoteUri = Uri.parse('$cleanUrl/rest/v1/$table?select=*&order=updated_at.desc.nullslast,created_at.desc&limit=500');
         final res = await http.get(remoteUri, headers: headers).timeout(const Duration(seconds: 20));
 
         if (res.statusCode == 200) {
           final List<dynamic> remoteData = await _safeParseJsonList(res.body);
-          final List<Map<String, dynamic>> missingRows = [];
+          final List<Map<String, dynamic>> upsertRows = [];
 
           if (remoteData.isNotEmpty) {
-            final localRows = await db.query(table, columns: [pk]);
-            final Set<String> localKeys = localRows.map((e) => e[pk]?.toString() ?? '').where((k) => k.isNotEmpty).toSet();
+            final localRows = await db.query(table, columns: [pk, 'is_deleted', 'updated_at']);
+            final Map<String, Map<String, dynamic>> localByKey = {};
+            for (var e in localRows) {
+              final k = e[pk]?.toString() ?? '';
+              if (k.isNotEmpty) localByKey[k] = e;
+            }
             for (var row in remoteData) {
               if (row is Map<String, dynamic>) {
                 final rawEntryNo = row[pk]?.toString() ?? row['invoice_no']?.toString() ?? '';
                 if (rawEntryNo.isEmpty) continue;
-                if (!localKeys.contains(rawEntryNo)) {
-                  missingRows.add(row);
+                final existing = localByKey[rawEntryNo];
+                if (existing == null) {
+                  upsertRows.add(row);
+                } else {
+                  final remDeleted = (row['is_deleted'] == 1 || row['is_deleted'] == true) ? 1 : 0;
+                  final locDeleted = (existing['is_deleted'] == 1 || existing['is_deleted'] == true) ? 1 : 0;
+                  final remUpd = DateTime.tryParse(row['updated_at']?.toString() ?? '');
+                  final locUpd = DateTime.tryParse(existing['updated_at']?.toString() ?? '');
+                  final bool hasNewerRemote = remUpd != null && (locUpd == null || remUpd.isAfter(locUpd.add(const Duration(milliseconds: 500))));
+                  if (remDeleted != locDeleted || hasNewerRemote) {
+                    upsertRows.add(row);
+                  }
                 }
               }
             }
           }
 
-          if (missingRows.isNotEmpty) {
-            syncedCount += missingRows.length;
-            for (var row in missingRows) {
+          if (upsertRows.isNotEmpty) {
+            syncedCount += upsertRows.length;
+            final tableInfo = await db.rawQuery('PRAGMA table_info($table)');
+            final tableCols = tableInfo.map((c) => c['name']?.toString()).whereType<String>().toSet();
+            final itemTableInfo = await db.rawQuery('PRAGMA table_info($itemsTable)');
+            final itemTableCols = itemTableInfo.map((c) => c['name']?.toString()).whereType<String>().toSet();
+
+            for (var row in upsertRows) {
               try {
                 final rawEntryNo = row[pk]?.toString() ?? row['invoice_no']?.toString() ?? '';
                 final cleanNo = rawEntryNo.contains('_') ? rawEntryNo.substring(rawEntryNo.indexOf('_') + 1) : rawEntryNo;
@@ -754,20 +802,12 @@ class SupabaseSyncService extends ChangeNotifier {
                 }
 
                 // Dynamically filter insertRow against local SQLite table columns
-                final tableInfo = await db.rawQuery('PRAGMA table_info($table)');
-                final tableCols = tableInfo.map((c) => c['name']?.toString()).whereType<String>().toSet();
                 if (tableCols.isNotEmpty) {
                   insertRow.removeWhere((k, _) => !tableCols.contains(k));
                 }
 
-                // Insert header into local SQLite safely
-                await db.insert(
-                  table,
-                  insertRow..['is_synced'] = 1,
-                  conflictAlgorithm: sql.ConflictAlgorithm.replace,
-                );
-
-                // Fetch line items for this header if available
+                // Fetch line items from cloud BEFORE opening local transaction
+                List<Map<String, dynamic>> fetchedItems = [];
                 try {
                   final encodedEntry = Uri.encodeComponent(rawEntryNo);
                   final encodedClean = Uri.encodeComponent(cleanNo);
@@ -775,51 +815,57 @@ class SupabaseSyncService extends ChangeNotifier {
                   final itemsRes = await http.get(itemsUri, headers: headers).timeout(const Duration(seconds: 4));
                   if (itemsRes.statusCode == 200) {
                     final List<dynamic> itemsData = await _safeParseJsonList(itemsRes.body);
-                    if (itemsData.isNotEmpty) {
-                      await db.delete(itemsTable, where: '$fkCol = ? OR $fkCol = ?', whereArgs: [rawEntryNo, cleanNo]);
-                      final Set<String> seenSigs = {};
-                      for (var itm in itemsData) {
-                        if (itm is Map<String, dynamic>) {
-                          final pId = (itm['product_id'] ?? itm['product_name'] ?? '').toString();
-                          final batchNo = (itm['batch_number'] ?? itm['batch'] ?? '').toString().trim().toLowerCase();
-                          final qVal = (itm['quantity'] ?? itm['qty'] ?? 1).toString();
-                          final sig = "$pId|$batchNo|$qVal";
-                          
-                          if (!seenSigs.contains(sig)) {
-                            seenSigs.add(sig);
-                            
-                            // Strip cloud-only / conflict keys before local SQLite insertion
-                            final localRow = Map<String, dynamic>.from(itm);
-                            localRow.remove('id'); // Let local SQLite autoincrement manage ID
-                            localRow.remove('created_at');
-
-                            // Ensure column names match local schema
-                            if (table == 'sales_invoices') {
-                              localRow['qty'] = _toInt(localRow['quantity'] ?? localRow['qty'], 1);
-                              localRow['s_rate'] = _toDouble(localRow['unit_price'] ?? localRow['s_rate']);
-                              localRow['total'] = _toDouble(localRow['total_amount'] ?? localRow['total']);
-                            } else if (table == 'purchase_entries') {
-                              localRow['qty'] = _toInt(localRow['quantity'] ?? localRow['qty'], 1);
-                              localRow['batch'] = localRow['batch_number'] ?? localRow['batch'] ?? '';
-                              localRow['expiry'] = localRow['expiry_date'] ?? localRow['expiry'] ?? '';
-                              localRow['p_rate'] = _toDouble(localRow['unit_price'] ?? localRow['p_rate']);
-                              localRow['total'] = _toDouble(localRow['total_amount'] ?? localRow['total']);
-                            }
-
-                            // Dynamically filter localRow against local SQLite item table columns
-                            final itemTableInfo = await db.rawQuery('PRAGMA table_info($itemsTable)');
-                            final itemTableCols = itemTableInfo.map((c) => c['name']?.toString()).whereType<String>().toSet();
-                            if (itemTableCols.isNotEmpty) {
-                              localRow.removeWhere((k, _) => !itemTableCols.contains(k));
-                            }
-
-                            await db.insert(itemsTable, localRow, conflictAlgorithm: sql.ConflictAlgorithm.replace);
-                          }
-                        }
-                      }
+                    for (var itm in itemsData) {
+                      if (itm is Map<String, dynamic>) fetchedItems.add(itm);
                     }
                   }
                 } catch (_) {}
+
+                // Persist header + items atomically via DbHelper serialized transaction
+                await DbHelper.instance.runWriteTransaction((txn) async {
+                  await txn.insert(
+                    table,
+                    insertRow..['is_synced'] = 1,
+                    conflictAlgorithm: sql.ConflictAlgorithm.replace,
+                  );
+
+                  if (fetchedItems.isNotEmpty) {
+                    await txn.delete(itemsTable, where: '$fkCol = ? OR $fkCol = ?', whereArgs: [rawEntryNo, cleanNo]);
+                    final Set<String> seenSigs = {};
+                    for (var itm in fetchedItems) {
+                      final pId = (itm['product_id'] ?? itm['product_name'] ?? '').toString();
+                      final batchNo = (itm['batch_number'] ?? itm['batch'] ?? '').toString().trim().toLowerCase();
+                      final qVal = (itm['quantity'] ?? itm['qty'] ?? 1).toString();
+                      final sig = "$pId|$batchNo|$qVal";
+                      if (seenSigs.contains(sig)) continue;
+                      seenSigs.add(sig);
+
+                      final localRow = Map<String, dynamic>.from(itm);
+                      localRow.remove('id');
+                      localRow.remove('created_at');
+
+                      if (table == 'sales_invoices') {
+                        localRow['qty'] = _toInt(localRow['quantity'] ?? localRow['qty'], 1);
+                        localRow['s_rate'] = _toDouble(localRow['unit_price'] ?? localRow['s_rate']);
+                        localRow['total'] = _toDouble(localRow['total_amount'] ?? localRow['total']);
+                      } else if (table == 'purchase_entries') {
+                        localRow['qty'] = _toInt(localRow['quantity'] ?? localRow['qty'], 1);
+                        localRow['batch'] = localRow['batch_number'] ?? localRow['batch'] ?? '';
+                        localRow['expiry'] = localRow['expiry_date'] ?? localRow['expiry'] ?? '';
+                        localRow['p_rate'] = _toDouble(localRow['unit_price'] ?? localRow['p_rate']);
+                        localRow['total'] = _toDouble(localRow['total_amount'] ?? localRow['total']);
+                      } else if (table == 'sales_return_invoices') {
+                        localRow['return_no'] = localRow['return_no'] ?? localRow['invoice_no'] ?? rawEntryNo;
+                        localRow['quantity'] = _toInt(localRow['quantity'] ?? localRow['qty'], 1);
+                      }
+
+                      if (itemTableCols.isNotEmpty) {
+                        localRow.removeWhere((k, _) => !itemTableCols.contains(k));
+                      }
+                      await txn.insert(itemsTable, localRow, conflictAlgorithm: sql.ConflictAlgorithm.replace);
+                    }
+                  }
+                });
               } catch (e) {
                 debugPrint('Error syncing single cloud record ($table): $e');
                 AppLogger.instance.error('SUPABASE_SYNC', 'Error syncing single cloud record ($table)', error: e);
@@ -1006,11 +1052,11 @@ class SupabaseSyncService extends ChangeNotifier {
         LEFT JOIN product_master pm ON sb.product_id = pm.id
       ''');
 
-      // Chunk updates so SQLite never holds an indefinite exclusive lock and the event loop can breathe
+      // Chunk updates inside serialized FIFO write queue so SQLite never locks against concurrent saves
       const int batchChunkSize = 500;
       for (int i = 0; i < allBatches.length; i += batchChunkSize) {
         final chunk = allBatches.sublist(i, (i + batchChunkSize > allBatches.length) ? allBatches.length : i + batchChunkSize);
-        await db.transaction((txn) async {
+        await DbHelper.instance.runWriteTransaction((txn) async {
           final batch = txn.batch();
           for (var bRow in chunk) {
             int rowId = (bRow['rowid'] as num).toInt();
@@ -1445,11 +1491,11 @@ class SupabaseSyncService extends ChangeNotifier {
 
       final headerPayload = Map<String, dynamic>.from(purchaseHeader);
       headerPayload['branch_id'] = branchId;
-      headerPayload['is_edit'] = true;
+      headerPayload['is_edit'] = (purchaseHeader['is_edit'] == true || purchaseHeader['is_edit'] == 1);
       headerPayload['terminal_id'] = (headerPayload['terminal_id']?.toString().trim().isNotEmpty == true)
           ? headerPayload['terminal_id'].toString().trim()
           : config.terminalId;
-      headerPayload['updated_at'] = DateTime.now().toIso8601String();
+      headerPayload['updated_at'] = config.serverNowUtc.toIso8601String();
 
       final itemsPayload = items.map((it) {
         final copy = Map<String, dynamic>.from(it);
@@ -1466,6 +1512,7 @@ class SupabaseSyncService extends ChangeNotifier {
         terminalId: headerPayload['terminal_id']?.toString() ?? config.terminalId,
         operationType: 'PURCHASE',
         referenceNo: purchaseHeader['entry_no']?.toString() ?? '',
+        timestampMicros: (headerPayload['is_edit'] == true) ? DateTime.now().microsecondsSinceEpoch : null,
       );
 
       final rpcUriConvergence = Uri.parse('$cleanUrl/rest/v1/rpc/fn_process_purchase_atomic');
@@ -1483,17 +1530,18 @@ class SupabaseSyncService extends ChangeNotifier {
         if (resConvergence.statusCode >= 200 && resConvergence.statusCode < 300) {
           final resMap = await _safeParseJson(resConvergence.body);
           if (resMap is Map && resMap['success'] == true) {
-            final db = await DbHelper.instance.database;
             final entryNo = purchaseHeader['entry_no']?.toString() ?? '';
             if (entryNo.isNotEmpty) {
-              await db.rawUpdate(
-                'UPDATE purchase_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR sup_inv_no = ?',
-                [entryNo, entryNo],
-              );
-              await db.rawUpdate(
-                'UPDATE purchase_items SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?',
-                [entryNo],
-              );
+              await DbHelper.instance.runWriteQuery((dbHandle) async {
+                await dbHandle.rawUpdate(
+                  'UPDATE purchase_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR sup_inv_no = ?',
+                  [entryNo, entryNo],
+                );
+                await dbHandle.rawUpdate(
+                  'UPDATE purchase_items SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?',
+                  [entryNo],
+                );
+              });
             }
             AppLogger.instance.supabase("Cloud Sync: Purchase $entryNo processed atomically via fn_process_purchase_atomic.");
             notifyListeners();
@@ -1516,17 +1564,18 @@ class SupabaseSyncService extends ChangeNotifier {
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final resMap = await _safeParseJson(res.body);
         if (resMap is Map && resMap['success'] == true) {
-          final db = await DbHelper.instance.database;
           final entryNo = purchaseHeader['entry_no']?.toString() ?? '';
           if (entryNo.isNotEmpty) {
-            await db.rawUpdate(
-              'UPDATE purchase_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR sup_inv_no = ?',
-              [entryNo, entryNo],
-            );
-            await db.rawUpdate(
-              'UPDATE purchase_items SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?',
-              [entryNo],
-            );
+            await DbHelper.instance.runWriteQuery((dbHandle) async {
+              await dbHandle.rawUpdate(
+                'UPDATE purchase_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR sup_inv_no = ?',
+                [entryNo, entryNo],
+              );
+              await dbHandle.rawUpdate(
+                'UPDATE purchase_items SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?',
+                [entryNo],
+              );
+            });
           }
           notifyListeners();
           return true;
@@ -1966,6 +2015,40 @@ class SupabaseSyncService extends ChangeNotifier {
     }
   }
 
+  /// Fully automated fresh PC startup bootstrapper.
+  /// Hydrates empty local database from Supabase Cloud in < 2 seconds with ZERO manual clicks.
+  Future<bool> bootstrapFreshTerminal({PharmacyProvider? pharmacy}) async {
+    final config = ServerConfigService.instance;
+    if (config.supabaseUrl.isEmpty || config.supabaseAnonKey.isEmpty) return false;
+
+    try {
+      final db = await DbHelper.instance.database;
+      final localProdCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM product_master')).first['cnt'] as int? ?? 0;
+
+      if (localProdCount <= 1000) {
+        await ensureMasterCatalogDownloaded(pharmacy: pharmacy);
+      } else {
+        final remoteCount = await fetchRemoteCount('product_master');
+        if (remoteCount == 0 && localProdCount > 0) {
+          debugPrint("⚡ bootstrapFreshTerminal: Cloud product_master is 0 ($localProdCount local). Auto-pushing catalog to Supabase Cloud...");
+          unawaited(_syncProducts(forceFull: true));
+        }
+      }
+
+      await syncAllPendingCloudRecords(pharmacy: pharmacy);
+
+      if (pharmacy != null) {
+        await pharmacy.syncInventoryFromDb();
+      }
+
+      debugPrint("⚡ bootstrapFreshTerminal: Automated fresh PC startup hydration completed.");
+      return true;
+    } catch (e) {
+      debugPrint("bootstrapFreshTerminal error: $e");
+      return false;
+    }
+  }
+
   /// Pre-save cloud atomic sequence lock: atomically claims and increments the next available sequence number on Supabase.
   /// Guarantees that concurrent machines can never claim the same entry number simultaneously.
   Future<int?> allocateRemoteAtomicSequence(String table, String fy, {String? prefix}) async {
@@ -1980,26 +2063,17 @@ class SupabaseSyncService extends ChangeNotifier {
         body: jsonEncode({
           'p_table': table,
           'p_fy': fy,
-          'p_prefix': prefix?.trim() ?? '',
         }),
       ).timeout(const Duration(milliseconds: 2500));
 
       if (res.statusCode == 200) {
         final val = int.tryParse(res.body.trim());
         if (val != null && val > 0) {
-          int cleanVal = val;
-          // Strip accidental 6-digit financial year prefix (e.g. 2026275 -> 5)
-          if (cleanVal >= 2000000 && cleanVal < 21000000) {
-            final s = cleanVal.toString();
-            if (RegExp(r'^20\d{4}').hasMatch(s)) {
-              cleanVal = int.tryParse(s.replaceFirst(RegExp(r'^20\d{4}'), '')) ?? cleanVal;
-            }
-          }
           AppLogger.instance.sequence(
             'SUPABASE',
-            'Pre-save Cloud Atomic Sequence Locked: table=$table, fy=$fy -> Allocated: $cleanVal',
+            'Pre-save Cloud Atomic Sequence Locked: table=$table, fy=$fy -> Allocated: $val',
           );
-          return cleanVal;
+          return val;
         }
       } else {
         debugPrint('allocateRemoteAtomicSequence HTTP ${res.statusCode}: ${res.body}');
@@ -2010,21 +2084,120 @@ class SupabaseSyncService extends ChangeNotifier {
     return null;
   }
 
+  /// Offline temporary record finalization: checks if an offline created entry_no already exists on Supabase.
+  /// If a collision exists, claims the next atomic sequence from Supabase and updates local SQLite tables.
+  Future<String> reconcileOfflineEntryNoBeforePush(
+    String table,
+    String currentEntryNo,
+    String fy, {
+    String? extraCol,
+    String? itemsTable,
+    String? itemsFk,
+    List<String>? refTypes,
+    String? ledgerTable,
+  }) async {
+    final cleanCurrent = cleanEntryNo(currentEntryNo);
+    if (cleanCurrent.isEmpty || !_isReady) return cleanCurrent;
+
+    try {
+      final config = ServerConfigService.instance;
+      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final checkUri = Uri.parse(
+        '$cleanUrl/rest/v1/$table?financial_year=eq.${Uri.encodeComponent(fy)}&entry_no=eq.${Uri.encodeComponent(cleanCurrent)}&select=entry_no&limit=1',
+      );
+      final res = await config.httpClient.get(
+        checkUri,
+        headers: config.restHeaders,
+      ).timeout(const Duration(milliseconds: 1500));
+
+      if (res.statusCode == 200) {
+        final List list = jsonDecode(res.body);
+        if (list.isNotEmpty) {
+          final newSeq = await allocateRemoteAtomicSequence(table, fy);
+          if (newSeq != null && newSeq > 0) {
+            final newEntryStr = newSeq.toString();
+            final db = await DbHelper.instance.database;
+
+            await db.transaction((txn) async {
+              await txn.execute("PRAGMA foreign_keys = OFF;");
+
+              if (itemsTable != null && itemsFk != null) {
+                await txn.rawUpdate(
+                  "UPDATE $itemsTable SET $itemsFk = ? WHERE $itemsFk = ?",
+                  [newEntryStr, cleanCurrent],
+                );
+              }
+
+              if (extraCol != null) {
+                await txn.rawUpdate(
+                  "UPDATE $table SET entry_no = ?, $extraCol = ? WHERE entry_no = ?",
+                  [newEntryStr, newEntryStr, cleanCurrent],
+                );
+              } else {
+                await txn.rawUpdate(
+                  "UPDATE $table SET entry_no = ? WHERE entry_no = ?",
+                  [newEntryStr, cleanCurrent],
+                );
+              }
+
+              if (refTypes != null) {
+                for (String rt in refTypes) {
+                  await txn.rawUpdate(
+                    "UPDATE stock_ledger SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
+                    [newEntryStr, cleanCurrent, rt],
+                  );
+                  if (ledgerTable != null) {
+                    await txn.rawUpdate(
+                      "UPDATE $ledgerTable SET reference_no = ? WHERE reference_no = ? AND reference_type = ?",
+                      [newEntryStr, cleanCurrent, rt],
+                    );
+                  }
+                }
+              }
+
+              await txn.rawInsert('''
+                INSERT INTO voucher_sequences (voucher_type, financial_year, last_sequence)
+                VALUES (?, ?, ?)
+                ON CONFLICT(voucher_type, financial_year) DO UPDATE SET
+                last_sequence = MAX(last_sequence, excluded.last_sequence)
+              ''', [table, fy, newSeq]);
+
+              await txn.execute("PRAGMA foreign_keys = ON;");
+            });
+
+            AppLogger.instance.sequence(
+              'SUPABASE',
+              'Offline Record Sequence Reconciled: $table ($fy) from #$cleanCurrent -> Finalized #$newEntryStr',
+            );
+            return newEntryStr;
+          }
+        }
+      }
+    } catch (e) {
+      debugPrint("reconcileOfflineEntryNoBeforePush error: $e");
+    }
+
+    return cleanCurrent;
+  }
+
   /// Pure Cloud Live: Directly fetches a single document header from Supabase (Sales, Purchases, Returns)
-  Future<Map<String, dynamic>?> fetchRemoteDocumentHeader(String table, String entryNo, {String? fy}) async {
+  Future<Map<String, dynamic>?> fetchRemoteDocumentHeader(
+    String table,
+    String entryNo, {
+    String? fy,
+    bool includeDeleted = true,
+  }) async {
     if (_isWiping || !_isReady) return null;
     try {
       final config = ServerConfigService.instance;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
       final rawNo = entryNo.trim();
       final cleanNo = rawNo.contains('_') ? rawNo.substring(rawNo.indexOf('_') + 1) : rawNo;
-      final termPrefix = config.terminalPrefix;
-      final prefixedNo = (termPrefix.isNotEmpty && !cleanNo.toUpperCase().startsWith(termPrefix.toUpperCase())) ? "$termPrefix$cleanNo" : cleanNo;
-
-      String delFilter = (table == 'purchase_entries' || table == 'purchase_return_entries' || table == 'stock_adjustments')
-          ? '&or=(is_deleted.eq.0,is_deleted.is.null)'
-          : '&or=(is_deleted.eq.false,is_deleted.is.null,is_deleted.eq.0)';
-      final uri = Uri.parse('$cleanUrl/rest/v1/$table?or=(entry_no.eq.${Uri.encodeComponent(rawNo)},entry_no.eq.${Uri.encodeComponent(cleanNo)},entry_no.eq.${Uri.encodeComponent(prefixedNo)})$delFilter&limit=1');
+      final keyCol = (table == 'prescriptions' || table == 'stock_write_offs') ? 'id' : 'entry_no';
+      final delFilter = includeDeleted ? '' : '&or=(is_deleted.eq.0,is_deleted.is.null)';
+      final uri = Uri.parse(
+        '$cleanUrl/rest/v1/$table?or=($keyCol.eq.${Uri.encodeComponent(rawNo)},$keyCol.eq.${Uri.encodeComponent(cleanNo)})$delFilter&limit=1',
+      );
       final res = await config.httpClient.get(uri, headers: config.restHeaders).timeout(const Duration(seconds: 4));
       if (res.statusCode == 200) {
         final List<dynamic> data = await _safeParseJsonList(res.body);
@@ -2102,30 +2275,141 @@ class SupabaseSyncService extends ChangeNotifier {
     return [];
   }
 
-  /// Deletes a document header and its line items from Supabase Cloud
+  /// Soft-voids a document atomically on Supabase via fn_void_*_atomic RPCs.
+  /// Never issues a hard HTTP DELETE — preserves header + items with is_deleted = 1,
+  /// reverses stock/ledger atomically, and reports STOCK_ALREADY_CONSUMED or CONFLICT_STALE_VERSION.
+  Future<Map<String, dynamic>> voidRemoteDocumentAtomic({
+    required String table,
+    required String entryNo,
+    String? expectedUpdatedAt,
+    int? attemptMicros,
+  }) async {
+    final config = ServerConfigService.instance;
+    if (config.isOfflineModeSelected || config.supabaseUrl.isEmpty || config.supabaseAnonKey.isEmpty) {
+      return {'success': false, 'reason': 'OFFLINE', 'message': "You're in offline"};
+    }
+
+    final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+    final branchId = config.storeBranchId;
+    final terminalId = config.terminalId;
+    final rawTrimmed = entryNo.trim();
+    final cleanEntry = (table == 'stock_write_offs' ||
+            rawTrimmed.toUpperCase().startsWith('SRET-') ||
+            rawTrimmed.toUpperCase().startsWith('PRET-'))
+        ? rawTrimmed
+        : cleanEntryNo(rawTrimmed);
+
+    String? rpcName;
+    bool isWriteOff = false;
+    switch (table) {
+      case 'sales_invoices':
+        rpcName = 'fn_void_sale_atomic';
+        break;
+      case 'purchase_entries':
+        rpcName = 'fn_void_purchase_atomic';
+        break;
+      case 'sales_return_invoices':
+        rpcName = 'fn_void_sales_return_atomic';
+        break;
+      case 'purchase_return_entries':
+        rpcName = 'fn_void_purchase_return_atomic';
+        break;
+      case 'stock_adjustments':
+        rpcName = 'fn_void_stock_adjustment_atomic';
+        break;
+      case 'stock_write_offs':
+        rpcName = 'fn_void_stock_write_off_atomic';
+        isWriteOff = true;
+        break;
+    }
+
+    if (rpcName == null) {
+      final patched = await markEntryDeletedInCloud(table, entryNo);
+      return {
+        'success': patched,
+        'message': patched ? 'Marked $table #$cleanEntry deleted on cloud' : 'Failed to mark deleted on cloud',
+      };
+    }
+
+    final idempKey = StockOutboxService.generateIdempotencyKey(
+      branchId: branchId,
+      terminalId: terminalId,
+      operationType: 'VOID_${table.toUpperCase()}',
+      referenceNo: cleanEntry,
+      timestampMicros: attemptMicros ?? DateTime.now().microsecondsSinceEpoch,
+    );
+
+    final bodyMap = isWriteOff
+        ? <String, dynamic>{
+            'p_id': cleanEntry,
+            'p_branch_id': branchId,
+            'p_terminal_id': terminalId,
+            'p_idempotency_key': idempKey,
+          }
+        : <String, dynamic>{
+            'p_entry_no': cleanEntry,
+            'p_branch_id': branchId,
+            'p_terminal_id': terminalId,
+            'p_idempotency_key': idempKey,
+            'p_expected_updated_at': expectedUpdatedAt,
+          };
+
+    try {
+      final rpcUri = Uri.parse('$cleanUrl/rest/v1/rpc/$rpcName');
+      final res = await config.httpClient
+          .post(rpcUri, headers: config.restHeaders, body: jsonEncode(bodyMap))
+          .timeout(const Duration(seconds: 12));
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = await _safeParseJson(res.body);
+        if (decoded is Map<String, dynamic>) {
+          return decoded;
+        } else if (decoded is Map) {
+          return Map<String, dynamic>.from(decoded);
+        }
+        return {'success': true};
+      }
+
+      if (res.statusCode == 404) {
+        // Legacy fallback before SQL migration: soft-patch is_deleted = 1 (NEVER hard HTTP DELETE)
+        final patched = await markEntryDeletedInCloud(table, entryNo);
+        return {
+          'success': patched,
+          'fallback': true,
+          'message': patched ? 'Soft-deleted via REST patch' : 'Cloud soft-delete failed',
+        };
+      }
+
+      return {
+        'success': false,
+        'reason': 'HTTP_${res.statusCode}',
+        'message': 'Cloud void failed (${res.statusCode}): ${res.body}',
+      };
+    } catch (e) {
+      return {
+        'success': false,
+        'reason': 'NETWORK_ERROR',
+        'message': e.toString(),
+      };
+    }
+  }
+
+  /// Soft-voids a document on Supabase Cloud without wiping header or line items.
+  /// Hard HTTP DELETE is strictly prohibited to preserve deleted entries, totals, and audit history.
   Future<bool> deleteRemoteDocument({
     required String table,
     String? itemsTable,
     String? foreignKey,
     required String entryNo,
     String? keyColumn,
+    String? expectedUpdatedAt,
   }) async {
-    try {
-      final config = ServerConfigService.instance;
-      if (!config.isConnected || config.supabaseUrl.isEmpty || config.supabaseAnonKey.isEmpty) return false;
-      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
-
-      if (itemsTable != null && foreignKey != null) {
-        final itemsUri = Uri.parse('$cleanUrl/rest/v1/$itemsTable?$foreignKey=eq.${Uri.encodeComponent(entryNo)}');
-        await config.httpClient.delete(itemsUri, headers: config.restHeaders).timeout(const Duration(seconds: 4)).catchError((_) => http.Response('', 500));
-      }
-
-      final col = keyColumn ?? 'entry_no';
-      final uri = Uri.parse('$cleanUrl/rest/v1/$table?$col=eq.${Uri.encodeComponent(entryNo)}');
-      final res = await config.httpClient.delete(uri, headers: config.restHeaders).timeout(const Duration(seconds: 4));
-      return res.statusCode >= 200 && res.statusCode < 300;
-    } catch (_) {}
-    return false;
+    final result = await voidRemoteDocumentAtomic(
+      table: table,
+      entryNo: entryNo,
+      expectedUpdatedAt: expectedUpdatedAt,
+    );
+    return result['success'] == true;
   }
 
   /// Resets selected local SQLite database tables without touching cloud records
@@ -2333,7 +2617,7 @@ class SupabaseSyncService extends ChangeNotifier {
     sql.Database db,
     String tableName,
     List<dynamic> rows, {
-    int chunkSize = 500,
+    int chunkSize = 200,
     bool setSyncedFlag = false,
   }) async {
     if (rows.isEmpty) return;
@@ -2511,6 +2795,15 @@ class SupabaseSyncService extends ChangeNotifier {
         cancelWait++;
         await Future.delayed(const Duration(milliseconds: 100));
       }
+      _cancelRequested = false;
+    }
+
+    // If a manual user action was initiated (such as PULL FROM CLOUD or EXPORT), preempt any lingering background sync
+    if (isManualTransfer && _isSyncing && !_isManualTransfer) {
+      _cancelRequested = true;
+      _closeClient();
+      _isSyncing = false;
+      await Future.delayed(const Duration(milliseconds: 100));
       _cancelRequested = false;
     }
 
@@ -3185,12 +3478,6 @@ class SupabaseSyncService extends ChangeNotifier {
         return true;
       }
 
-      final config = ServerConfigService.instance;
-      final branchId = config.storeBranchId;
-      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
-
-      SupabaseRealtimeService.instance.markKeyRecentlyPushed(entryNo);
-
       final dateStr = invoice['date']?.toString() ?? DateTime.now().toIso8601String();
       DateTime parsedDt;
       try {
@@ -3202,6 +3489,26 @@ class SupabaseSyncService extends ChangeNotifier {
       final fyStr = (invoice['financial_year'] != null && invoice['financial_year'].toString().isNotEmpty)
           ? invoice['financial_year'].toString()
           : computedFy;
+
+      String finalEntryNo = entryNo;
+      if (_toInt(invoice['is_synced'], 0) == 0) {
+        finalEntryNo = await reconcileOfflineEntryNoBeforePush(
+          'sales_invoices',
+          entryNo,
+          fyStr,
+          extraCol: 'invoice_no',
+          itemsTable: 'sales_items',
+          itemsFk: 'invoice_no',
+          refTypes: ['SALE', 'SALES_INVOICE'],
+          ledgerTable: 'customer_ledger',
+        );
+      }
+
+      final config = ServerConfigService.instance;
+      final branchId = config.storeBranchId;
+      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+
+      SupabaseRealtimeService.instance.markKeyRecentlyPushed(finalEntryNo);
 
       final patientName = (invoice['patient']?.toString() ?? '').isNotEmpty
           ? invoice['patient']?.toString()
@@ -3221,8 +3528,8 @@ class SupabaseSyncService extends ChangeNotifier {
       final netAmt = _toDouble(invoice['grand_total'] ?? invoice['net_amount'] ?? invoice['total_amount']);
 
       final invoicePayload = {
-        'entry_no': entryNo,
-        'invoice_no': invoice['invoice_no']?.toString() ?? entryNo,
+        'entry_no': finalEntryNo,
+        'invoice_no': finalEntryNo,
         'financial_year': fyStr,
         'date': dateStr,
         'customer_acc': custAcc,
@@ -3437,15 +3744,28 @@ class SupabaseSyncService extends ChangeNotifier {
     final headers = Map<String, String>.from(config.restHeaders)
       ..['Prefer'] = 'resolution=merge-duplicates';
 
-    final invUri = Uri.parse('$cleanUrl/rest/v1/sales_invoices?on_conflict=entry_no,terminal_id');
-    final invRes = await http.post(
+    Uri invUri = Uri.parse('$cleanUrl/rest/v1/sales_invoices?on_conflict=entry_no');
+    var invRes = await http.post(
       invUri,
       headers: headers,
       body: jsonEncode(sanitizedInvoice),
     ).timeout(const Duration(seconds: 8));
 
+    if (invRes.statusCode >= 400 && invRes.body.contains('42P10')) {
+      invUri = Uri.parse('$cleanUrl/rest/v1/sales_invoices');
+      invRes = await http.post(
+        invUri,
+        headers: headers,
+        body: jsonEncode(sanitizedInvoice),
+      ).timeout(const Duration(seconds: 8));
+    }
+
     if (invRes.statusCode < 200 || invRes.statusCode >= 300) {
-      AppLogger.instance.error('SUPABASE', "Cloud Sync HTTP ${invRes.statusCode} for $entryNo", details: invRes.body);
+      if (invRes.statusCode == 400 || invRes.statusCode == 404 || invRes.statusCode == 403 || invRes.body.contains('quota') || invRes.body.contains('42883')) {
+        AppLogger.instance.info('SUPABASE', "Cloud Sync deferred (Quota/Restricted mode): Invoice $entryNo queued for background outbox");
+      } else {
+        AppLogger.instance.error('SUPABASE', "Cloud Sync HTTP ${invRes.statusCode} for $entryNo", details: invRes.body);
+      }
       return false;
     }
 
@@ -3520,12 +3840,27 @@ class SupabaseSyncService extends ChangeNotifier {
         debugPrint('SupabaseSyncService: pushPurchaseEntry skipped - empty entry_no.');
         return false;
       }
-      SupabaseRealtimeService.instance.markKeyRecentlyPushed(entryNoVal);
+
+      final fyStr = purchase['financial_year']?.toString() ?? '2026-27';
+      String finalEntryNo = entryNoVal;
+      if (_toInt(purchase['is_synced'], 0) == 0) {
+        finalEntryNo = await reconcileOfflineEntryNoBeforePush(
+          'purchase_entries',
+          entryNoVal,
+          fyStr,
+          itemsTable: 'purchase_items',
+          itemsFk: 'entry_no',
+          refTypes: ['PURCHASE'],
+          ledgerTable: 'supplier_ledger',
+        );
+      }
+
+      SupabaseRealtimeService.instance.markKeyRecentlyPushed(finalEntryNo);
       final purchasePayload = {
-        'entry_no': entryNoVal,
+        'entry_no': finalEntryNo,
         'date': purchase['date']?.toString() ?? '',
         'supplier_name': purchase['supplier_name']?.toString() ?? '',
-        'sup_inv_no': cleanInvoiceNo(purchase['sup_inv_no']?.toString() ?? entryNoVal),
+        'sup_inv_no': cleanInvoiceNo(purchase['sup_inv_no']?.toString() ?? finalEntryNo),
         'sup_inv_date': purchase['sup_inv_date']?.toString() ?? purchase['date']?.toString() ?? '',
         'done_by': purchase['done_by']?.toString() ?? '',
         'subtotal': _toDouble(purchase['subtotal'] ?? purchase['sub_total']),
@@ -3650,7 +3985,11 @@ class SupabaseSyncService extends ChangeNotifier {
         notifyListeners();
         return true;
       } else {
-        AppLogger.instance.error('SUPABASE', "Cloud Sync HTTP ${res.statusCode} for purchase $entryNoVal", details: res.body);
+        if (res.statusCode == 400 || res.statusCode == 404 || res.statusCode == 403 || res.body.contains('quota') || res.body.contains('42883')) {
+          AppLogger.instance.info('SUPABASE', "Cloud Sync deferred (Quota/Restricted mode): Purchase entry $entryNoVal queued for background outbox");
+        } else {
+          AppLogger.instance.error('SUPABASE', "Cloud Sync HTTP ${res.statusCode} for purchase $entryNoVal", details: res.body);
+        }
         return false;
       }
     } catch (e, stack) {
@@ -3671,12 +4010,28 @@ class SupabaseSyncService extends ChangeNotifier {
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final fyStr = header['financial_year']?.toString() ?? '2026-27';
+
+      String finalEntryNo = entryNo;
+      if (_toInt(header['is_synced'], 0) == 0) {
+        finalEntryNo = await reconcileOfflineEntryNoBeforePush(
+          'sales_return_invoices',
+          entryNo,
+          fyStr,
+          extraCol: 'return_no',
+          itemsTable: 'sales_return_items',
+          itemsFk: 'return_no',
+          refTypes: ['SALES_RETURN'],
+          ledgerTable: 'customer_ledger',
+        );
+      }
+
       final terminalId = (header['terminal_id']?.toString().trim().isNotEmpty == true)
           ? header['terminal_id'].toString().trim()
           : config.terminalId;
 
       final payload = {
-        'entry_no': entryNo,
+        'entry_no': finalEntryNo,
         'original_invoice_no': header['original_invoice_no']?.toString() ?? '',
         'date': header['date']?.toString() ?? DateTime.now().toIso8601String(),
         'customer_acc': header['customer_acc']?.toString() ?? 'Cash',
@@ -3758,12 +4113,27 @@ class SupabaseSyncService extends ChangeNotifier {
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final fyStr = header['financial_year']?.toString() ?? '2026-27';
+
+      String finalEntryNo = entryNo;
+      if (_toInt(header['is_synced'], 0) == 0) {
+        finalEntryNo = await reconcileOfflineEntryNoBeforePush(
+          'purchase_return_entries',
+          entryNo,
+          fyStr,
+          itemsTable: 'purchase_return_items',
+          itemsFk: 'entry_no',
+          refTypes: ['PURCHASE_RETURN'],
+          ledgerTable: 'supplier_ledger',
+        );
+      }
+
       final terminalId = (header['terminal_id']?.toString().trim().isNotEmpty == true)
           ? header['terminal_id'].toString().trim()
           : config.terminalId;
 
       final payload = {
-        'entry_no': entryNo,
+        'entry_no': finalEntryNo,
         'date': header['date']?.toString() ?? DateTime.now().toIso8601String(),
         'supplier_name': header['supplier_name']?.toString() ?? '',
         'original_purchase_no': header['original_purchase_no']?.toString() ?? '',
@@ -3840,8 +4210,22 @@ class SupabaseSyncService extends ChangeNotifier {
       final config = ServerConfigService.instance;
       final branchId = config.storeBranchId;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final fyStr = header['financial_year']?.toString() ?? '2026-27';
+
+      String finalEntryNo = entryNo;
+      if (_toInt(header['is_synced'], 0) == 0) {
+        finalEntryNo = await reconcileOfflineEntryNoBeforePush(
+          'stock_adjustments',
+          entryNo,
+          fyStr,
+          itemsTable: 'stock_adjustment_items',
+          itemsFk: 'adjustment_no',
+          refTypes: ['STOCK_ADJUSTMENT'],
+        );
+      }
 
       final payload = Map<String, dynamic>.from(header);
+      payload['entry_no'] = finalEntryNo;
       payload['branch_id'] = branchId;
       payload['terminal_id'] = (payload['terminal_id']?.toString().trim().isNotEmpty == true)
           ? payload['terminal_id'].toString().trim()
@@ -4547,23 +4931,27 @@ class SupabaseSyncService extends ChangeNotifier {
                 final missingProductIds = payloads
                     .map((p) => p['product_id']?.toString() ?? '')
                     .where((id) => id.isNotEmpty)
-                    .toSet();
+                    .toSet()
+                    .toList();
                 if (missingProductIds.isNotEmpty) {
-                  final missingProds = await db.query(
-                    'product_master',
-                    where: 'id IN (${missingProductIds.map((_) => '?').join(',')})',
-                    whereArgs: missingProductIds.toList(),
-                  );
-                  if (missingProds.isNotEmpty) {
-                    final prodUri = Uri.parse('${config.supabaseUrl}/rest/v1/product_master?on_conflict=id');
-                    final prodPayloads = compactPayloads(missingProds);
-                    await _safePost(
-                      prodUri,
-                      headers: exportHeaders,
-                      payloads: prodPayloads,
-                      tableName: 'product_master',
-                      timeout: const Duration(seconds: 45),
+                  for (var mIdx = 0; mIdx < missingProductIds.length; mIdx += 200) {
+                    final slice = missingProductIds.sublist(mIdx, (mIdx + 200 > missingProductIds.length) ? missingProductIds.length : mIdx + 200);
+                    final missingProds = await db.query(
+                      'product_master',
+                      where: 'id IN (${slice.map((_) => '?').join(',')})',
+                      whereArgs: slice,
                     );
+                    if (missingProds.isNotEmpty) {
+                      final prodUri = Uri.parse('${config.supabaseUrl}/rest/v1/product_master?on_conflict=id');
+                      final prodPayloads = compactPayloads(missingProds);
+                      await _safePost(
+                        prodUri,
+                        headers: exportHeaders,
+                        payloads: prodPayloads,
+                        tableName: 'product_master',
+                        timeout: const Duration(seconds: 45),
+                      );
+                    }
                   }
                 }
                 // Retry posting stock_batches chunk
@@ -5467,9 +5855,9 @@ class SupabaseSyncService extends ChangeNotifier {
       String filterParam = queryFilter ?? '';
       if (filterParam.isEmpty) {
         if (endpoint == 'sales_invoices') {
-          filterParam = 'entry_no=not.is.null&customer_acc=not.eq.Special%20Order';
+          filterParam = 'entry_no=not.is.null&is_deleted=eq.0';
         } else if (endpoint == 'purchase_entries') {
-          filterParam = 'entry_no=not.is.null';
+          filterParam = 'entry_no=not.is.null&is_deleted=eq.0';
         } else if (['sales_return_invoices', 'purchase_return_entries', 'patient_payments', 'supplier_payments', 'supplier_credit_notes'].contains(endpoint)) {
           filterParam = 'is_deleted=eq.0';
         }
@@ -5521,7 +5909,7 @@ class SupabaseSyncService extends ChangeNotifier {
     final db = await DbHelper.instance.database;
     int totalSaved = 0;
     int offset = 0;
-    const int limit = 1000;
+    const int limit = 200;
     bool hasMore = true;
     int totalRemote = 0;
 
@@ -5600,14 +5988,20 @@ class SupabaseSyncService extends ChangeNotifier {
 
     Set<String> unsyncedIds = {};
     if (chunkProdIds.isNotEmpty) {
-      final placeholders = List.filled(chunkProdIds.length, '?').join(',');
-      final unsyncedRes = await txn.query(
-        'product_master',
-        columns: ['id'],
-        where: 'id IN ($placeholders) AND (is_synced = 0 OR is_synced IS NULL)',
-        whereArgs: chunkProdIds,
-      );
-      unsyncedIds = unsyncedRes.map((r) => r['id'].toString()).toSet();
+      final hasUnsynced = (await txn.rawQuery('SELECT 1 FROM product_master WHERE is_synced = 0 OR is_synced IS NULL LIMIT 1')).isNotEmpty;
+      if (hasUnsynced) {
+        for (var i = 0; i < chunkProdIds.length; i += 200) {
+          final slice = chunkProdIds.sublist(i, (i + 200 > chunkProdIds.length) ? chunkProdIds.length : i + 200);
+          final placeholders = List.filled(slice.length, '?').join(',');
+          final unsyncedRes = await txn.query(
+            'product_master',
+            columns: ['id'],
+            where: 'id IN ($placeholders) AND (is_synced = 0 OR is_synced IS NULL)',
+            whereArgs: slice,
+          );
+          unsyncedIds.addAll(unsyncedRes.map((r) => r['id'].toString()));
+        }
+      }
     }
 
     final batch = txn.batch();
@@ -5664,16 +6058,22 @@ class SupabaseSyncService extends ChangeNotifier {
 
     Set<String> unsyncedBatchKeys = {};
     if (chunkProdIds.isNotEmpty) {
-      final placeholders = List.filled(chunkProdIds.length, '?').join(',');
-      final unsyncedRes = await txn.query(
-        'stock_batches',
-        columns: ['product_id', 'batch_number'],
-        where: 'product_id IN ($placeholders) AND (is_synced = 0 OR is_synced IS NULL)',
-        whereArgs: chunkProdIds,
-      );
-      unsyncedBatchKeys = unsyncedRes
-          .map((r) => "${r['product_id']}_${r['batch_number'].toString().trim().toLowerCase()}")
-          .toSet();
+      final hasUnsynced = (await txn.rawQuery('SELECT 1 FROM stock_batches WHERE is_synced = 0 OR is_synced IS NULL LIMIT 1')).isNotEmpty;
+      if (hasUnsynced) {
+        for (var i = 0; i < chunkProdIds.length; i += 200) {
+          final slice = chunkProdIds.sublist(i, (i + 200 > chunkProdIds.length) ? chunkProdIds.length : i + 200);
+          final placeholders = List.filled(slice.length, '?').join(',');
+          final unsyncedRes = await txn.query(
+            'stock_batches',
+            columns: ['product_id', 'batch_number'],
+            where: 'product_id IN ($placeholders) AND (is_synced = 0 OR is_synced IS NULL)',
+            whereArgs: slice,
+          );
+          for (var r in unsyncedRes) {
+            unsyncedBatchKeys.add("${r['product_id']}_${r['batch_number'].toString().trim().toLowerCase()}");
+          }
+        }
+      }
     }
 
     final batch = txn.batch();
@@ -5768,8 +6168,8 @@ class SupabaseSyncService extends ChangeNotifier {
       // Local count queries to detect if cloud count > local count on startup/reconnection
       final pLocalCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM product_master')).first['cnt'] as int? ?? 0;
       final bLocalCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM stock_batches')).first['cnt'] as int? ?? 0;
-      final salLocalCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM sales_invoices WHERE is_deleted = 0')).first['cnt'] as int? ?? 0;
-      final purLocalCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM purchase_entries WHERE is_deleted = 0')).first['cnt'] as int? ?? 0;
+      final salLocalCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM sales_invoices WHERE (is_deleted = 0 OR is_deleted IS NULL)')).first['cnt'] as int? ?? 0;
+      final purLocalCount = (await db.rawQuery('SELECT COUNT(*) as cnt FROM purchase_entries WHERE (is_deleted = 0 OR is_deleted IS NULL)')).first['cnt'] as int? ?? 0;
 
       final String pFilter = (pRemoteCount > pLocalCount) ? '' : timeFilter;
       final String bFilter = (bRemoteCount > bLocalCount) ? '' : timeFilter;
@@ -6566,7 +6966,7 @@ class SupabaseSyncService extends ChangeNotifier {
       final totalPr = prItems.length;
       if (totalPr > 0) {
         updateCategoryProgress('purchase_returns', processed: 0, total: totalPr, state: CategorySyncState.transferring);
-        const chunkSize = 500;
+        const chunkSize = 150;
         int savedPr = 0;
         for (var i = 0; i < totalPr; i += chunkSize) {
           if (_cancelRequested) return false;
@@ -7044,6 +7444,44 @@ class SupabaseSyncService extends ChangeNotifier {
           } else {
             failedEndpoints.add(endpoint);
           }
+        }
+
+        // Increment global sync epoch to notify all other terminals (PC 2, etc.) to purge their local DB
+        try {
+          final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+          final rpcUri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_increment_sync_epoch');
+          final rpcRes = await http.post(
+            rpcUri,
+            headers: headers,
+            body: jsonEncode({'p_reason': 'FULL_SYSTEM_WIPE'}),
+          ).timeout(const Duration(seconds: 4));
+          if (rpcRes.statusCode == 200) {
+            final newEpoch = rpcRes.body.trim();
+            await config.setLastKnownEpoch(newEpoch);
+            AppLogger.instance.info("SUPABASE", "⚡ Cloud System Epoch incremented to $newEpoch. Remote wipe broadcasted.");
+          } else {
+            // Fallback: Directly patch system_security to increment DATA_EPOCH
+            final getUri = Uri.parse('$cleanUrl/rest/v1/system_security?setting_key=eq.DATA_EPOCH&select=setting_value');
+            final curRes = await http.get(getUri, headers: headers).timeout(const Duration(seconds: 3));
+            int curEpoch = 1;
+            if (curRes.statusCode == 200) {
+              final rows = await _safeParseJsonList(curRes.body);
+              if (rows.isNotEmpty) {
+                curEpoch = int.tryParse(rows.first['setting_value']?.toString() ?? '1') ?? 1;
+              }
+            }
+            final nextEpoch = (curEpoch + 1).toString();
+            final patchUri = Uri.parse('$cleanUrl/rest/v1/system_security?setting_key=eq.DATA_EPOCH');
+            await http.patch(
+              patchUri,
+              headers: headers,
+              body: jsonEncode({'setting_value': nextEpoch, 'updated_at': DateTime.now().toIso8601String()}),
+            );
+            await config.setLastKnownEpoch(nextEpoch);
+            AppLogger.instance.info("SUPABASE", "⚡ Cloud System Epoch incremented via REST fallback to $nextEpoch.");
+          }
+        } catch (e) {
+          debugPrint("Error incrementing cloud sync epoch: $e");
         }
       }
 

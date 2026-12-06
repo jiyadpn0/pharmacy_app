@@ -2,9 +2,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../services/blocking_dependency_service.dart';
+import '../services/server_config_service.dart';
+import '../services/supabase_sync_service.dart';
 import '../utils/app_formatters.dart';
 import '../utils/theme_constants.dart';
 import '../widgets/app_strict_autocomplete.dart';
+import '../widgets/pin_unlock_dialog.dart';
 
 class QuickAdjustDialog extends StatefulWidget {
   const QuickAdjustDialog({super.key});
@@ -71,6 +76,7 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
   }
 
   Future<void> _saveAdjustment() async {
+    if (_isLoading) return;
     if (_selectedBatch == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("Please select a valid product and batch")),
@@ -110,12 +116,25 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
       return;
     }
 
-    setState(() => _isLoading = true);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (provider.securityToggles['require_pin_stock_adjustments'] == true) {
+      final isUnlocked = await PinUnlockDialog.show(
+        context,
+        provider,
+        title: "Authorization Required",
+        message: "Enter Master PIN to save quick stock adjustment.",
+      );
+      if (!mounted || !isUnlocked) return;
+    }
+
+    setState(() => _isLoading = true);
 
     try {
       final int pack = _selectedBatch!.packSize > 0 ? _selectedBatch!.packSize : 1;
-      
+
       // 4-Tier Rate Selection Hierarchy for Stock Adjustments
       final rates = await provider.getAdjustmentRates(
         productId: _selectedBatch!.id,
@@ -124,8 +143,8 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
         defaultSaleRate: _selectedBatch!.salePrice,
       );
       final double batchLandingCost = rates['landingCost'] ?? _selectedBatch!.landingCost;
-      final double unitLandingCost = batchLandingCost > 0 
-          ? (batchLandingCost / pack) 
+      final double unitLandingCost = batchLandingCost > 0
+          ? (batchLandingCost / pack)
           : (_selectedBatch!.purchaseRate > 0 ? (_selectedBatch!.purchaseRate / pack) : (_selectedBatch!.mrp / pack));
 
       final adjustmentItem = StockAdjustmentItem(
@@ -138,7 +157,23 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
       final finalDoneBy = _doneByCtrl.text.trim().isEmpty ? "ADMIN" : _doneByCtrl.text.trim();
       final finalReason = _reasonCtrl.text.trim().isEmpty ? "PHYSICAL VERIFICATION" : _reasonCtrl.text.trim();
 
-      final nextNo = await provider.getNextAdjustmentNo();
+      String nextNo = "";
+      try {
+        if (ServerConfigService.instance.isConnected) {
+          final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
+            'stock_adjustments',
+            provider.selectedFinancialYear,
+          );
+          if (allocated != null && allocated > 0) {
+            nextNo = allocated.toString();
+          }
+        }
+      } catch (_) {}
+      if (nextNo.isEmpty) {
+        nextNo = await provider.getNextAdjustmentNo();
+      }
+      if (!mounted) return;
+
       final adjustment = StockAdjustment(
         entryNo: nextNo,
         date: DateTime.now(),
@@ -146,18 +181,29 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
         reason: finalReason.toUpperCase(),
         items: [adjustmentItem],
         grandTotal: variance * unitLandingCost,
+        financialYear: provider.selectedFinancialYear,
       );
 
-      await provider.saveStockAdjustment(adjustment);
+      final res = await PharmacyConvergenceHelper.saveOrEditStockAdjustment(
+        context,
+        provider,
+        adjustment,
+        isEditMode: false,
+      );
+      final assignedNo = res['entry_no']?.toString() ?? nextNo;
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Stock adjusted (${variance > 0 ? '+$variance' : '$variance'} units) successfully!"),
+            content: Text("Stock adjusted #$assignedNo (${variance > 0 ? '+$variance' : '$variance'} units) successfully!"),
             backgroundColor: Colors.green.shade800,
           ),
         );
         Navigator.of(context).pop();
+      }
+    } on BlockingEntriesException catch (blk) {
+      if (mounted) {
+        await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
       }
     } catch (e) {
       if (mounted) {
@@ -174,6 +220,8 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
     final provider = Provider.of<PharmacyProvider>(context);
+    final bool isOfflineBlocked = ServerConfigService.instance.isOfflineModeSelected ||
+        !ServerConfigService.instance.isConnected;
 
     final int totalStock = _selectedProduct == null
         ? 0
@@ -203,6 +251,14 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
                   "Quick Stock Adjustment",
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: c.primaryText),
                 ),
+                if (isOfflineBlocked) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(color: Colors.orange.shade800, borderRadius: BorderRadius.circular(4)),
+                    child: const Text("OFFLINE (READ-ONLY)", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 9)),
+                  ),
+                ],
               ],
             ),
             const Divider(height: 24, thickness: 1),
@@ -528,9 +584,12 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
                 ElevatedButton.icon(
                   onPressed: _isLoading ? null : _saveAdjustment,
                   icon: const Icon(Icons.check, size: 16, color: Colors.white),
-                  label: const Text("SAVE ADJUSTMENT", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white)),
+                  label: Text(
+                    isOfflineBlocked ? "OFFLINE (READ-ONLY)" : "SAVE ADJUSTMENT",
+                    style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
+                  ),
                   style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.green.shade700,
+                    backgroundColor: isOfflineBlocked ? Colors.grey.shade600 : Colors.green.shade700,
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
                   ),

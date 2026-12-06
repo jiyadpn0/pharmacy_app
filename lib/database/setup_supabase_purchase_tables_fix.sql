@@ -181,16 +181,18 @@ BEGIN
     WHERE voucher_type = v_voucher_key AND financial_year = v_clean_fy
     FOR UPDATE;
 
-    v_max_existing := public.get_max_entry_sequence(p_table, v_clean_fy, v_clean_prefix);
-
-    -- Sequence alignment: Never allow voucher_sequences to create artificial sequence gaps
-    IF v_max_existing = 0 THEN
+    IF v_last_seq IS NULL THEN
         v_last_seq := 0;
-    ELSIF v_last_seq < v_max_existing OR v_last_seq > v_max_existing THEN
-        v_last_seq := v_max_existing;
     END IF;
 
-    v_allocated := v_last_seq + 1;
+    v_max_existing := public.get_max_entry_sequence(p_table, v_clean_fy, v_clean_prefix);
+    IF v_max_existing IS NULL THEN
+        v_max_existing := 0;
+    END IF;
+
+    -- Atomic sequence increment guarantee:
+    -- Never regress v_last_seq if v_max_existing is smaller (e.g. when concurrent saves haven't committed rows yet).
+    v_allocated := GREATEST(v_last_seq, v_max_existing) + 1;
 
     UPDATE public.voucher_sequences
     SET last_sequence = v_allocated, updated_at = NOW()

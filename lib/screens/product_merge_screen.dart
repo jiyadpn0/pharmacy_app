@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../utils/theme_constants.dart';
 import '../widgets/pin_unlock_dialog.dart';
 
@@ -42,6 +43,11 @@ class _ProductMergeScreenState extends State<ProductMergeScreen> {
         return;
       }
 
+      if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'merge_products')) {
+        return;
+      }
+      if (!mounted) return;
+
       if (provider.securityToggles['require_pin_merge_products'] == true) {
         bool isUnlocked = await PinUnlockDialog.show(
           context, 
@@ -70,18 +76,24 @@ class _ProductMergeScreenState extends State<ProductMergeScreen> {
         ),
       ) ?? false;
 
-      if (!confirm) return;
+      if (!confirm || !mounted) return;
 
-      await provider.mergeProducts(
+      final dupName = _duplicateProduct!.name;
+      final tgtName = _targetProduct!.name;
+      final res = await PharmacyConvergenceHelper.mergeProductsOnlineFirst(
+        context,
+        provider,
         keepProductId: _targetProduct!.id,
         deleteProductId: _duplicateProduct!.id,
       );
 
-      if (provider.errorMessage.isEmpty) {
-        provider.logAudit('MERGE_PRODUCTS', 'Merged duplicate [${_duplicateProduct!.name}] into target [${_targetProduct!.name}].');
+      if (res['success'] == true) {
+        provider.logAudit('MERGE_PRODUCTS', 'Merged duplicate [$dupName] into target [$tgtName].');
         
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(backgroundColor: Colors.green, content: Text("Products successfully merged!")));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(backgroundColor: Colors.green, content: Text(res['message']?.toString() ?? "Products successfully merged!")),
+          );
           setState(() {
             _duplicateProduct = null;
             _targetProduct = null;
@@ -91,7 +103,9 @@ class _ProductMergeScreenState extends State<ProductMergeScreen> {
         }
       } else {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(provider.errorMessage), backgroundColor: Colors.red));
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(res['message']?.toString() ?? "Merge failed"), backgroundColor: Colors.red),
+          );
         }
       }
     } finally {

@@ -30,8 +30,8 @@ class DeltaSyncService {
   /// Starts background adaptive periodic delta sync with exponential backoff & jitter
   void startPeriodicSync({Duration? interval}) {
     stopPeriodicSync();
-    _scheduleNextSync(interval ?? const Duration(seconds: 10));
-    debugPrint("DeltaSyncService: Adaptive periodic sync started.");
+    _scheduleNextSync(interval ?? const Duration(seconds: 90));
+    debugPrint("DeltaSyncService: Adaptive periodic sync started (90-120s fallback cadence).");
   }
 
   void _scheduleNextSync(Duration delay) {
@@ -40,14 +40,14 @@ class DeltaSyncService {
       final success = await _executeDeltaSyncCycle();
       if (success) {
         _consecutiveFailures = 0;
-        // Normal cadence: 10 to 15 seconds randomized jitter
-        final nextDelaySec = 10 + _random.nextInt(6);
+        // Fallback cadence: 90 to 120 seconds (Realtime WebSockets handle live updates)
+        final nextDelaySec = 90 + _random.nextInt(31);
         _scheduleNextSync(Duration(seconds: nextDelaySec));
       } else {
         _consecutiveFailures++;
-        // Exponential backoff capped at 120 seconds + randomized jitter
-        final backoffBase = min(120, 10 * pow(2, min(_consecutiveFailures, 4)).toInt());
-        final jitter = _random.nextInt(10);
+        // Exponential backoff capped at 240 seconds + randomized jitter
+        final backoffBase = min(240, 30 * pow(2, min(_consecutiveFailures, 3)).toInt());
+        final jitter = _random.nextInt(15);
         final nextDelaySec = backoffBase + jitter;
         debugPrint("DeltaSyncService: Retry scheduled in ${nextDelaySec}s (Failure count: $_consecutiveFailures)");
         _scheduleNextSync(Duration(seconds: nextDelaySec));
@@ -82,6 +82,10 @@ class DeltaSyncService {
     final config = ServerConfigService.instance;
     if (config.isWiping || SupabaseSyncService.instance.isWiping) return false;
     if (!config.isServerModeEnabled || !config.isConnected) return false;
+    if (DbHelper.isBillingActive) {
+      debugPrint("DeltaSyncService: Catch-up sync deferred because active billing is in progress.");
+      return false;
+    }
 
     // Drain durable outbox upon reconnection and reconcile stock
     await StockOutboxService.instance.drainOutbox();
@@ -218,11 +222,15 @@ class DeltaSyncService {
     try {
       final db = await DbHelper.instance.database;
 
-      final unsyncedSales = await db.query(
-        'sales_invoices',
-        where: 'is_synced = 0 OR is_cloud_synced = 0',
-        limit: 20,
-      );
+      final unsyncedSales = await db.rawQuery('''
+        SELECT * FROM sales_invoices
+        WHERE (is_synced = 0 OR is_cloud_synced = 0)
+          AND entry_no NOT IN (
+            SELECT reference_no FROM stock_outbox
+            WHERE operation_type = 'SALE' AND status IN ('pending', 'in_flight', 'retryable')
+          )
+        LIMIT 20
+      ''');
 
       if (unsyncedSales.isEmpty) return;
       AppLogger.instance.supabase("Found ${unsyncedSales.length} unsynced sales invoices. Syncing in background...");
@@ -259,10 +267,12 @@ class DeltaSyncService {
           if (items.isEmpty) {
             if (grandTotal <= 0 && isDel == 0) {
               debugPrint("DeltaSyncService: Marking empty item draft invoice $invNo as synced.");
-              await db.rawUpdate(
-                'UPDATE sales_invoices SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR invoice_no = ?',
-                [invNo, invNo],
-              );
+              await DbHelper.instance.runWriteQuery((dbHandle) async {
+                await dbHandle.rawUpdate(
+                  'UPDATE sales_invoices SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR invoice_no = ?',
+                  [invNo, invNo],
+                );
+              });
             } else {
               debugPrint("DeltaSyncService: Invoice $invNo has total $grandTotal but no items found; leaving dirty for retry.");
             }
@@ -278,14 +288,16 @@ class DeltaSyncService {
           });
 
           if (success) {
-            await db.rawUpdate(
-              'UPDATE sales_invoices SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR invoice_no = ?',
-              [invNo, invNo],
-            );
-            await db.rawUpdate(
-              'UPDATE sales_items SET is_synced = 1, is_cloud_synced = 1 WHERE invoice_no = ?',
-              [invNo],
-            );
+            await DbHelper.instance.runWriteQuery((dbHandle) async {
+              await dbHandle.rawUpdate(
+                'UPDATE sales_invoices SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ? OR invoice_no = ?',
+                [invNo, invNo],
+              );
+              await dbHandle.rawUpdate(
+                'UPDATE sales_items SET is_synced = 1, is_cloud_synced = 1 WHERE invoice_no = ?',
+                [invNo],
+              );
+            });
             AppLogger.instance.supabase("Successfully synced sales invoice $invNo to cloud.");
           } else {
             AppLogger.instance.warn("SUPABASE", "Invoice $invNo push pending / failed.");
@@ -314,11 +326,15 @@ class DeltaSyncService {
       await SupabaseSyncService.instance.checkDatabaseEpoch();
       final db = await DbHelper.instance.database;
 
-      final unsyncedPurchases = await db.query(
-        'purchase_entries',
-        where: 'is_synced = 0 OR is_cloud_synced = 0',
-        limit: 20,
-      );
+      final unsyncedPurchases = await db.rawQuery('''
+        SELECT * FROM purchase_entries
+        WHERE (is_synced = 0 OR is_cloud_synced = 0)
+          AND entry_no NOT IN (
+            SELECT reference_no FROM stock_outbox
+            WHERE operation_type = 'PURCHASE' AND status IN ('pending', 'in_flight', 'retryable')
+          )
+        LIMIT 20
+      ''');
 
       if (unsyncedPurchases.isEmpty) return;
 
@@ -352,10 +368,12 @@ class DeltaSyncService {
           if (items.isEmpty) {
             if (grandTotal <= 0) {
               debugPrint("DeltaSyncService: Marking empty item purchase $entryNo as synced (no line items).");
-              await db.rawUpdate(
-                'UPDATE purchase_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?',
-                [entryNo],
-              );
+              await DbHelper.instance.runWriteQuery((dbHandle) async {
+                await dbHandle.rawUpdate(
+                  'UPDATE purchase_entries SET is_synced = 1, is_cloud_synced = 1 WHERE entry_no = ?',
+                  [entryNo],
+                );
+              });
             } else {
               debugPrint("DeltaSyncService: Purchase $entryNo has total $grandTotal but no items found; leaving dirty for retry.");
             }

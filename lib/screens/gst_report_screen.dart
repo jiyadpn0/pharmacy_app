@@ -1308,7 +1308,7 @@ class _GstReportScreenState extends State<GstReportScreen> {
         onSecondaryTapDown: (details) => _showCopyMenu(details.globalPosition, text),
         child: ERPTooltip(
           message: text,
-          child: _Cell(text, flex: flex, align: TextAlign.right, isBold: isBold, color: color),
+          child: _Cell(text, flex: flex, align: TextAlign.right, isBold: isBold, color: color, expanded: false),
         ),
       ),
     );
@@ -1471,22 +1471,29 @@ class _Cell extends StatelessWidget {
   final TextAlign align;
   final Color? color;
   final bool isBold;
+  final bool expanded;
 
-  const _Cell(this.text, {required this.flex, this.align = TextAlign.left, this.color, this.isBold = false});
+  const _Cell(
+    this.text, {
+    required this.flex,
+    this.align = TextAlign.left,
+    this.color,
+    this.isBold = false,
+    this.expanded = true,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Expanded(
-      flex: flex,
-      child: Container(
-        alignment: align == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        child: Text(
-          text,
-          style: TextStyle(fontSize: 11, color: color ?? Colors.black87, fontWeight: isBold ? FontWeight.bold : FontWeight.w500),
-          overflow: TextOverflow.ellipsis,
-        ),
+    final content = Container(
+      alignment: align == TextAlign.left ? Alignment.centerLeft : Alignment.centerRight,
+      padding: const EdgeInsets.symmetric(horizontal: 10),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 11, color: color ?? Colors.black87, fontWeight: isBold ? FontWeight.bold : FontWeight.w500),
+        overflow: TextOverflow.ellipsis,
       ),
     );
+    if (!expanded) return content;
+    return Expanded(flex: flex, child: content);
   }
 }

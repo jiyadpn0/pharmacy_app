@@ -1,6 +1,7 @@
 import 'package:sqflite/sqflite.dart';
 import '../database/db_helper.dart';
 import '../models/erp_models.dart';
+import '../services/server_config_service.dart';
 import '../services/supabase_sync_service.dart';
 
 /// Repository handling database operations for Master Data entities:
@@ -13,25 +14,46 @@ class MasterDataRepository {
 
   Future<Database> get _db => _dbHelper.database;
 
+  String get _activeBranch => ServerConfigService.instance.storeBranchId;
+
+  Future<List<Map<String, dynamic>>> _queryScoped(
+    Database db,
+    String table, {
+    String orderBy = 'name ASC',
+  }) async {
+    final List<dynamic> args = [];
+    final suffix = await DbHelper.buildScopedFilterSuffix(
+      db,
+      table,
+      args,
+      branchId: _activeBranch,
+    );
+    return await db.query(
+      table,
+      where: '1 = 1$suffix',
+      whereArgs: args,
+      orderBy: orderBy,
+    );
+  }
+
   // =========================================================
   // SUPPLIERS
   // =========================================================
 
   Future<List<Supplier>> fetchSuppliers() async {
     final db = await _db;
-    final List<Map<String, dynamic>> maps = await db.query(
-      'suppliers',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    final maps = await _queryScoped(db, 'suppliers');
     return maps.map((m) => Supplier.fromMap(m)).toList();
   }
 
   Future<void> insertSupplier(Supplier supplier) async {
     final db = await _db;
-    final map = supplier.toMap();
-    map['is_synced'] = 0;
-    map['updated_at'] = DateTime.now().toUtc().toIso8601String();
+    final map = await DbHelper.stampSyncMetadata(
+      db,
+      'suppliers',
+      supplier.toMap(),
+      branchId: _activeBranch,
+    );
     await db.insert('suppliers', map, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
@@ -55,19 +77,18 @@ class MasterDataRepository {
 
   Future<List<Patient>> fetchPatients() async {
     final db = await _db;
-    final List<Map<String, dynamic>> maps = await db.query(
-      'patients',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    final maps = await _queryScoped(db, 'patients');
     return maps.map((m) => Patient.fromMap(m)).toList();
   }
 
   Future<void> insertPatient(Patient patient) async {
     final db = await _db;
-    final map = patient.toMap();
-    map['is_synced'] = 0;
-    map['updated_at'] = DateTime.now().toUtc().toIso8601String();
+    final map = await DbHelper.stampSyncMetadata(
+      db,
+      'patients',
+      patient.toMap(),
+      branchId: _activeBranch,
+    );
     await db.insert('patients', map, conflictAlgorithm: ConflictAlgorithm.abort);
     try {
       SupabaseSyncService.instance.pushCustomer(map);
@@ -97,19 +118,18 @@ class MasterDataRepository {
 
   Future<List<Doctor>> fetchDoctors() async {
     final db = await _db;
-    final List<Map<String, dynamic>> maps = await db.query(
-      'doctors',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    final maps = await _queryScoped(db, 'doctors');
     return maps.map((m) => Doctor.fromMap(m)).toList();
   }
 
   Future<void> insertDoctor(Doctor doctor) async {
     final db = await _db;
-    final map = doctor.toMap();
-    map['is_synced'] = 0;
-    map['updated_at'] = DateTime.now().toUtc().toIso8601String();
+    final map = await DbHelper.stampSyncMetadata(
+      db,
+      'doctors',
+      doctor.toMap(),
+      branchId: _activeBranch,
+    );
     await db.insert('doctors', map, conflictAlgorithm: ConflictAlgorithm.abort);
   }
 
@@ -133,19 +153,18 @@ class MasterDataRepository {
 
   Future<List<Staff>> fetchStaff() async {
     final db = await _db;
-    final List<Map<String, dynamic>> maps = await db.query(
-      'staff',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    final maps = await _queryScoped(db, 'staff');
     return maps.map((m) => Staff.fromMap(m)).toList();
   }
 
   Future<void> insertStaff(Staff staff) async {
     final db = await _db;
-    final map = staff.toMap();
-    map['is_synced'] = 0;
-    map['updated_at'] = DateTime.now().toUtc().toIso8601String();
+    final map = await DbHelper.stampSyncMetadata(
+      db,
+      'staff',
+      staff.toMap(),
+      branchId: _activeBranch,
+    );
     await db.insert('staff', map, conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
@@ -170,28 +189,29 @@ class MasterDataRepository {
   Future<List<Map<String, dynamic>>> fetchAccounts() async {
     final db = await _db;
     try {
-      return await db.query(
-        'accounts',
-        where: 'is_deleted = 0 OR is_deleted IS NULL',
-        orderBy: 'name ASC',
-      );
+      return await _queryScoped(db, 'accounts');
     } catch (_) {
-      return await db.query(
-        'account_master',
-        where: 'is_deleted = 0 OR is_deleted IS NULL',
-        orderBy: 'name ASC',
-      );
+      return await _queryScoped(db, 'account_master');
     }
   }
 
   Future<void> insertAccount(Map<String, dynamic> accountData) async {
     final db = await _db;
-    final map = Map<String, dynamic>.from(accountData);
-    map['is_synced'] = 0;
-    map['updated_at'] = DateTime.now().toUtc().toIso8601String();
     try {
+      final map = await DbHelper.stampSyncMetadata(
+        db,
+        'accounts',
+        accountData,
+        branchId: _activeBranch,
+      );
       await db.insert('accounts', map, conflictAlgorithm: ConflictAlgorithm.replace);
     } catch (_) {
+      final map = await DbHelper.stampSyncMetadata(
+        db,
+        'account_master',
+        accountData,
+        branchId: _activeBranch,
+      );
       await db.insert('account_master', map, conflictAlgorithm: ConflictAlgorithm.replace);
     }
   }
@@ -220,24 +240,24 @@ class MasterDataRepository {
 
   Future<List<Map<String, dynamic>>> fetchRacks() async {
     final db = await _db;
-    return await db.query(
-      'racks',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    return await _queryScoped(db, 'racks');
   }
 
   Future<void> insertRack(String name, {bool isActive = true}) async {
     final db = await _db;
-    await db.insert(
+    final payload = await DbHelper.stampSyncMetadata(
+      db,
       'racks',
       {
         'id': name,
         'name': name,
         'is_active': isActive ? 1 : 0,
-        'is_synced': 0,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
+      branchId: _activeBranch,
+    );
+    await db.insert(
+      'racks',
+      payload,
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
   }
@@ -258,25 +278,25 @@ class MasterDataRepository {
 
   Future<List<Map<String, dynamic>>> fetchGenerics() async {
     final db = await _db;
-    return await db.query(
-      'generics',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    return await _queryScoped(db, 'generics');
   }
 
   Future<void> insertGeneric(String name, {String use = '', bool isActive = true}) async {
     final db = await _db;
-    await db.insert(
+    final payload = await DbHelper.stampSyncMetadata(
+      db,
       'generics',
       {
         'id': name,
         'name': name,
         'use': use,
         'is_active': isActive ? 1 : 0,
-        'is_synced': 0,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
+      branchId: _activeBranch,
+    );
+    await db.insert(
+      'generics',
+      payload,
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
@@ -297,46 +317,46 @@ class MasterDataRepository {
 
   Future<List<Map<String, dynamic>>> fetchCategories() async {
     final db = await _db;
-    return await db.query(
-      'categories',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    return await _queryScoped(db, 'categories');
   }
 
   Future<void> insertCategory(String name) async {
     final db = await _db;
-    await db.insert(
+    final payload = await DbHelper.stampSyncMetadata(
+      db,
       'categories',
       {
         'id': name,
         'name': name,
-        'is_synced': 0,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
+      branchId: _activeBranch,
+    );
+    await db.insert(
+      'categories',
+      payload,
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
   }
 
   Future<List<Map<String, dynamic>>> fetchManufacturers() async {
     final db = await _db;
-    return await db.query(
-      'manufacturers',
-      where: 'is_deleted = 0 OR is_deleted IS NULL',
-      orderBy: 'name ASC',
-    );
+    return await _queryScoped(db, 'manufacturers');
   }
 
   Future<void> insertManufacturer(String name) async {
     final db = await _db;
-    await db.insert(
+    final payload = await DbHelper.stampSyncMetadata(
+      db,
       'manufacturers',
       {
         'id': name,
         'name': name,
-        'is_synced': 0,
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
       },
+      branchId: _activeBranch,
+    );
+    await db.insert(
+      'manufacturers',
+      payload,
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
   }

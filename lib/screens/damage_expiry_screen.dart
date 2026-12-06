@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../services/blocking_dependency_service.dart';
 import '../utils/app_formatters.dart';
+import '../widgets/pin_unlock_dialog.dart';
 
 
 class DamageExpiryScreen extends StatefulWidget {
@@ -85,42 +88,74 @@ class _DamageExpiryScreenState extends State<DamageExpiryScreen> {
 
   void _saveWriteOffs() async {
     if (_selectedItems.isEmpty) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (provider.securityToggles['require_pin_stock_adjustments'] == true) {
+      final isUnlocked = await PinUnlockDialog.show(
+        context,
+        provider,
+        title: "Authorization Required",
+        message: "Enter Master PIN to save stock write-off.",
+      );
+      if (!mounted || !isUnlocked) return;
+    }
 
     showDialog(
       context: context,
       barrierDismissible: false,
       builder: (_) => const Center(child: CircularProgressIndicator()),
     );
+    bool spinnerOpen = true;
+
+    void closeSpinner() {
+      if (spinnerOpen && mounted) {
+        spinnerOpen = false;
+        Navigator.pop(context);
+      }
+    }
 
     try {
-      for (var item in _selectedItems) {
-        await provider.saveWriteOff(StockWriteOff(
-          id: "WO-${DateTime.now().millisecondsSinceEpoch}",
-          date: _date,
-          product: item.product,
-          quantity: item.qty,
-          reason: item.reason,
-          lossValue: item.lossValue,
-        ));
+      final baseMicros = DateTime.now().microsecondsSinceEpoch;
+      for (int i = 0; i < _selectedItems.length; i++) {
+        final item = _selectedItems[i];
+        await PharmacyConvergenceHelper.saveStockWriteOffOnlineFirst(
+          context,
+          provider,
+          StockWriteOff(
+            id: "WO-${baseMicros + i}",
+            date: _date,
+            product: item.product,
+            quantity: item.qty,
+            reason: item.reason,
+            lossValue: item.lossValue,
+            financialYear: provider.selectedFinancialYear,
+          ),
+        );
       }
 
       if (mounted) {
-        Navigator.pop(context); // Close loading indicator
+        closeSpinner();
         setState(() {
           _selectedItems.clear();
         });
 
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            backgroundColor: Colors.green, 
+            backgroundColor: Colors.green,
             content: Text("Stock Write-Off Saved! Inventory Reduced.")
           ),
         );
       }
-    } catch (e) {
+    } on BlockingEntriesException catch (blk) {
+      closeSpinner();
       if (mounted) {
-        Navigator.pop(context); // Close loading indicator
+        await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+      }
+    } catch (e) {
+      closeSpinner();
+      if (mounted) {
         showDialog(
           context: context,
           builder: (ctx) => AlertDialog(

@@ -30,6 +30,7 @@ import '../services/lan_sync_service.dart';
 import '../services/sync_event_bus.dart';
 import '../services/invoice_recovery_service.dart';
 import '../services/stock_outbox_service.dart';
+import '../services/pure_cloud_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 typedef Transaction = sql.Transaction;
@@ -256,13 +257,7 @@ class PharmacyProvider extends ChangeNotifier {
 
       final List<Map<String, dynamic>> masterResults = await db.rawQuery('''
         SELECT pm.* FROM product_master pm
-        WHERE pm.id IN (
-          SELECT DISTINCT product_id FROM stock_batches
-          UNION
-          SELECT DISTINCT product_id FROM sales_items
-          UNION
-          SELECT DISTINCT product_id FROM purchase_items
-        )
+        WHERE pm.is_active = 1 OR pm.is_active IS NULL
       ''');
       final Map<String, Product> masterMap = {};
 
@@ -289,6 +284,14 @@ class PharmacyProvider extends ChangeNotifier {
           stock: 0,
         );
         masterMap[p.id] = p;
+      }
+
+      // Guarantee newly registered / in-memory products with 0 stock are never wiped from productMaster
+      for (var p in _productMaster) {
+        if (!masterMap.containsKey(p.id)) {
+          p.stock = 0;
+          masterMap[p.id] = p;
+        }
       }
 
       final List<Map<String, dynamic>> batchResults = await db.rawQuery('''
@@ -1902,15 +1905,7 @@ class PharmacyProvider extends ChangeNotifier {
         await db.rawDelete("DELETE FROM sales_invoices WHERE entry_no LIKE 'TEST_%' OR entry_no LIKE 'BAT_%'");
         await db.rawDelete("DELETE FROM sales_items WHERE invoice_no LIKE 'TEST_%' OR invoice_no LIKE 'BAT_%'");
 
-        // Auto-heal: If single purchase entry in database was assigned sequence 7 or 8 due to cloud sequence gap, re-align to Entry 1
-        final singlePur = await db.rawQuery("SELECT entry_no FROM purchase_entries WHERE IFNULL(is_deleted, 0) = 0");
-        if (singlePur.length == 1) {
-          final curNo = singlePur.first['entry_no']?.toString().trim();
-          if (curNo != null && curNo != '1' && RegExp(r'^\d+$').hasMatch(curNo)) {
-            await db.rawUpdate("UPDATE purchase_items SET entry_no = '1' WHERE entry_no = ?", [curNo]);
-            await db.rawUpdate("UPDATE purchase_entries SET entry_no = '1' WHERE entry_no = ?", [curNo]);
-          }
-        }
+        // Legacy auto-heal block removed to preserve immutable purchase entry sequence assignment
 
         // Align voucher_sequences safety floor with highest numeric entry in local DB
         await db.rawUpdate("UPDATE voucher_sequences SET last_sequence = (SELECT IFNULL(MAX(CAST(entry_no AS INTEGER)), 0) FROM purchase_entries WHERE entry_no NOT GLOB '*[^0-9]*' AND CAST(entry_no AS INTEGER) < 1000000) WHERE voucher_type = 'purchase_entries'");
@@ -1930,13 +1925,7 @@ class PharmacyProvider extends ChangeNotifier {
       } else {
         final List<Map<String, dynamic>> masterResults = await db.rawQuery('''
           SELECT pm.* FROM product_master pm
-          WHERE pm.id IN (
-            SELECT DISTINCT product_id FROM stock_batches
-            UNION
-            SELECT DISTINCT product_id FROM sales_items
-            UNION
-            SELECT DISTINCT product_id FROM purchase_items
-          )
+          WHERE pm.is_active = 1 OR pm.is_active IS NULL
         ''');
 
         for (var row in masterResults) {
@@ -1962,6 +1951,14 @@ class PharmacyProvider extends ChangeNotifier {
             stock: 0,
           );
           tempMasterMap[p.id] = p;
+        }
+
+        // Guarantee in-memory zero-stock items in _productMaster are preserved
+        for (var p in _productMaster) {
+          if (!tempMasterMap.containsKey(p.id)) {
+            p.stock = 0;
+            tempMasterMap[p.id] = p;
+          }
         }
       }
 
@@ -2072,14 +2069,29 @@ class PharmacyProvider extends ChangeNotifier {
         for (var prod in _products) "${prod.id}|${prod.batch.trim().toUpperCase()}": prod
       };
 
+      final activeBranch = ServerConfigService.instance.storeBranchId;
+
       // 3.1 Load Supplier Payments (Limit 100)
-      final List<Map<String, dynamic>> payMaps = await db.query('supplier_payments', orderBy: 'date DESC', limit: 100);
+      final supPayArgs = <dynamic>[];
+      final supPaySuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'supplier_payments',
+        supPayArgs,
+        branchId: activeBranch,
+      );
+      final List<Map<String, dynamic>> payMaps = await db.query(
+        'supplier_payments',
+        where: supPaySuffix.isEmpty ? null : '1 = 1$supPaySuffix',
+        whereArgs: supPayArgs.isEmpty ? null : supPayArgs,
+        orderBy: 'date DESC',
+        limit: 100,
+      );
       _supplierPayments.clear();
       for (var p in payMaps) {
         _supplierPayments.add(SupplierPayment(
           id: p['id'],
           supplierName: p['supplier_name'],
-          date: DateTime.parse(p['date']),
+          date: DateTime.tryParse(p['date']?.toString() ?? '') ?? DateTime.now(),
           amount: (p['amount'] as num).toDouble(),
           invoiceNo: p['invoice_no'] ?? "",
           paymentMethod: p['payment_method'] ?? "CASH",
@@ -2088,13 +2100,26 @@ class PharmacyProvider extends ChangeNotifier {
       }
 
       // 3.1.2 Load Patient Payments (Limit 100)
-      final List<Map<String, dynamic>> patPayMaps = await db.query('patient_payments', orderBy: 'date DESC', limit: 100);
+      final patPayArgs = <dynamic>[];
+      final patPaySuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'patient_payments',
+        patPayArgs,
+        branchId: activeBranch,
+      );
+      final List<Map<String, dynamic>> patPayMaps = await db.query(
+        'patient_payments',
+        where: patPaySuffix.isEmpty ? null : '1 = 1$patPaySuffix',
+        whereArgs: patPayArgs.isEmpty ? null : patPayArgs,
+        orderBy: 'date DESC',
+        limit: 100,
+      );
       _patientPayments.clear();
       for (var p in patPayMaps) {
         _patientPayments.add(SupplierPayment(
           id: p['id'],
           supplierName: p['patient_name'], // Note: using patient_name from DB
-          date: DateTime.parse(p['date']),
+          date: DateTime.tryParse(p['date']?.toString() ?? '') ?? DateTime.now(),
           amount: (p['amount'] as num).toDouble(),
           invoiceNo: p['invoice_no'] ?? "",
           paymentMethod: p['payment_method'] ?? "CASH",
@@ -2103,13 +2128,26 @@ class PharmacyProvider extends ChangeNotifier {
       }
 
       // 3.2 Load Supplier Credit Notes (Limit 100)
-      final List<Map<String, dynamic>> cnMaps = await db.query('supplier_credit_notes', orderBy: 'date DESC', limit: 100);
+      final cnArgs = <dynamic>[];
+      final cnSuffix = await DbHelper.buildScopedFilterSuffix(
+        db,
+        'supplier_credit_notes',
+        cnArgs,
+        branchId: activeBranch,
+      );
+      final List<Map<String, dynamic>> cnMaps = await db.query(
+        'supplier_credit_notes',
+        where: cnSuffix.isEmpty ? null : '1 = 1$cnSuffix',
+        whereArgs: cnArgs.isEmpty ? null : cnArgs,
+        orderBy: 'date DESC',
+        limit: 100,
+      );
       _supplierCreditNotes.clear();
       for (var p in cnMaps) {
         _supplierCreditNotes.add(SupplierCreditNote(
           id: p['id'],
           supplierName: p['supplier_name'],
-          date: DateTime.parse(p['date']),
+          date: DateTime.tryParse(p['date']?.toString() ?? '') ?? DateTime.now(),
           amount: (p['amount'] as num).toDouble(),
           invoiceNo: p['invoice_no'] ?? "",
           remarks: p['remarks'] ?? "",
@@ -2537,11 +2575,11 @@ class PharmacyProvider extends ChangeNotifier {
   }
 
   Future<String> getNextSaleEntryNo({String? prefix}) async {
-    return _peekNextNo('sales_invoices', 'entry_no', _selectedFinancialYear, excludePrefix: 'SO-', prefix: prefix);
+    return _peekNextNo('sales_invoices', 'entry_no', _selectedFinancialYear);
   }
 
   Future<String> getNextSpecialOrderNo() async {
-    return _peekNextNo('sales_invoices', 'entry_no', _selectedFinancialYear, prefix: 'SO-');
+    return _peekNextNo('sales_invoices', 'entry_no', _selectedFinancialYear);
   }
 
   Future<String> getNextPurchaseEntryNo() async {
@@ -2552,10 +2590,9 @@ class PharmacyProvider extends ChangeNotifier {
     return _peekNextNo('stock_adjustments', 'entry_no', _selectedFinancialYear);
   }
 
-  Future<String> _peekNextNo(String table, String column, String fy, {String? excludePrefix, String? prefix}) async {
+  Future<String> _peekNextNo(String table, String column, String fy) async {
     final db = await DbHelper.instance.database;
-    final String effectivePrefix = prefix ?? '';
-    final String voucherKey = effectivePrefix.isNotEmpty ? '${table}_$effectivePrefix' : table;
+    final String voucherKey = table;
 
     final res = await db.query(
       'voucher_sequences',
@@ -2568,49 +2605,26 @@ class PharmacyProvider extends ChangeNotifier {
     if (res.isNotEmpty) {
       lastSeq = (res.first['last_sequence'] as int? ?? 0);
       if (lastSeq >= 1000000) {
-        lastSeq = 0; // Ignore/reset corrupted sequences like 2026275
+        lastSeq = 0;
       }
     }
 
     int maxInDb = 0;
-    if (effectivePrefix.isNotEmpty) {
+    try {
       final maxRes = await db.rawQuery(
-        "SELECT MAX(CAST(REPLACE($column, '$effectivePrefix', '') AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND $column LIKE ? AND CAST(REPLACE($column, '$effectivePrefix', '') AS INTEGER) < 1000000",
-        [fy, '$effectivePrefix%'],
+        "SELECT MAX(CAST(entry_no AS INTEGER)) as max_no FROM $table WHERE (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
+        [fy],
       );
       maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
-    } else {
-      String cleanColExpr = prefix != null
-          ? "REPLACE($column, '$prefix', '')"
-          : "SUBSTR($column, INSTR($column, '_') + 1)";
-
-      String where = "financial_year = ? AND CAST($cleanColExpr AS INTEGER) < 1000000";
-      List<dynamic> args = [fy];
-
-      if (prefix != null) {
-        where += " AND $column LIKE ?";
-        args.add("$prefix%");
-      } else if (excludePrefix != null) {
-        where += " AND $column NOT LIKE ?";
-        args.add("$excludePrefix%");
-      }
-
-      final maxRes = await db.rawQuery(
-          "SELECT MAX(CAST($cleanColExpr AS INTEGER)) as max_no FROM $table WHERE $where", 
-          args
-      );
-      maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
-    }
+    } catch (_) {}
 
     int effectiveLast = maxInDb > lastSeq ? maxInDb : lastSeq;
 
-    // Fallback: Query local SQLite table rows directly and parse sequence number using regex
-    // to catch cases where SQL CAST failed due to prefixes like 'T2-1' or '2026-27_T2-1'
     try {
       final dbRows = await db.query(
         table,
         columns: [column],
-        where: 'financial_year = ? OR financial_year IS NULL OR financial_year = \'\'',
+        where: '(financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0',
         whereArgs: [fy],
         orderBy: 'rowid DESC',
         limit: 100,
@@ -2626,19 +2640,9 @@ class PharmacyProvider extends ChangeNotifier {
       }
     } catch (_) {}
 
-    if (effectivePrefix.isNotEmpty && maxInDb == 0 && lastSeq == 0) {
-      final oldMaxRes = await db.rawQuery(
-        "SELECT MAX(CAST($column AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND $column NOT LIKE '%-%' AND CAST($column AS INTEGER) < 1000000",
-        [fy],
-      );
-      int oldMax = (oldMaxRes.first['max_no'] as num?)?.toInt() ?? 0;
-      if (oldMax > effectiveLast) {
-        effectiveLast = oldMax;
-      }
-    }
-
     if (table == 'purchase_entries' && _purchases.isNotEmpty) {
       for (var p in _purchases) {
+        if (p.isDeleted) continue;
         int parsed = parseSequenceNumber(p.entryNo);
         if (parsed < 1000000 && parsed > effectiveLast) {
           effectiveLast = parsed;
@@ -2646,6 +2650,7 @@ class PharmacyProvider extends ChangeNotifier {
       }
     } else if (table == 'sales_invoices' && _sales.isNotEmpty) {
       for (var s in _sales) {
+        if (s.isDeleted) continue;
         String eNo = s.invoiceNo.isNotEmpty ? s.invoiceNo : s.entryNo;
         int parsed = parseSequenceNumber(eNo);
         if (parsed < 1000000 && parsed > effectiveLast) {
@@ -2660,30 +2665,21 @@ class PharmacyProvider extends ChangeNotifier {
         final remoteVal = await SupabaseSyncService.instance.fetchRemoteNextEntryNo(
           table,
           fy,
-          prefix: effectivePrefix.isNotEmpty ? effectivePrefix : prefix,
         ).timeout(const Duration(milliseconds: 1500));
         if (remoteVal != null && remoteVal.isNotEmpty) {
-          bool matchesPrefix = true;
-          if (effectivePrefix.isNotEmpty) {
-            matchesPrefix = remoteVal.contains(effectivePrefix);
-          }
-          if (matchesPrefix) {
-            final remoteSeq = parseSequenceNumber(remoteVal);
-            if (remoteSeq > effectiveLast) {
-              effectiveLast = remoteSeq;
-            }
+          final remoteSeq = parseSequenceNumber(remoteVal);
+          if (remoteSeq > effectiveLast) {
+            effectiveLast = remoteSeq;
           }
         }
       } catch (_) {}
     }
 
-    if (effectiveLast > lastSeq || res.isEmpty) {
-      await db.insert('voucher_sequences', {
-        'voucher_type': voucherKey,
-        'financial_year': fy,
-        'last_sequence': effectiveLast
-      }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
-    }
+    await db.insert('voucher_sequences', {
+      'voucher_type': voucherKey,
+      'financial_year': fy,
+      'last_sequence': effectiveLast
+    }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
 
     int nextSeq = effectiveLast + 1;
     if (table == 'sales_invoices' && effectiveLast > _lastKnownSalesSeq) {
@@ -2691,11 +2687,12 @@ class PharmacyProvider extends ChangeNotifier {
     } else if (table == 'purchase_entries' && effectiveLast > _lastKnownPurchaseSeq) {
       _lastKnownPurchaseSeq = effectiveLast;
     }
-    final finalEntryStr = effectivePrefix.isNotEmpty ? "$effectivePrefix$nextSeq" : (prefix != null ? "$prefix$nextSeq" : nextSeq.toString());
-    
+
+    final finalEntryStr = nextSeq.toString();
+
     AppLogger.instance.sequence(
       "BUSINESS",
-      "Calculated next sequence/entry number for '$table' ($fy) -> Assigned: '$finalEntryStr'",
+      "Calculated next pure integer sequence for '$table' ($fy) -> Assigned: '$finalEntryStr'",
       details: "Max in local DB: $maxInDb | Sequence Table Last: $lastSeq | Effective Max Found: $effectiveLast | Increment: +1",
     );
 
@@ -2706,23 +2703,14 @@ class PharmacyProvider extends ChangeNotifier {
     try {
       final db = await DbHelper.instance.database;
       final tables = [
-        {'table': 'purchase_entries', 'col': 'entry_no', 'isSales': false},
-        {'table': 'sales_invoices', 'col': 'entry_no', 'isSales': true},
-        {'table': 'purchase_return_entries', 'col': 'entry_no', 'isSales': false},
-        {'table': 'sales_return_invoices', 'col': 'entry_no', 'isSales': true},
-        {'table': 'stock_adjustments', 'col': 'entry_no', 'isSales': false},
+        'purchase_entries',
+        'sales_invoices',
+        'purchase_return_entries',
+        'sales_return_invoices',
+        'stock_adjustments',
       ];
 
-      final termPrefix = ServerConfigService.instance.terminalPrefix;
-
-      for (var t in tables) {
-        String table = t['table']! as String;
-        String col = t['col']! as String;
-        bool isSales = t['isSales']! as bool;
-        // Terminal prefix is strictly for sales billing; purchases and returns must be store-wide
-        String activePrefix = isSales ? termPrefix : '';
-        String voucherKey = activePrefix.isNotEmpty ? '${table}_$activePrefix' : table;
-        
+      for (String table in tables) {
         final fyList = await db.rawQuery("SELECT DISTINCT financial_year FROM $table WHERE financial_year IS NOT NULL AND financial_year != ''");
         List<String> fys = fyList.map((r) => r['financial_year'] as String).toList();
         if (_selectedFinancialYear.isNotEmpty && !fys.contains(_selectedFinancialYear)) {
@@ -2730,35 +2718,14 @@ class PharmacyProvider extends ChangeNotifier {
         }
 
         for (String fy in fys) {
-          int maxInDb = 0;
-          if (activePrefix.isNotEmpty) {
-            final maxRes = await db.rawQuery(
-              "SELECT MAX(CAST(REPLACE($col, '$activePrefix', '') AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND $col LIKE ? AND CAST(REPLACE($col, '$activePrefix', '') AS INTEGER) < 100000000",
-              [fy, '$activePrefix%'],
-            );
-            maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
-          } else {
-            final maxRes = await db.rawQuery(
-              "SELECT MAX(CAST($col AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND $col GLOB '[0-9]*' AND CAST($col AS INTEGER) < 1000000",
-              [fy],
-            );
-            maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
-          }
+          final maxRes = await db.rawQuery(
+            "SELECT MAX(CAST(entry_no AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
+            [fy],
+          );
+          int maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
 
           if (maxInDb > 0) {
-            final res = await db.query(
-              'voucher_sequences',
-              where: 'voucher_type = ? AND financial_year = ?',
-              whereArgs: [voucherKey, fy],
-            );
-            if (res.isNotEmpty) {
-              int lastSeq = (res.first['last_sequence'] as int? ?? 0);
-              if (maxInDb > lastSeq) {
-                await db.update('voucher_sequences', {'last_sequence': maxInDb}, where: 'voucher_type = ? AND financial_year = ?', whereArgs: [voucherKey, fy]);
-              }
-            } else {
-              await db.insert('voucher_sequences', {'voucher_type': voucherKey, 'financial_year': fy, 'last_sequence': maxInDb});
-            }
+            await db.rawInsert("INSERT INTO voucher_sequences (voucher_type, financial_year, last_sequence) VALUES (?, ?, ?) ON CONFLICT(voucher_type, financial_year) DO UPDATE SET last_sequence = MAX(last_sequence, excluded.last_sequence)", [table, fy, maxInDb]);
           }
         }
       }
@@ -2837,6 +2804,8 @@ class PharmacyProvider extends ChangeNotifier {
     }
     _rebuildSearchIndex();
     trackProductModified(p);
+    invalidateSearchProductsCache();
+    notifyListeners();
 
     if (ServerConfigService.instance.isServerModeEnabled && ServerConfigService.instance.isConnected) {
       unawaited(SupabaseSyncService.instance.pushProduct(p.toMasterMap()));
@@ -2915,6 +2884,8 @@ class PharmacyProvider extends ChangeNotifier {
     }
     _rebuildSearchIndex();
     trackProductModified(p);
+    invalidateSearchProductsCache();
+    notifyListeners();
 
     if (ServerConfigService.instance.isServerModeEnabled && ServerConfigService.instance.isConnected) {
       unawaited(SupabaseSyncService.instance.pushProduct(p.toMasterMap()));
@@ -9168,8 +9139,7 @@ class PharmacyProvider extends ChangeNotifier {
             if (savedSaleSeq > _lastKnownSalesSeq) {
               _lastKnownSalesSeq = savedSaleSeq;
             }
-            final termPrefix = ServerConfigService.instance.terminalPrefix;
-            final vKey = termPrefix.isNotEmpty ? 'sales_invoices_$termPrefix' : 'sales_invoices';
+            const vKey = 'sales_invoices';
             final seqRow = await txn.query('voucher_sequences', where: 'voucher_type = ? AND financial_year = ?', whereArgs: [vKey, fy]);
             if (seqRow.isNotEmpty) {
               int lastS = (seqRow.first['last_sequence'] as int? ?? 0);
@@ -9183,9 +9153,38 @@ class PharmacyProvider extends ChangeNotifier {
 
           // 5. Insert Items & Apply Atomic DB Stock Deduction
           for (var item in sale.items) {
+            String pId = item.product.id.trim();
+            bool existsInDb = false;
+            if (pId.isNotEmpty && pId != "UNKNOWN") {
+              final checkRes = await txn.query('product_master', columns: ['id'], where: 'id = ?', whereArgs: [pId], limit: 1);
+              existsInDb = checkRes.isNotEmpty;
+            }
+            if (!existsInDb) {
+              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.product.name.trim()], limit: 1);
+              if (mRes.isNotEmpty) {
+                pId = mRes.first['id'] as String;
+              } else {
+                if (pId.isEmpty || pId == "UNKNOWN") {
+                  pId = generateUniqueId();
+                }
+                await txn.insert('product_master', {
+                  'id': pId,
+                  'name': item.product.name.trim(),
+                  'packing': item.packin > 0 ? item.packin : 1,
+                  'hsn_code': item.product.hsnCode,
+                  'mrp': item.product.mrp,
+                  'purchase_rate': item.purchaseRate,
+                  'sale_rate': item.sRate > 0 ? item.sRate : item.product.salePrice,
+                  'gst_percent': item.gstPercent,
+                  'is_active': 1,
+                  'is_synced': 1,
+                }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
+              }
+            }
+
             await txn.insert('sales_items', {
               'invoice_no': finalEntryNo,
-              'product_id': item.product.id,
+              'product_id': pId,
               'product_name': item.product.name,
               'extra': item.extra,
               'batch_number': item.product.batch,
@@ -9218,9 +9217,9 @@ class PharmacyProvider extends ChangeNotifier {
             final List<Map<String, dynamic>> matchingBatches = await txn.rawQuery('''
               SELECT rowid, current_stock 
               FROM stock_batches 
-              WHERE product_id = ? AND batch_number = ? AND current_stock > 0 COLLATE NOCASE
+              WHERE (product_id = ? OR product_id = ?) AND batch_number = ? AND current_stock > 0 COLLATE NOCASE
               ORDER BY rowid ASC
-            ''', [item.product.id, item.product.batch.trim()]);
+            ''', [pId, item.product.id, item.product.batch.trim()]);
 
             for (var bRow in matchingBatches) {
               if (remainingQtyToDeduct <= 0) break;
@@ -9251,7 +9250,7 @@ class PharmacyProvider extends ChangeNotifier {
                 txn,
                 entryType: 'SALE',
                 referenceNo: finalEntryNo,
-                productId: item.product.id,
+                productId: pId,
                 batchNumber: item.product.batch.trim(),
                 quantityDelta: -deductFromThisRow,
                 branchId: ServerConfigService.instance.storeBranchId,
@@ -9516,7 +9515,9 @@ class PharmacyProvider extends ChangeNotifier {
           final isCleanNum = RegExp(r'^\d+$').hasMatch(finalEntryNo.trim());
           final taken = await isEntryTaken('purchase_entries', finalEntryNo);
           if (!isCleanNum || taken || finalEntryNo.isEmpty || finalEntryNo == "AUTO") {
-            final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence('purchase_entries', fy);
+            final allocated = await SupabaseSyncService.instance
+                .allocateRemoteAtomicSequence('purchase_entries', fy)
+                .timeout(const Duration(seconds: 3), onTimeout: () => null);
             if (allocated != null && allocated > 0) {
               finalEntryNo = allocated.toString();
             }
@@ -9528,28 +9529,21 @@ class PharmacyProvider extends ChangeNotifier {
 
       await executeSerializedTransaction((txn) async {
         if (finalEntryNo.isEmpty || finalEntryNo == "AUTO") {
-          finalEntryNo = await resolveGuaranteedNextEntryNo('purchase_entries', '1', checkCloud: true);
+          finalEntryNo = await resolveGuaranteedNextEntryNo('purchase_entries', '1', checkCloud: false, txn: txn);
         }
 
         if (finalEntryNo.isNotEmpty && finalEntryNo != "AUTO") {
           existingOldItems = await txn.query('purchase_items', where: 'entry_no = ?', whereArgs: [finalEntryNo]);
-          existingOldHeader = await txn.query('purchase_entries', where: 'entry_no = ?', whereArgs: [finalEntryNo]);
+          existingOldHeader = await txn.query('purchase_entries', where: 'entry_no = ? AND IFNULL(is_deleted, 0) = 0', whereArgs: [finalEntryNo]);
           if (existingOldHeader.isNotEmpty && (existingOldHeader.first['is_deleted'] as int?) == 1) {
             throw "Transaction Blocked: Purchase #${purchase.entryNo} is inactive or deleted.";
           }
           // Strict New Entry Protection: If NOT in edit mode and entry_no exists, NEVER overwrite!
           // Auto-allocate a brand new, plain, collision-free entry number so both entries are preserved.
           if (!isEditMode) {
-            bool isCollision = existingOldHeader.isNotEmpty;
-            if (!isCollision && ServerConfigService.instance.isConnected) {
-              try {
-                final cloudTaken = await isEntryTaken('purchase_entries', finalEntryNo, txn: txn);
-                if (cloudTaken) isCollision = true;
-              } catch (_) {}
-            }
-
+            bool isCollision = existingOldHeader.isNotEmpty || await isEntryTaken('purchase_entries', finalEntryNo, checkCloud: false, txn: txn);
             if (isCollision) {
-              finalEntryNo = await resolveGuaranteedNextEntryNo('purchase_entries', finalEntryNo, checkCloud: true, txn: txn);
+              finalEntryNo = await resolveGuaranteedNextEntryNo('purchase_entries', finalEntryNo, checkCloud: false, txn: txn);
               existingOldItems = [];
               existingOldHeader = [];
             }
@@ -9688,14 +9682,34 @@ class PharmacyProvider extends ChangeNotifier {
             double trueLandingCost = strips > 0 ? (totalAmt / strips) : item.pRate;
             if (trueLandingCost <= 0) trueLandingCost = item.pRate;
 
-            String productId = item.id;
-            if (productId.isEmpty || productId == "UNKNOWN") {
-              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.productName.trim()]);
+            String productId = item.id.trim();
+            // Verify if productId actually exists in SQLite product_master (guard against stale RAM references or un-synced product IDs)
+            bool existsInDb = false;
+            if (productId.isNotEmpty && productId != "UNKNOWN") {
+              final checkRes = await txn.query('product_master', columns: ['id'], where: 'id = ?', whereArgs: [productId], limit: 1);
+              existsInDb = checkRes.isNotEmpty;
+            }
+
+            if (!existsInDb) {
+              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.productName.trim()], limit: 1);
               if (mRes.isNotEmpty) {
                 productId = mRes.first['id'] as String;
               } else {
-                productId = generateUniqueId();
-                await txn.insert('product_master', {'id': productId, 'name': item.productName.trim(), 'packing': item.packin, 'is_active': 1});
+                if (productId.isEmpty || productId == "UNKNOWN") {
+                  productId = generateUniqueId();
+                }
+                await txn.insert('product_master', {
+                  'id': productId,
+                  'name': item.productName.trim(),
+                  'packing': item.packin > 0 ? item.packin : 1,
+                  'hsn_code': item.hsnCode,
+                  'mrp': item.mrp,
+                  'purchase_rate': item.pRate,
+                  'sale_rate': item.sRate,
+                  'gst_percent': item.gstPercent,
+                  'is_active': 1,
+                  'is_synced': 1,
+                }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
               }
             }
 
@@ -9911,9 +9925,9 @@ class PharmacyProvider extends ChangeNotifier {
       });
       if (_purchases.length > 50) _purchases.removeLast();
 
-      await syncInventoryFromDb();
-      await fetchAccounts();
-      await reloadSuppliersFromDb();
+      unawaited(syncInventoryFromDb());
+      unawaited(fetchAccounts());
+      unawaited(reloadSuppliersFromDb());
 
       // Trigger instant atomic push to Supabase Cloud when saving purchase
       unawaited(() async {
@@ -10197,10 +10211,39 @@ class PharmacyProvider extends ChangeNotifier {
           }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
 
           for (var item in adj.items) {
+            String adjProductId = item.product.id.trim();
+            bool existsInDb = false;
+            if (adjProductId.isNotEmpty && adjProductId != "UNKNOWN") {
+              final checkRes = await txn.query('product_master', columns: ['id'], where: 'id = ?', whereArgs: [adjProductId], limit: 1);
+              existsInDb = checkRes.isNotEmpty;
+            }
+            if (!existsInDb) {
+              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.product.name.trim()], limit: 1);
+              if (mRes.isNotEmpty) {
+                adjProductId = mRes.first['id'].toString();
+              } else {
+                if (adjProductId.isEmpty || adjProductId == "UNKNOWN") {
+                  adjProductId = generateUniqueId();
+                }
+                await txn.insert('product_master', {
+                  'id': adjProductId,
+                  'name': item.product.name.trim(),
+                  'packing': item.product.packSize > 0 ? item.product.packSize : 1,
+                  'hsn_code': item.product.hsnCode,
+                  'mrp': item.product.mrp,
+                  'purchase_rate': item.purchaseRate,
+                  'sale_rate': item.product.salePrice,
+                  'gst_percent': item.product.gstPercent,
+                  'is_active': 1,
+                  'is_synced': 1,
+                }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
+              }
+            }
+
             if (item.qty < 0) {
               final List<Map<String, dynamic>> liveStockCheck = await txn.rawQuery(
                   'SELECT current_stock FROM stock_batches WHERE product_id = ? AND batch_number = ?',
-                  [item.product.id, item.product.batch]
+                  [adjProductId, item.product.batch]
               );
 
               if (liveStockCheck.isEmpty) {
@@ -10216,7 +10259,7 @@ class PharmacyProvider extends ChangeNotifier {
 
             await txn.insert('stock_adjustment_items', {
               'adjustment_no': finalEntryNo,
-              'product_id': item.product.id,
+              'product_id': adjProductId,
               'batch_number': item.product.batch,
               'qty': item.qty,
               'purchase_rate': item.purchaseRate,
@@ -10226,7 +10269,7 @@ class PharmacyProvider extends ChangeNotifier {
             if (item.qty < 0) {
               final int affected = await txn.rawUpdate(
                   'UPDATE stock_batches SET current_stock = current_stock + ?, is_synced = 0, updated_at = ? WHERE product_id = ? AND batch_number = ? AND current_stock >= ? COLLATE NOCASE',
-                  [item.qty, DateTime.now().toUtc().toIso8601String(), item.product.id, item.product.batch, item.qty.abs()]
+                  [item.qty, DateTime.now().toUtc().toIso8601String(), adjProductId, item.product.batch, item.qty.abs()]
               );
               if (affected == 0) {
                 throw "STOCK RACE CONDITION!\n\nUnits of '${item.product.name}' (Batch: ${item.product.batch}) were modified simultaneously.\n\nTransaction aborted.";
@@ -10235,13 +10278,13 @@ class PharmacyProvider extends ChangeNotifier {
               // ATOMIC UPDATE OR INSERT FOR POSITIVE ADJUSTMENTS
               final int affected = await txn.rawUpdate(
                   'UPDATE stock_batches SET current_stock = current_stock + ?, is_synced = 0, updated_at = ? WHERE product_id = ? AND batch_number = ? COLLATE NOCASE',
-                  [item.qty, DateTime.now().toUtc().toIso8601String(), item.product.id, item.product.batch]
+                  [item.qty, DateTime.now().toUtc().toIso8601String(), adjProductId, item.product.batch]
               );
 
               // If the batch row was missing or previously deleted, re-insert it
               if (affected == 0) {
                 await txn.insert('stock_batches', {
-                  'product_id': item.product.id,
+                  'product_id': adjProductId,
                   'batch_number': item.product.batch,
                   'expiry_date': item.product.expiry.isNotEmpty ? item.product.expiry : "--/--",
                   'current_stock': item.qty,
@@ -10261,7 +10304,7 @@ class PharmacyProvider extends ChangeNotifier {
               txn,
               entryType: 'ADJUSTMENT',
               referenceNo: finalEntryNo,
-              productId: item.product.id,
+              productId: adjProductId,
               batchNumber: item.product.batch,
               quantityDelta: item.qty,
               branchId: ServerConfigService.instance.storeBranchId,
@@ -11467,10 +11510,31 @@ class PharmacyProvider extends ChangeNotifier {
           // ================================================================
           for (var item in ret.items) {
             String pId = item.product.id.trim();
-            if (pId.isEmpty || pId == "UNKNOWN") {
-              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.product.name.trim()]);
+            bool existsInDb = false;
+            if (pId.isNotEmpty && pId != "UNKNOWN") {
+              final checkRes = await txn.query('product_master', columns: ['id'], where: 'id = ?', whereArgs: [pId], limit: 1);
+              existsInDb = checkRes.isNotEmpty;
+            }
+            if (!existsInDb) {
+              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.product.name.trim()], limit: 1);
               if (mRes.isNotEmpty) {
                 pId = mRes.first['id'].toString();
+              } else {
+                if (pId.isEmpty || pId == "UNKNOWN") {
+                  pId = generateUniqueId();
+                }
+                await txn.insert('product_master', {
+                  'id': pId,
+                  'name': item.product.name.trim(),
+                  'packing': item.packin > 0 ? item.packin : 1,
+                  'hsn_code': item.product.hsnCode,
+                  'mrp': item.product.mrp,
+                  'purchase_rate': item.purchaseRate,
+                  'sale_rate': item.product.salePrice,
+                  'gst_percent': item.gstPercent,
+                  'is_active': 1,
+                  'is_synced': 1,
+                }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
               }
             }
 
@@ -11839,13 +11903,34 @@ class PharmacyProvider extends ChangeNotifier {
 
           // 3. Deduct Shelf Stock with Atomic Verification
           for (var item in ret.items) {
-            String productId = item.id;
-            if (productId.isEmpty || productId == "UNKNOWN") {
-              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.productName.trim()]);
-              if (mRes.isNotEmpty) productId = mRes.first['id'].toString();
+            String productId = item.id.trim();
+            bool existsInDb = false;
+            if (productId.isNotEmpty && productId != "UNKNOWN") {
+              final checkRes = await txn.query('product_master', columns: ['id'], where: 'id = ?', whereArgs: [productId], limit: 1);
+              existsInDb = checkRes.isNotEmpty;
             }
-
-            if (productId.isEmpty) throw "Product '${item.productName}' not found in database master.";
+            if (!existsInDb) {
+              final mRes = await txn.query('product_master', columns: ['id'], where: 'name = ? COLLATE NOCASE', whereArgs: [item.productName.trim()], limit: 1);
+              if (mRes.isNotEmpty) {
+                productId = mRes.first['id'].toString();
+              } else {
+                if (productId.isEmpty || productId == "UNKNOWN") {
+                  productId = generateUniqueId();
+                }
+                await txn.insert('product_master', {
+                  'id': productId,
+                  'name': item.productName.trim(),
+                  'packing': item.packin > 0 ? item.packin : 1,
+                  'hsn_code': item.hsnCode,
+                  'mrp': item.mrp,
+                  'purchase_rate': item.pRate,
+                  'sale_rate': item.sRate,
+                  'gst_percent': item.gstPercent,
+                  'is_active': 1,
+                  'is_synced': 1,
+                }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
+              }
+            }
 
             int requestedLooseQty = (item.qty * (item.packin > 0 ? item.packin : 1)) 
                 + item.looseQty 
@@ -12094,6 +12179,14 @@ class PharmacyProvider extends ChangeNotifier {
         if (res.isNotEmpty) return res.first;
       }
 
+      // Live Cloud Fallback: If not found in local SQLite and online
+      if (PureCloudService.instance.isActive) {
+        try {
+          final cloudDoc = await PureCloudService.instance.findDocument(table, currentEntry, fy: targetFinancialYear ?? _selectedFinancialYear);
+          if (cloudDoc != null) return cloudDoc;
+        } catch (_) {}
+      }
+
       return null;
     }
 
@@ -12105,6 +12198,21 @@ class PharmacyProvider extends ChangeNotifier {
         ? targetFinancialYear
         : _selectedFinancialYear;
     final String cacheKey = "$table|$activeFy";
+
+    // 1. Direct Cloud/Unified Navigation if Pure Cloud Live is active
+    if (PureCloudService.instance.isActive) {
+      try {
+        final cloudRes = await PureCloudService.instance.navigateCloudDocument(
+          table: table,
+          currentEntry: currentEntry,
+          direction: direction,
+          fy: activeFy,
+          prefix: prefix,
+          isExistingEntry: isExistingEntry,
+        );
+        if (cloudRes != null) return cloudRes;
+      } catch (_) {}
+    }
 
     int extractNum(String entryStr) {
       String clean = entryStr.trim();
@@ -12365,6 +12473,31 @@ class PharmacyProvider extends ChangeNotifier {
           WHERE s.invoice_no = ? OR s.invoice_no = ? OR s.invoice_no LIKE ? OR s.invoice_no LIKE ?
         ''', [cleanNo, prefixedNo, "%_$cleanNo", "%_$prefixedNo"]);
       }
+    }
+
+    // If items were not found in local SQLite and Pure Cloud is active, fetch live items from cloud
+    if (rawRows.isEmpty && PureCloudService.instance.isActive) {
+      try {
+        String foreignKey = 'entry_no';
+        String itemsTable = 'sales_items';
+        if (isPurchase) {
+          foreignKey = 'entry_no';
+          itemsTable = 'purchase_items';
+        } else if (isPurchaseReturn) {
+          foreignKey = 'entry_no';
+          itemsTable = 'purchase_return_items';
+        } else if (isSaleReturn) {
+          foreignKey = 'return_no';
+          itemsTable = 'sales_return_items';
+        } else {
+          foreignKey = 'invoice_no';
+          itemsTable = 'sales_items';
+        }
+        final remoteItems = await PureCloudService.instance.findDocumentItems(itemsTable, foreignKey, rawNo);
+        if (remoteItems.isNotEmpty) {
+          rawRows = remoteItems;
+        }
+      } catch (_) {}
     }
 
     // In-memory deduplication safety guard:
@@ -13954,15 +14087,22 @@ class PharmacyProvider extends ChangeNotifier {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
       await db.transaction((txn) async {
-        await txn.insert('supplier_payments', {
-          'id': payment.id,
-          'supplier_name': payment.supplierName,
-          'date': payment.date.toIso8601String(),
-          'amount': payment.amount,
-          'invoice_no': payment.invoiceNo,
-          'payment_method': payment.paymentMethod,
-          'remarks': payment.remarks,
-        });
+        final activeBranch = ServerConfigService.instance.storeBranchId;
+        final payPayload = await DbHelper.stampSyncMetadata(
+          txn,
+          'supplier_payments',
+          {
+            'id': payment.id,
+            'supplier_name': payment.supplierName,
+            'date': payment.date.toIso8601String(),
+            'amount': payment.amount,
+            'invoice_no': payment.invoiceNo,
+            'payment_method': payment.paymentMethod,
+            'remarks': payment.remarks,
+          },
+          branchId: activeBranch,
+        );
+        await txn.insert('supplier_payments', payPayload);
 
         // Reduce supplier outstanding balance
         final int updatedRows = await txn.rawUpdate(
@@ -13973,12 +14113,18 @@ class PharmacyProvider extends ChangeNotifier {
         if (updatedRows == 0) {
           // New Supplier! Register them automatically
           final String newSupId = "SUP_PAY_${DateTime.now().millisecondsSinceEpoch}_${payment.supplierName.hashCode}";
-          await txn.insert('suppliers', {
-            'id': newSupId,
-            'name': payment.supplierName,
-            'current_balance': -payment.amount,
-            'phone': '', 'address': '', 'gst_in': '', 'dl_number': '',
-          });
+          final supPayload = await DbHelper.stampSyncMetadata(
+            txn,
+            'suppliers',
+            {
+              'id': newSupId,
+              'name': payment.supplierName,
+              'current_balance': -payment.amount,
+              'phone': '', 'address': '', 'gst_in': '', 'dl_number': '',
+            },
+            branchId: activeBranch,
+          );
+          await txn.insert('suppliers', supPayload);
           _autoRegisteredSupId = newSupId;
         }
       });
@@ -14024,14 +14170,21 @@ class PharmacyProvider extends ChangeNotifier {
   Future<void> updateSupplierPayment(SupplierPayment payment) async {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
-      await db.update('supplier_payments', {
-        'supplier_name': payment.supplierName,
-        'date': payment.date.toIso8601String(),
-        'amount': payment.amount,
-        'invoice_no': payment.invoiceNo,
-        'payment_method': payment.paymentMethod,
-        'remarks': payment.remarks,
-      }, where: 'id = ?', whereArgs: [payment.id]);
+      final updatePayload = await DbHelper.stampSyncMetadata(
+        db,
+        'supplier_payments',
+        {
+          'supplier_name': payment.supplierName,
+          'date': payment.date.toIso8601String(),
+          'amount': payment.amount,
+          'invoice_no': payment.invoiceNo,
+          'payment_method': payment.paymentMethod,
+          'remarks': payment.remarks,
+        },
+        branchId: ServerConfigService.instance.storeBranchId,
+        includeDeletedDefault: false,
+      );
+      await db.update('supplier_payments', updatePayload, where: 'id = ?', whereArgs: [payment.id]);
     }
     final idx = _supplierPayments.indexWhere((p) => p.id == payment.id);
     if (idx != -1) {
@@ -14050,15 +14203,22 @@ class PharmacyProvider extends ChangeNotifier {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
       await db.transaction((txn) async {
-        await txn.insert('patient_payments', {
-          'id': payment.id,
-          'patient_name': payment.supplierName, // Reusing field name
-          'date': payment.date.toIso8601String(),
-          'amount': payment.amount,
-          'invoice_no': payment.invoiceNo,
-          'payment_method': payment.paymentMethod,
-          'remarks': payment.remarks,
-        });
+        final activeBranch = ServerConfigService.instance.storeBranchId;
+        final patPayPayload = await DbHelper.stampSyncMetadata(
+          txn,
+          'patient_payments',
+          {
+            'id': payment.id,
+            'patient_name': payment.supplierName, // Reusing field name
+            'date': payment.date.toIso8601String(),
+            'amount': payment.amount,
+            'invoice_no': payment.invoiceNo,
+            'payment_method': payment.paymentMethod,
+            'remarks': payment.remarks,
+          },
+          branchId: activeBranch,
+        );
+        await txn.insert('patient_payments', patPayPayload);
 
         // Reduce patient outstanding balance
         final int updatedRows = await txn.rawUpdate(
@@ -14069,13 +14229,19 @@ class PharmacyProvider extends ChangeNotifier {
         if (updatedRows == 0) {
           // New Patient! Register them automatically
           final String newPatId = "PAT_PAY_${DateTime.now().millisecondsSinceEpoch}_${payment.supplierName.hashCode}";
-          await txn.insert('patients', {
-            'id': newPatId,
-            'name': payment.supplierName,
-            'mobile': '',
-            'address': '',
-            'current_balance': -payment.amount,
-          });
+          final patPayload = await DbHelper.stampSyncMetadata(
+            txn,
+            'patients',
+            {
+              'id': newPatId,
+              'name': payment.supplierName,
+              'mobile': '',
+              'address': '',
+              'current_balance': -payment.amount,
+            },
+            branchId: activeBranch,
+          );
+          await txn.insert('patients', patPayload);
         }
       });
     }
@@ -14099,61 +14265,83 @@ class PharmacyProvider extends ChangeNotifier {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
       // Find the payment to restore the balance
-      final payment = _patientPayments.firstWhere((p) => p.id == paymentId);
-      
-      await db.delete('patient_payments', where: 'id = ?', whereArgs: [paymentId]);
-      
-      // Reverse the balance
-      await db.rawUpdate(
-        'UPDATE patients SET current_balance = current_balance + ? WHERE name = ?', 
-        [payment.amount, payment.supplierName]
-      );
+      final idx = _patientPayments.indexWhere((p) => p.id == paymentId);
+      if (idx != -1) {
+        final payment = _patientPayments[idx];
+        await db.transaction((txn) async {
+          await txn.delete('patient_payments', where: 'id = ?', whereArgs: [paymentId]);
+          // Reverse the balance
+          await txn.rawUpdate(
+            'UPDATE patients SET current_balance = current_balance + ? WHERE name = ? COLLATE NOCASE', 
+            [payment.amount, payment.supplierName]
+          );
+        });
+      }
     }
     _patientPayments.removeWhere((p) => p.id == paymentId);
-    notifyListeners();
+    await reloadPatientsFromDb();
   }
 
   Future<void> updatePatientPayment(SupplierPayment payment) async {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
       // Find old payment to calculate difference
-      final oldPayment = _patientPayments.firstWhere((p) => p.id == payment.id);
-      double difference = payment.amount - oldPayment.amount;
+      final idx = _patientPayments.indexWhere((p) => p.id == payment.id);
+      if (idx != -1) {
+        final oldPayment = _patientPayments[idx];
+        double difference = payment.amount - oldPayment.amount;
 
-      await db.update('patient_payments', {
-        'patient_name': payment.supplierName,
-        'date': payment.date.toIso8601String(),
-        'amount': payment.amount,
-        'invoice_no': payment.invoiceNo,
-        'payment_method': payment.paymentMethod,
-        'remarks': payment.remarks,
-      }, where: 'id = ?', whereArgs: [payment.id]);
+        await db.transaction((txn) async {
+          final updatePayload = await DbHelper.stampSyncMetadata(
+            txn,
+            'patient_payments',
+            {
+              'patient_name': payment.supplierName,
+              'date': payment.date.toIso8601String(),
+              'amount': payment.amount,
+              'invoice_no': payment.invoiceNo,
+              'payment_method': payment.paymentMethod,
+              'remarks': payment.remarks,
+            },
+            branchId: ServerConfigService.instance.storeBranchId,
+            includeDeletedDefault: false,
+          );
+          await txn.update('patient_payments', updatePayload, where: 'id = ?', whereArgs: [payment.id]);
 
-      // Adjust the balance by the difference
-      await db.rawUpdate(
-        'UPDATE patients SET current_balance = current_balance - ? WHERE name = ?', 
-        [difference, payment.supplierName]
-      );
+          // Adjust the balance by the difference
+          await txn.rawUpdate(
+            'UPDATE patients SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE', 
+            [difference, payment.supplierName]
+          );
+        });
+      }
     }
     final idx = _patientPayments.indexWhere((p) => p.id == payment.id);
     if (idx != -1) {
       _patientPayments[idx] = payment;
     }
-    notifyListeners();
+    await reloadPatientsFromDb();
   }
 
   Future<void> addSupplierCreditNote(SupplierCreditNote cn) async {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
       await db.transaction((txn) async {
-        await txn.insert('supplier_credit_notes', {
-          'id': cn.id,
-          'supplier_name': cn.supplierName,
-          'date': cn.date.toIso8601String(),
-          'amount': cn.amount,
-          'invoice_no': cn.invoiceNo,
-          'remarks': cn.remarks,
-        });
+        final activeBranch = ServerConfigService.instance.storeBranchId;
+        final cnPayload = await DbHelper.stampSyncMetadata(
+          txn,
+          'supplier_credit_notes',
+          {
+            'id': cn.id,
+            'supplier_name': cn.supplierName,
+            'date': cn.date.toIso8601String(),
+            'amount': cn.amount,
+            'invoice_no': cn.invoiceNo,
+            'remarks': cn.remarks,
+          },
+          branchId: activeBranch,
+        );
+        await txn.insert('supplier_credit_notes', cnPayload);
 
         // Reduce supplier outstanding balance
         final int updatedRows = await txn.rawUpdate(
@@ -14164,12 +14352,18 @@ class PharmacyProvider extends ChangeNotifier {
         if (updatedRows == 0) {
           // New Supplier! Register them automatically
           final String newSupId = "SUP_CN_${DateTime.now().millisecondsSinceEpoch}_${cn.supplierName.hashCode}";
-          await txn.insert('suppliers', {
-            'id': newSupId,
-            'name': cn.supplierName,
-            'current_balance': -cn.amount,
-            'phone': '', 'address': '', 'gst_in': '', 'dl_number': '',
-          });
+          final supPayload = await DbHelper.stampSyncMetadata(
+            txn,
+            'suppliers',
+            {
+              'id': newSupId,
+              'name': cn.supplierName,
+              'current_balance': -cn.amount,
+              'phone': '', 'address': '', 'gst_in': '', 'dl_number': '',
+            },
+            branchId: activeBranch,
+          );
+          await txn.insert('suppliers', supPayload);
         }
       });
     }
@@ -14212,13 +14406,20 @@ class PharmacyProvider extends ChangeNotifier {
   Future<void> updateSupplierCreditNote(SupplierCreditNote cn) async {
     final db = kIsWeb ? null : await DbHelper.instance.database;
     if (db != null) {
-      await db.update('supplier_credit_notes', {
-        'supplier_name': cn.supplierName,
-        'date': cn.date.toIso8601String(),
-        'amount': cn.amount,
-        'invoice_no': cn.invoiceNo,
-        'remarks': cn.remarks,
-      }, where: 'id = ?', whereArgs: [cn.id]);
+      final updatePayload = await DbHelper.stampSyncMetadata(
+        db,
+        'supplier_credit_notes',
+        {
+          'supplier_name': cn.supplierName,
+          'date': cn.date.toIso8601String(),
+          'amount': cn.amount,
+          'invoice_no': cn.invoiceNo,
+          'remarks': cn.remarks,
+        },
+        branchId: ServerConfigService.instance.storeBranchId,
+        includeDeletedDefault: false,
+      );
+      await db.update('supplier_credit_notes', updatePayload, where: 'id = ?', whereArgs: [cn.id]);
     }
     final idx = _supplierCreditNotes.indexWhere((p) => p.id == cn.id);
     if (idx != -1) {
@@ -18232,10 +18433,10 @@ class PharmacyProvider extends ChangeNotifier {
     String whereClause;
     List<dynamic> whereArgs;
     if (tableName == 'sales_invoices') {
-      whereClause = 'entry_no = ? OR entry_no = ? OR entry_no LIKE ? OR invoice_no = ? OR invoice_no = ? OR invoice_no LIKE ?';
+      whereClause = '(entry_no = ? OR entry_no = ? OR entry_no LIKE ? OR invoice_no = ? OR invoice_no = ? OR invoice_no LIKE ?) AND IFNULL(is_deleted, 0) = 0';
       whereArgs = [cleanNo, cleanNo.toLowerCase(), '%_$cleanNo', cleanNo, cleanNo.toLowerCase(), '%_$cleanNo'];
     } else {
-      whereClause = 'entry_no = ? OR entry_no = ? OR entry_no LIKE ?';
+      whereClause = '(entry_no = ? OR entry_no = ? OR entry_no LIKE ?) AND IFNULL(is_deleted, 0) = 0';
       whereArgs = [cleanNo, cleanNo.toLowerCase(), '%_$cleanNo'];
     }
 
@@ -18248,8 +18449,8 @@ class PharmacyProvider extends ChangeNotifier {
     );
     if (res.isNotEmpty) return true;
 
-    // 2. Check remote Supabase Cloud DB only if explicitly requested
-    if (checkCloud && ServerConfigService.instance.isConnected) {
+    // 2. Check remote Supabase Cloud DB only if explicitly requested and NOT in a local transaction
+    if (checkCloud && txn == null && ServerConfigService.instance.isConnected) {
       try {
         final remoteDoc = await SupabaseSyncService.instance.fetchRemoteDocumentHeader(tableName, cleanNo);
         if (remoteDoc != null && remoteDoc.isNotEmpty) return true;
@@ -18283,21 +18484,12 @@ class PharmacyProvider extends ChangeNotifier {
     int seq = parseSequenceNumber(candidate);
     if (seq == 0) seq = 1;
 
-    String prefix = "";
-    if (!isPurchaseModule) {
-      final match = RegExp(r'^(.*?)(\d+)$').firstMatch(candidate);
-      if (match != null) {
-        prefix = match.group(1)!;
-      } else {
-        prefix = candidate.replaceAll(RegExp(r'[0-9]'), '');
-      }
-      prefix = prefix.replaceAll(RegExp(r'^(T\d+-|POS-\d+_)'), '');
-    }
-
-    while (await isEntryTaken(tableName, "$prefix$seq", checkCloud: checkCloud, txn: txn)) {
+    // STRICT PURE NUMERIC SEQUENCE RULE: Always return strictly plain numeric strings ("1", "2", "3"...)
+    // No prefixes, dashes, or letters for ANY module.
+    while (await isEntryTaken(tableName, "$seq", checkCloud: checkCloud, txn: txn)) {
       seq++;
     }
-    return "$prefix$seq";
+    return "$seq";
   }
 
   // --- CACHED PRODUCT LOOKUP MAPS & BALANCE ---

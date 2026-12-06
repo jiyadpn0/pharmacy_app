@@ -123,8 +123,14 @@ class ColumnFilterState {
         }
       }
 
-      if (startDate != null && v.isBefore(startDate!)) return false;
-      if (endDate != null && v.isAfter(endDate!)) return false;
+      if (startDate != null) {
+        final startDay = DateTime(startDate!.year, startDate!.month, startDate!.day);
+        if (v.isBefore(startDay)) return false;
+      }
+      if (endDate != null) {
+        final endInclusive = DateTime(endDate!.year, endDate!.month, endDate!.day, 23, 59, 59, 999);
+        if (v.isAfter(endInclusive)) return false;
+      }
       return true;
     }
     return true;
@@ -163,6 +169,9 @@ class _FilterableHeaderState extends State<FilterableHeader> {
   void _showFilterPopup() {
     final RenderBox renderBox = context.findRenderObject() as RenderBox;
     final offset = renderBox.localToGlobal(Offset.zero);
+    final screenSize = MediaQuery.of(context).size;
+    final double clampedLeft = offset.dx.clamp(8.0, (screenSize.width - 288.0).clamp(8.0, double.infinity));
+    final double clampedTop = (offset.dy + 32).clamp(8.0, (screenSize.height - 383.0).clamp(8.0, double.infinity));
 
     showDialog(
       context: context,
@@ -170,8 +179,8 @@ class _FilterableHeaderState extends State<FilterableHeader> {
       builder: (ctx) => Stack(
         children: [
           Positioned(
-            left: offset.dx,
-            top: offset.dy + 32, // Adjusted for new header height
+            left: clampedLeft,
+            top: clampedTop,
             child: AdvancedFilterPopup(
               type: widget.type,
               filterState: widget.filterState,

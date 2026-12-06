@@ -10,6 +10,7 @@ import '../../providers/app_provider.dart';
 import '../../providers/pharmacy_provider.dart';
 import '../../services/gmail_api_service.dart';
 import '../../services/gmail_imap_service.dart';
+import '../../services/server_config_service.dart';
 import '../../database/db_helper.dart';
 
 class ParsedInvoiceRow {
@@ -138,12 +139,18 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
   bool _isConnectingAppPassword = false;
   bool _obscureAppPassword = true;
   bool _showGuide = false;
+  bool _isRefreshingImported = false;
 
   // Filtering & Sorting State
   final Map<String, String> _columnFilters = {};
   final Map<String, String> _columnConditions = {};
   String? _sortColumnKey = 'date';
   bool _isAscending = false;
+
+  String get _activeBranchId {
+    final b = ServerConfigService.instance.storeBranchId.trim();
+    return b.isEmpty ? 'MAIN_STORE' : b;
+  }
 
   @override
   void initState() {
@@ -156,7 +163,7 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (_allParsedRows.isNotEmpty) {
+    if (_allParsedRows.isNotEmpty && !_isRefreshingImported) {
       _refreshImportedStatusesFromDb();
     }
   }
@@ -176,7 +183,8 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
     try {
       final db = await DbHelper.instance.database;
       final results = await db.rawQuery(
-        "SELECT DISTINCT sup_inv_no FROM purchase_entries WHERE sup_inv_no IS NOT NULL AND sup_inv_no != ''",
+        "SELECT DISTINCT sup_inv_no FROM purchase_entries WHERE sup_inv_no IS NOT NULL AND sup_inv_no != '' AND IFNULL(is_deleted, 0) = 0 AND (branch_id = ? OR branch_id IS NULL OR branch_id = '')",
+        [_activeBranchId],
       );
 
       for (var r in results) {
@@ -206,15 +214,21 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
   }
 
   Future<void> _refreshImportedStatusesFromDb() async {
-    final importedNumbers = await _fetchImportedInvoiceNumbersFromDb();
-    if (!mounted) return;
+    if (_isRefreshingImported) return;
+    _isRefreshingImported = true;
+    try {
+      final importedNumbers = await _fetchImportedInvoiceNumbersFromDb();
+      if (!mounted) return;
 
-    for (var r in _allParsedRows) {
-      r.isAlreadyImported = false;
+      for (var r in _allParsedRows) {
+        r.isAlreadyImported = false;
+      }
+
+      _updateImportedStatusFromDb(_allParsedRows, importedNumbers);
+      setState(() {});
+    } finally {
+      _isRefreshingImported = false;
     }
-
-    _updateImportedStatusFromDb(_allParsedRows, importedNumbers);
-    setState(() {});
   }
 
   /// Save extracted invoice rows to local persistent cache
@@ -245,9 +259,9 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
       }).toList();
 
       final encoded = jsonEncode(jsonList);
-      await prefs.setString('gmail_invoices_cache_$profileId', encoded);
-      await prefs.setString('gmail_invoices_cache_global', encoded);
-      await prefs.setInt('gmail_invoices_timestamp_$profileId', DateTime.now().millisecondsSinceEpoch);
+      final cacheKey = 'gmail_invoices_cache_${_activeBranchId}_$profileId';
+      await prefs.setString(cacheKey, encoded);
+      await prefs.setInt('gmail_invoices_timestamp_${_activeBranchId}_$profileId', DateTime.now().millisecondsSinceEpoch);
     } catch (e) {
       debugPrint("Error saving invoice cache: $e");
     }
@@ -257,8 +271,9 @@ class _GmailPurchaseImportScreenState extends State<GmailPurchaseImportScreen> {
   Future<bool> _loadInvoicesFromCache(String profileId) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      String? jsonStr = prefs.getString('gmail_invoices_cache_$profileId');
-      jsonStr ??= prefs.getString('gmail_invoices_cache_global');
+      final cacheKey = 'gmail_invoices_cache_${_activeBranchId}_$profileId';
+      String? jsonStr = prefs.getString(cacheKey);
+      jsonStr ??= prefs.getString('gmail_invoices_cache_$profileId');
 
       if (jsonStr != null && jsonStr.isNotEmpty) {
         final List<dynamic> decodedList = jsonDecode(jsonStr);

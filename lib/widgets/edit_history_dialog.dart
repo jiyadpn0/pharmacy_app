@@ -19,101 +19,7 @@ class EditHistoryDialog {
         content: SizedBox(
           width: 600,
           height: 400,
-          child: FutureBuilder<List<Map<String, dynamic>>>(
-            future: _loadEditLogs(context, entryNo),
-            builder: (context, snapshot) {
-              if (snapshot.connectionState == ConnectionState.waiting) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              if (!snapshot.hasData || snapshot.data!.isEmpty) {
-                return Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.verified_user_rounded, size: 48, color: Colors.green.shade200),
-                      const SizedBox(height: 16),
-                      Text("No Edits Found", style: TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.bold)),
-                      const Text("This invoice has never been altered.", style: TextStyle(color: Colors.grey)),
-                    ],
-                  ),
-                );
-              }
-
-              final logs = snapshot.data!;
-              return ListView.separated(
-                itemCount: logs.length,
-                separatorBuilder: (_, __) => const Divider(),
-                itemBuilder: (context, index) {
-                  final log = logs[index];
-                  final editDate = DateTime.parse(log['edit_timestamp']);
-                  final List<String> diffs = (log['_diffs'] as List<String>?) ?? [];
-                  final List<dynamic> oldItems = (log['_parsed_old_items'] as List<dynamic>?) ?? [];
-
-                  return Container(
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                        color: Colors.grey.shade50,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.grey.shade200)
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Text(
-                              "Edited on: ${editDate.day}/${editDate.month}/${editDate.year} at ${editDate.hour}:${editDate.minute.toString().padLeft(2, '0')}",
-                              style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
-                            ),
-                            Text(
-                              "Old Total: ₹${log['previous_grand_total']}",
-                              style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Text("Reason: ${log['reason_for_edit']}", style: const TextStyle(fontStyle: FontStyle.italic, fontSize: 13)),
-                        const SizedBox(height: 8),
-                        if (diffs.isNotEmpty) ...[
-                          const Text("Edits / Changes:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blueGrey)),
-                          const SizedBox(height: 4),
-                          ...diffs.map((diffText) => Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2.0),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text("• ", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.orange, fontSize: 13)),
-                                Expanded(
-                                  child: Text(
-                                    diffText,
-                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.black87),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          )),
-                        ] else ...[
-                          const Text("Previous Items Snapshot:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey)),
-                          const SizedBox(height: 4),
-                          ...oldItems.map((item) {
-                            final name = item['name'] ?? item['productName'] ?? '';
-                            final batch = item['batch'] ?? '';
-                            final qty = item['qty'] ?? 0;
-                            final total = item['total'] ?? '';
-                            return Text(
-                              "• ${qty}x $name (Batch: $batch) - ₹$total",
-                              style: const TextStyle(fontSize: 12),
-                            );
-                          }),
-                        ],
-                      ],
-                    ),
-                  );
-                },
-              );
-            },
-          ),
+          child: _EditHistoryContent(entryNo: entryNo),
         ),
         actions: [
           TextButton(
@@ -323,5 +229,134 @@ class EditHistoryDialog {
     }
 
     return diffs;
+  }
+}
+
+class _EditHistoryContent extends StatefulWidget {
+  final String entryNo;
+  const _EditHistoryContent({required this.entryNo});
+
+  @override
+  State<_EditHistoryContent> createState() => _EditHistoryContentState();
+}
+
+class _EditHistoryContentState extends State<_EditHistoryContent> {
+  late final Future<List<Map<String, dynamic>>> _logsFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _logsFuture = EditHistoryDialog._loadEditLogs(context, widget.entryNo);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<List<Map<String, dynamic>>>(
+      future: _logsFuture,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return Center(
+            child: Text(
+              "Could not load edit history: ${snapshot.error}",
+              style: const TextStyle(color: Colors.redAccent),
+            ),
+          );
+        }
+        if (!snapshot.hasData || snapshot.data!.isEmpty) {
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.verified_user_rounded, size: 48, color: Colors.green.shade200),
+                const SizedBox(height: 16),
+                Text("No Edits Found", style: TextStyle(color: Colors.grey.shade600, fontWeight: FontWeight.bold)),
+                const Text("This invoice has never been altered.", style: TextStyle(color: Colors.grey)),
+              ],
+            ),
+          );
+        }
+
+        final logs = snapshot.data!;
+        return ListView.separated(
+          itemCount: logs.length,
+          separatorBuilder: (_, __) => const Divider(),
+          itemBuilder: (context, index) {
+            final log = logs[index];
+            final rawTs = log['edit_timestamp']?.toString() ?? '';
+            final editDate = DateTime.tryParse(rawTs);
+            final dateLabel = editDate != null
+                ? "Edited on: ${editDate.day}/${editDate.month}/${editDate.year} at ${editDate.hour}:${editDate.minute.toString().padLeft(2, '0')}"
+                : "Edited on: ${rawTs.isNotEmpty ? rawTs : 'Unknown time'}";
+            final List<String> diffs = (log['_diffs'] as List<String>?) ?? [];
+            final List<dynamic> oldItems = (log['_parsed_old_items'] as List<dynamic>?) ?? [];
+
+            return Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.grey.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.grey.shade200),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        dateLabel,
+                        style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.blueGrey),
+                      ),
+                      Text(
+                        "Old Total: ₹${log['previous_grand_total']}",
+                        style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text("Reason: ${log['reason_for_edit'] ?? '—'}", style: const TextStyle(fontStyle: FontStyle.italic, fontSize: 13)),
+                  const SizedBox(height: 8),
+                  if (diffs.isNotEmpty) ...[
+                    const Text("Edits / Changes:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blueGrey)),
+                    const SizedBox(height: 4),
+                    ...diffs.map((diffText) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 2.0),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text("• ", style: TextStyle(fontWeight: FontWeight.bold, color: Colors.orange, fontSize: 13)),
+                          Expanded(
+                            child: Text(
+                              diffText,
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.black87),
+                            ),
+                          ),
+                        ],
+                      ),
+                    )),
+                  ] else ...[
+                    const Text("Previous Items Snapshot:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey)),
+                    const SizedBox(height: 4),
+                    ...oldItems.map((item) {
+                      final name = item['name'] ?? item['productName'] ?? '';
+                      final batch = item['batch'] ?? '';
+                      final qty = item['qty'] ?? 0;
+                      final total = item['total'] ?? '';
+                      return Text(
+                        "• ${qty}x $name (Batch: $batch) - ₹$total",
+                        style: const TextStyle(fontSize: 12),
+                      );
+                    }),
+                  ],
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 }

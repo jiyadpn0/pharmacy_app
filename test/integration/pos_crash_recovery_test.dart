@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pharmacy_app/models/erp_models.dart';
@@ -5,6 +7,23 @@ import 'package:pharmacy_app/services/sales_draft_service.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  late Directory tempDocDir;
+
+  setUpAll(() {
+    tempDocDir = Directory.systemTemp.createTempSync('pos_crash_recovery_test_');
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async => tempDocDir.path);
+  });
+
+  tearDownAll(() {
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, null);
+    if (tempDocDir.existsSync()) {
+      tempDocDir.deleteSync(recursive: true);
+    }
+  });
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});

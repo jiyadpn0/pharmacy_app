@@ -29,21 +29,29 @@ class PureCloudService {
   bool get hasConnectionError =>
       ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected;
 
-  /// In-memory cache for navigation keys to avoid repeated 500ms network round-trips
+  /// In-memory cache for navigation keys & pre-fetched documents
   static final Map<String, List<String>> _navKeysCache = {};
   static final Map<String, DateTime> _navKeysCacheTime = {};
+  static final Map<String, Map<String, dynamic>> _docCache = {};
 
-  /// Clears navigation keys cache so that fresh records are discovered immediately
+  /// Clears navigation keys and pre-fetched document cache
   static void invalidateNavCache() {
     _navKeysCache.clear();
     _navKeysCacheTime.clear();
+    _docCache.clear();
   }
 
   /// Fetches navigation keys using sub-2ms local-first lookup, supplemented by cloud
-  Future<List<String>> _getNavKeys(String table, String activeFy, {String? prefix}) async {
-    final cacheKey = "$table|$activeFy|${prefix ?? ''}";
+  Future<List<String>> _getNavKeys(
+    String table,
+    String activeFy, {
+    String? prefix,
+    bool forceRefresh = false,
+    bool includeDeleted = true,
+  }) async {
+    final cacheKey = "$table|$activeFy|${prefix ?? ''}|del:$includeDeleted";
     final cachedTime = _navKeysCacheTime[cacheKey];
-    if (cachedTime != null && DateTime.now().difference(cachedTime).inSeconds < 15 && _navKeysCache.containsKey(cacheKey)) {
+    if (!forceRefresh && cachedTime != null && DateTime.now().difference(cachedTime).inSeconds < 4 && _navKeysCache.containsKey(cacheKey)) {
       return List<String>.from(_navKeysCache[cacheKey]!);
     }
 
@@ -55,8 +63,9 @@ class PureCloudService {
       final col = (table == 'prescriptions' || table == 'stock_write_offs')
           ? 'id'
           : (table == 'sales_invoices' || table == 'sales_return_invoices' ? 'COALESCE(entry_no, invoice_no)' : 'entry_no');
+      final delClause = includeDeleted ? '' : ' AND (is_deleted = 0 OR is_deleted IS NULL)';
       final localRows = await db.rawQuery(
-        "SELECT $col as num_col FROM $table WHERE (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND (is_deleted = 0 OR is_deleted IS NULL) ORDER BY rowid ASC",
+        "SELECT $col as num_col FROM $table WHERE (financial_year = ? OR financial_year IS NULL OR financial_year = '')$delClause ORDER BY rowid ASC",
         activeFy.isNotEmpty ? [activeFy] : [''],
       );
       for (var r in localRows) {
@@ -65,8 +74,8 @@ class PureCloudService {
       }
     } catch (_) {}
 
-    // 2. Complement with live cloud keys if online
-    if (isActive) {
+    // 2. Complement with live cloud keys if local is empty or online sync needed
+    if (isActive && keySet.isEmpty) {
       try {
         final col = (table == 'prescriptions' || table == 'stock_write_offs')
             ? 'id'
@@ -76,31 +85,46 @@ class PureCloudService {
           keyColumn: col,
           fy: activeFy,
           prefix: prefix,
-        );
+        ).timeout(const Duration(milliseconds: 1500), onTimeout: () => []);
         if (remoteKeys.isNotEmpty) {
           keySet.addAll(remoteKeys);
-          if (ServerConfigService.instance.isPureCloud) {
-            _navKeysCache[cacheKey] = remoteKeys;
-            _navKeysCacheTime[cacheKey] = DateTime.now();
-            return List<String>.from(remoteKeys);
-          }
         }
       } catch (_) {}
     }
 
     int extractNum(String str) {
-      final clean = str.contains('_') ? str.substring(str.lastIndexOf('_') + 1) : str;
+      final clean = cleanEntryNo(str);
       final match = RegExp(r'(\d+)$').firstMatch(clean.trim());
       return match != null ? (int.tryParse(match.group(1)!) ?? 0) : 0;
     }
 
-    final sorted = keySet.toList();
+    final Map<int, String> numMap = {};
+    final List<String> nonNumKeys = [];
+
+    for (var k in keySet) {
+      final n = extractNum(k);
+      if (n > 0) {
+        if (!numMap.containsKey(n)) {
+          numMap[n] = k;
+        } else {
+          final existing = numMap[n]!;
+          if (prefix != null && prefix.isNotEmpty && !existing.startsWith(prefix) && k.startsWith(prefix)) {
+            numMap[n] = k;
+          }
+        }
+      } else {
+        nonNumKeys.add(k);
+      }
+    }
+
+    final sorted = numMap.values.toList();
     sorted.sort((a, b) {
       final numA = extractNum(a);
       final numB = extractNum(b);
       if (numA != numB) return numA.compareTo(numB);
       return a.compareTo(b);
     });
+    sorted.addAll(nonNumKeys);
 
     _navKeysCache[cacheKey] = sorted;
     _navKeysCacheTime[cacheKey] = DateTime.now();
@@ -108,7 +132,12 @@ class PureCloudService {
   }
 
   /// Fetches a document header with sub-5ms local-first lookup, falling back to Supabase Cloud
-  Future<Map<String, dynamic>?> findDocument(String table, String entryNo, {String? fy}) async {
+  Future<Map<String, dynamic>?> findDocument(
+    String table,
+    String entryNo, {
+    String? fy,
+    bool includeDeleted = true,
+  }) async {
     final clean = cleanEntryNo(entryNo);
 
     // 1. Instant local SQLite lookup (< 5ms)
@@ -118,14 +147,14 @@ class PureCloudService {
           ? 'id'
           : (table == 'sales_invoices' || table == 'sales_return_invoices' ? 'COALESCE(entry_no, invoice_no)' : 'entry_no');
       final rows = await db.rawQuery(
-        "SELECT * FROM $table WHERE $col = ? OR $col = ? OR $col LIKE ? ESCAPE '\\' LIMIT 1",
-        [entryNo, clean, '%\\_$clean'],
+        "SELECT * FROM $table WHERE $col = ? OR $col = ? OR $col LIKE ? OR $col LIKE ? OR $col LIKE ? LIMIT 1",
+        [entryNo, clean, '%_$clean', '%-$clean', '%$clean'],
       );
       if (rows.isNotEmpty) {
         final row = Map<String, dynamic>.from(rows.first);
         if (table == 'purchase_entries' && (row['done_by'] == null || row['done_by'].toString().trim().isEmpty) && isActive) {
           try {
-            final remote = await SupabaseSyncService.instance.fetchRemoteDocumentHeader(table, entryNo, fy: fy);
+            final remote = await SupabaseSyncService.instance.fetchRemoteDocumentHeader(table, entryNo, fy: fy, includeDeleted: includeDeleted);
             final remDone = (remote?['done_by'] ?? remote?['doneBy'] ?? remote?['operator'] ?? remote?['agent'])?.toString().trim() ?? '';
             if (remDone.isNotEmpty) {
               row['done_by'] = remDone;
@@ -139,7 +168,7 @@ class PureCloudService {
 
     // 2. Fallback: Query live Supabase Cloud if not yet cached in local SQLite
     if (isActive) {
-      final remote = await SupabaseSyncService.instance.fetchRemoteDocumentHeader(table, entryNo, fy: fy);
+      final remote = await SupabaseSyncService.instance.fetchRemoteDocumentHeader(table, entryNo, fy: fy, includeDeleted: includeDeleted);
       if (remote != null) {
         try {
           final db = await DbHelper.instance.database;
@@ -159,8 +188,8 @@ class PureCloudService {
     try {
       final db = await DbHelper.instance.database;
       final rows = await db.rawQuery(
-        "SELECT * FROM $itemsTable WHERE $foreignKey = ? OR $foreignKey = ? OR $foreignKey LIKE ? ESCAPE '\\'",
-        [entryNo, clean, '%\\_$clean'],
+        "SELECT * FROM $itemsTable WHERE $foreignKey = ? OR $foreignKey = ? OR $foreignKey LIKE ? OR $foreignKey LIKE ? OR $foreignKey LIKE ?",
+        [entryNo, clean, '%_$clean', '%-$clean', '%$clean'],
       );
       if (rows.isNotEmpty) {
         return rows.map((r) => Map<String, dynamic>.from(r)).toList();
@@ -195,22 +224,28 @@ class PureCloudService {
     bool? isExistingEntry,
   }) async {
     final activeFy = (fy != null && fy.isNotEmpty) ? fy : '';
-    final List<String> keys = await _getNavKeys(table, activeFy, prefix: prefix);
+    List<String> keys = await _getNavKeys(table, activeFy, prefix: prefix);
 
     if (keys.isEmpty) return null;
 
     int extractNum(String str) {
-      final clean = str.contains('_') ? str.substring(str.lastIndexOf('_') + 1) : str;
+      final clean = cleanEntryNo(str);
       final match = RegExp(r'(\d+)$').firstMatch(clean.trim());
       return match != null ? (int.tryParse(match.group(1)!) ?? 0) : 0;
     }
 
-    final cleanCur = currentEntry.trim();
-    final curNum = extractNum(cleanCur);
+    final cleanCur = cleanEntryNo(currentEntry);
+    final curNum = extractNum(currentEntry);
 
-    int curIdx = keys.indexOf(cleanCur);
+    // If curNum is greater than the highest key in cached keys, the cache is STALE and missing newer records!
+    if (keys.isNotEmpty && curNum > extractNum(keys.last)) {
+      invalidateNavCache();
+      keys = await _getNavKeys(table, activeFy, prefix: prefix, forceRefresh: true);
+    }
+
+    int curIdx = keys.indexOf(currentEntry.trim());
     if (curIdx == -1) {
-      curIdx = keys.indexWhere((k) => k.trim() == cleanCur || extractNum(k) == curNum);
+      curIdx = keys.indexWhere((k) => k.trim() == currentEntry.trim() || cleanEntryNo(k) == cleanCur || (curNum > 0 && extractNum(k) == curNum));
     }
 
     String? targetKey;
@@ -280,7 +315,30 @@ class PureCloudService {
     }
 
     if (targetKey != null && targetKey.isNotEmpty) {
-      return await findDocument(table, targetKey, fy: activeFy);
+      final docKey = "$table|$targetKey";
+      if (_docCache.containsKey(docKey)) {
+        return _docCache[docKey];
+      }
+
+      final doc = await findDocument(table, targetKey, fy: activeFy);
+      if (doc != null) {
+        _docCache[docKey] = doc;
+
+        // Background pre-fetch: Asynchronously pre-fetch adjacent entry to RAM
+        Future.microtask(() async {
+          try {
+            final idx = keys.indexOf(targetKey!);
+            if (idx > 0) {
+              final prevK = keys[idx - 1];
+              if (!_docCache.containsKey("$table|$prevK")) {
+                final pDoc = await findDocument(table, prevK, fy: activeFy);
+                if (pDoc != null) _docCache["$table|$prevK"] = pDoc;
+              }
+            }
+          } catch (_) {}
+        });
+      }
+      return doc;
     }
     return null;
   }
@@ -458,31 +516,46 @@ class PureCloudService {
     }
   }
 
-  /// Deletes a document directly from Supabase Cloud in real time
+  /// Soft-voids a document atomically on Supabase Cloud (never hard-deletes rows or items).
+  Future<Map<String, dynamic>> voidDocument({
+    required String table,
+    required String entryNo,
+    String? expectedUpdatedAt,
+  }) async {
+    return await SupabaseSyncService.instance.voidRemoteDocumentAtomic(
+      table: table,
+      entryNo: entryNo,
+      expectedUpdatedAt: expectedUpdatedAt,
+    );
+  }
+
+  /// Soft-voids a document on Supabase Cloud in real time (no hard HTTP DELETE).
   Future<bool> deleteDocument({
     required String table,
     required String itemsTable,
     required String foreignKey,
     required String entryNo,
+    String? expectedUpdatedAt,
   }) async {
     return await SupabaseSyncService.instance.deleteRemoteDocument(
       table: table,
       itemsTable: itemsTable,
       foreignKey: foreignKey,
       entryNo: entryNo,
+      expectedUpdatedAt: expectedUpdatedAt,
     );
   }
 
   /// Fetches store-wide Today's Sales and Purchases metrics directly from Supabase Cloud
   /// so that all POS terminals (POS-01, POS-02, POS-03, etc.) display identical live totals.
   Future<Map<String, num>> fetchTodayStoreStats({String? branchId}) async {
-    if (!isActive) return {};
+    if (!isActive || DbHelper.isBillingActive) return {};
     final config = ServerConfigService.instance;
     final effectiveBranch = branchId ?? config.storeBranchId;
     final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
     if (cleanUrl.isEmpty || config.supabaseAnonKey.isEmpty) return {};
 
-    final todayStr = DateTime.now().toIso8601String().substring(0, 10);
+    final todayStr = config.serverIstNow.toIso8601String().substring(0, 10);
     double todayRev = 0.0;
     int todaySalesCnt = 0;
     double todayPur = 0.0;
@@ -491,7 +564,7 @@ class PureCloudService {
     try {
       // 1. Fetch Today's Sales Invoices for the active store branch
       final salesUri = Uri.parse(
-        '$cleanUrl/rest/v1/sales_invoices?branch_id=eq.$effectiveBranch&date=gte.$todayStr&date=lte.$todayStr&is_deleted=eq.0&select=grand_total',
+        '$cleanUrl/rest/v1/sales_invoices?branch_id=eq.$effectiveBranch&date=gte.$todayStr&date=lte.$todayStr&or=(is_deleted.eq.0,is_deleted.is.null)&select=grand_total',
       );
       final salesRes = await config.httpClient.get(salesUri, headers: config.restHeaders).timeout(const Duration(seconds: 4));
       if (salesRes.statusCode == 200) {
@@ -504,9 +577,9 @@ class PureCloudService {
         }
       }
 
-      // 2. Fetch Today's Purchases for the active store branch
+      // 2. Fetch Today's Purchases for the active store branch (excluding soft-deleted)
       final purUri = Uri.parse(
-        '$cleanUrl/rest/v1/purchase_entries?branch_id=eq.$effectiveBranch&date=gte.$todayStr&date=lte.$todayStr&select=grand_total,inv_total',
+        '$cleanUrl/rest/v1/purchase_entries?branch_id=eq.$effectiveBranch&date=gte.$todayStr&date=lte.$todayStr&or=(is_deleted.eq.0,is_deleted.is.null)&select=grand_total,inv_total',
       );
       final purRes = await config.httpClient.get(purUri, headers: config.restHeaders).timeout(const Duration(seconds: 4));
       if (purRes.statusCode == 200) {

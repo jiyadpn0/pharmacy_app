@@ -555,5 +555,13 @@ class AppNotificationService extends ChangeNotifier {
     _saveWatchdogLogsToPrefs();
     notifyListeners();
   }
+
+  void clearByType(NotificationType type) {
+    _notifications.removeWhere((n) => n.type == type);
+    if (type == NotificationType.watchdog) {
+      _saveWatchdogLogsToPrefs();
+    }
+    notifyListeners();
+  }
 }
 

@@ -91,22 +91,36 @@ class PrinterService {
     bool directPrint = false,
   }) async {
     if (directPrint) {
-      final doc = await InvoicePdfGenerator.buildPdfDocument(invoice, companyProfile);
-      final pdfBytes = await doc.save();
-      
-      List<Printer> printers = await Printing.listPrinters();
-      Printer? defaultPrinter;
       try {
-        defaultPrinter = printers.firstWhere((p) => p.isDefault);
-      } catch (e) {
-        if (printers.isNotEmpty) defaultPrinter = printers.first;
-      }
-      
-      if (defaultPrinter != null) {
-        await Printing.directPrintPdf(
-          printer: defaultPrinter,
-          onLayout: (_) async => pdfBytes,
+        final doc = await InvoicePdfGenerator.buildPdfDocument(invoice, companyProfile);
+        final pdfBytes = await doc.save();
+        
+        List<Printer> printers = await Printing.listPrinters().timeout(
+          const Duration(seconds: 3),
+          onTimeout: () => <Printer>[],
         );
+        Printer? defaultPrinter;
+        try {
+          defaultPrinter = printers.firstWhere((p) => p.isDefault);
+        } catch (e) {
+          if (printers.isNotEmpty) defaultPrinter = printers.first;
+        }
+        
+        if (defaultPrinter != null) {
+          final target = defaultPrinter;
+          await Future(() => Printing.directPrintPdf(
+            printer: target,
+            onLayout: (_) async => pdfBytes,
+          )).timeout(
+            const Duration(seconds: 4),
+            onTimeout: () {
+              debugPrint("directPrint: Timed out after 4s");
+              return false;
+            },
+          );
+        }
+      } catch (e) {
+        debugPrint("directPrint Error: $e");
       }
     } else {
       await InvoicePdfGenerator.generateAndPrint(invoice, companyProfile);
@@ -119,39 +133,48 @@ class PrinterService {
     required CompanyProfile companyProfile,
   }) async {
     try {
-      final bytes = await ThermalReceiptGenerator.buildThermalReceipt(invoice, companyProfile);
-      final List<Printer> printers = await Printing.listPrinters();
+      return await Future(() async {
+        final bytes = await ThermalReceiptGenerator.buildThermalReceipt(invoice, companyProfile);
+        final List<Printer> printers = await Printing.listPrinters().timeout(
+          const Duration(seconds: 3),
+          onTimeout: () => <Printer>[],
+        );
 
-      Printer? targetPrinter;
-      final prefs = await SharedPreferences.getInstance();
-      final String? savedName = prefs.getString('preferred_printer_name');
+        Printer? targetPrinter;
+        final prefs = await SharedPreferences.getInstance();
+        final String? savedName = prefs.getString('preferred_printer_name');
 
-      if (savedName != null && savedName.isNotEmpty) {
-        try {
-          targetPrinter = printers.firstWhere((p) => p.name.toLowerCase() == savedName.toLowerCase());
-        } catch (_) {}
-      }
-
-      if (targetPrinter == null) {
-        try {
-          targetPrinter = printers.firstWhere((p) => p.isDefault);
-        } catch (_) {
-          if (printers.isNotEmpty) targetPrinter = printers.first;
+        if (savedName != null && savedName.isNotEmpty) {
+          try {
+            targetPrinter = printers.firstWhere((p) => p.name.toLowerCase() == savedName.toLowerCase());
+          } catch (_) {}
         }
-      }
 
-      if (targetPrinter != null) {
-        return await Printing.directPrintPdf(
-          printer: targetPrinter,
-          onLayout: (_) async => bytes,
-          name: 'Thermal_Receipt_${invoice.entryNo}',
-        );
-      } else {
-        return await Printing.layoutPdf(
-          onLayout: (_) async => bytes,
-          name: 'Thermal_Receipt_${invoice.entryNo}',
-        );
-      }
+        if (targetPrinter == null) {
+          try {
+            targetPrinter = printers.firstWhere((p) => p.isDefault);
+          } catch (_) {
+            if (printers.isNotEmpty) targetPrinter = printers.first;
+          }
+        }
+
+        if (targetPrinter != null) {
+          return await Printing.directPrintPdf(
+            printer: targetPrinter,
+            onLayout: (_) async => bytes,
+            name: 'Thermal_Receipt_${invoice.entryNo}',
+          );
+        } else {
+          debugPrint("directSilentThermalPrint: No printer found or spooler offline. Silent printing skipped.");
+          return false;
+        }
+      }).timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          debugPrint("directSilentThermalPrint: Print job timed out after 5s.");
+          return false;
+        },
+      );
     } catch (e) {
       debugPrint("directSilentThermalPrint Error: $e");
       return false;
@@ -192,6 +215,67 @@ class PrinterService {
         directPrint: directPrint,
       );
     });
+  }
+
+  /// Generates a 38mm x 25mm Thermal Barcode Sticker PDF
+  static Future<Uint8List> generateShelfRackPdf({
+    required String productName,
+    required String batch,
+    required String expiry,
+    required double mrp,
+    required String barcode,
+    String storeName = "SAHAKAR MEDICALS",
+  }) async {
+    final pdf = pw.Document();
+    const pageFormat = PdfPageFormat(38 * PdfPageFormat.mm, 25 * PdfPageFormat.mm, marginAll: 1 * PdfPageFormat.mm);
+
+    pdf.addPage(
+      pw.Page(
+        pageFormat: pageFormat,
+        build: (pw.Context context) {
+          return pw.Column(
+            crossAxisAlignment: pw.CrossAxisAlignment.center,
+            mainAxisAlignment: pw.MainAxisAlignment.center,
+            children: [
+              pw.Text(
+                storeName.toUpperCase(),
+                style: pw.TextStyle(fontSize: 6, fontWeight: pw.FontWeight.bold),
+                maxLines: 1,
+              ),
+              pw.SizedBox(height: 1),
+              pw.Text(
+                productName.toUpperCase(),
+                style: pw.TextStyle(fontSize: 7, fontWeight: pw.FontWeight.bold),
+                maxLines: 1,
+              ),
+              pw.SizedBox(height: 1),
+              pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('B: $batch', style: const pw.TextStyle(fontSize: 5.5)),
+                  pw.Text('EXP: $expiry', style: const pw.TextStyle(fontSize: 5.5)),
+                ],
+              ),
+              pw.SizedBox(height: 1),
+              if (barcode.isNotEmpty)
+                pw.BarcodeWidget(
+                  barcode: pw.Barcode.code128(),
+                  data: barcode,
+                  width: 32 * PdfPageFormat.mm,
+                  height: 9 * PdfPageFormat.mm,
+                  drawText: false,
+                ),
+              pw.SizedBox(height: 1),
+              pw.Text(
+                'MRP: RS. ${mrp.toStringAsFixed(2)}',
+                style: pw.TextStyle(fontSize: 6.5, fontWeight: pw.FontWeight.bold),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    return pdf.save();
   }
 
   /// Interactive Modal for Counter Billing Checkout

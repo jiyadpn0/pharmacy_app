@@ -3,9 +3,11 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_report_queries.dart';
 import '../../providers/app_provider.dart';
 import '../../utils/theme_constants.dart';
 import '../../utils/app_formatters.dart';
+import '../../widgets/deleted_entry_style.dart';
 
 enum ColumnType { text, numeric, date }
 enum AggregationType { sum, min, max, count, average, none }
@@ -28,8 +30,9 @@ class _ColInfo {
 
 class PurchaseHistoryScreen extends StatefulWidget {
   final String productName;
+  final String productId;
   final bool hideHeader;
-  const PurchaseHistoryScreen({super.key, required this.productName, this.hideHeader = false});
+  const PurchaseHistoryScreen({super.key, required this.productName, this.productId = "", this.hideHeader = false});
 
   @override
   State<PurchaseHistoryScreen> createState() => _PurchaseHistoryScreenState();
@@ -57,6 +60,7 @@ class _PurchaseHistoryScreenState extends State<PurchaseHistoryScreen> {
   List<_ColInfo> _getColumns() {
     return [
       _ColInfo("entry_no", "Entry No", width: 80, type: ColumnType.numeric),
+      _ColInfo("terminal_id", "PC", width: 65, type: ColumnType.text),
       _ColInfo("type", "Type", width: 90, type: ColumnType.text),
       _ColInfo("date", "Date", width: 90, type: ColumnType.date),
       _ColInfo("batch", "Batch", width: 110, type: ColumnType.text),
@@ -91,14 +95,16 @@ class _PurchaseHistoryScreenState extends State<PurchaseHistoryScreen> {
   @override
   void didUpdateWidget(PurchaseHistoryScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.productName != widget.productName) {
+    if (oldWidget.productName != widget.productName || oldWidget.productId != widget.productId) {
       _loadHistory();
     }
   }
 
   void _loadHistory() {
-    final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
-    _historyFuture = pharmacy.getProductPurchaseHistory(widget.productName);
+    _historyFuture = PharmacyReportQueries.getProductPurchaseHistoryWithTerminal(
+      widget.productName,
+      productId: widget.productId,
+    );
   }
 
   @override
@@ -519,6 +525,7 @@ class _PurchaseHistoryScreenState extends State<PurchaseHistoryScreen> {
             return {
               'entry_no': cleanEntryNo(h['entry_no']?.toString() ?? ''),
               'raw_entry_no': h['entry_no']?.toString() ?? '',
+              'terminal_id': h['terminal_id']?.toString() ?? '',
               'type': 'Purchase',
               'date': dateStr,
               'raw_date': rawDt,
@@ -657,17 +664,24 @@ class _PurchaseHistoryScreenState extends State<PurchaseHistoryScreen> {
                                                 child: Row(
                                                   children: [
                                                     _histCell(formatSaleDisplayNo(h['entry_no']?.toString()), _columns[0].width),
-                                                    _histCell(h['type']?.toString() ?? 'Purchase', _columns[1].width),
-                                                    _histCell(h['date']?.toString() ?? '', _columns[2].width),
-                                                    _histCell(h['batch']?.toString() ?? '', _columns[3].width),
-                                                    _histCell(h['expiry']?.toString() ?? '', _columns[4].width),
-                                                    _histCell(totalQ.toString(), _columns[5].width, align: TextAlign.right),
-                                                    _histCell(mrp.toStringAsFixed(2), _columns[6].width, align: TextAlign.right),
-                                                    _histCell(pRate.toStringAsFixed(2), _columns[7].width, align: TextAlign.right),
-                                                    _histCell(disc.toStringAsFixed(0), _columns[8].width, align: TextAlign.right),
-                                                    _histCell(h['supplier_name']?.toString() ?? 'N/A', _columns[9].width),
-                                                    _histCell(lCost.toStringAsFixed(2), _columns[10].width, align: TextAlign.right, color: Colors.blue.shade900),
-                                                    _histCell(profitPct.toStringAsFixed(2), _columns[11].width, align: TextAlign.right, isLast: true),
+                                                    Container(
+                                                      width: _columns[1].width,
+                                                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                                                      alignment: Alignment.centerLeft,
+                                                      decoration: BoxDecoration(border: Border(right: BorderSide(color: Colors.grey.shade200))),
+                                                      child: DeletedEntryStyle.terminalBadge(h['terminal_id']?.toString()),
+                                                    ),
+                                                    _histCell(h['type']?.toString() ?? 'Purchase', _columns[2].width),
+                                                    _histCell(h['date']?.toString() ?? '', _columns[3].width),
+                                                    _histCell(h['batch']?.toString() ?? '', _columns[4].width),
+                                                    _histCell(h['expiry']?.toString() ?? '', _columns[5].width),
+                                                    _histCell(totalQ.toString(), _columns[6].width, align: TextAlign.right),
+                                                    _histCell(mrp.toStringAsFixed(2), _columns[7].width, align: TextAlign.right),
+                                                    _histCell(pRate.toStringAsFixed(2), _columns[8].width, align: TextAlign.right),
+                                                    _histCell(disc.toStringAsFixed(0), _columns[9].width, align: TextAlign.right),
+                                                    _histCell(h['supplier_name']?.toString() ?? 'N/A', _columns[10].width),
+                                                    _histCell(lCost.toStringAsFixed(2), _columns[11].width, align: TextAlign.right, color: Colors.blue.shade900),
+                                                    _histCell(profitPct.toStringAsFixed(2), _columns[12].width, align: TextAlign.right, isLast: true),
                                                   ]
                                                 )
                                               ),

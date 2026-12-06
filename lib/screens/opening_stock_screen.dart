@@ -5,6 +5,8 @@ import 'package:file_picker/file_picker.dart';
 import 'package:excel/excel.dart' as ex;
 
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../services/server_config_service.dart';
 import '../services/stock_service.dart';
 import '../database/db_helper.dart';
 
@@ -181,6 +183,14 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
       return;
     }
 
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'commit_opening_stock',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
     final bool? confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -209,6 +219,8 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
     setState(() => _isCommitting = true);
     final pharma = Provider.of<PharmacyProvider>(context, listen: false);
     final db = await DbHelper.instance.database;
+    final config = ServerConfigService.instance;
+    final String nowIso = DateTime.now().toUtc().toIso8601String();
 
     try {
       int successCount = 0;
@@ -226,9 +238,10 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
             // Update rates and details
             await txn.rawUpdate('''
               UPDATE product_master 
-              SET mrp = ?, purchase_rate = ?, sale_rate = ?, rack_id = ?, packing = ?, gst_percent = ?, hsn_code = ?
+              SET mrp = ?, purchase_rate = ?, sale_rate = ?, rack_id = ?, packing = ?, gst_percent = ?, hsn_code = ?,
+                  is_synced = 0, updated_at = ?
               WHERE id = ?
-            ''', [item.mrp, item.purchaseRate, item.saleRate, item.rack, item.packSize, item.gstPercent, item.hsnCode, prodId]);
+            ''', [item.mrp, item.purchaseRate, item.saleRate, item.rack, item.packSize, item.gstPercent, item.hsnCode, nowIso, prodId]);
           } else {
             prodId = "PROD_${DateTime.now().microsecondsSinceEpoch}_$successCount";
             await txn.insert('product_master', {
@@ -243,6 +256,10 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
               'hsn_code': item.hsnCode,
               'category_id': 'General',
               'is_active': 1,
+              'is_synced': 0,
+              'updated_at': nowIso,
+              'branch_id': config.storeBranchId,
+              'terminal_id': config.terminalId,
             });
           }
 
@@ -268,10 +285,10 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
           // 3. Ensure stock_batches has immediate direct row for quick querying
           await txn.rawInsert('''
             INSERT INTO stock_batches (
-              product_id, batch_number, expiry_date, current_stock, purchase_rate, landing_cost, mrp, sale_rate, packing, gst_percent, rack, supplier_name, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1)
+              product_id, batch_number, expiry_date, current_stock, purchase_rate, landing_cost, mrp, sale_rate, packing, gst_percent, rack, supplier_name, is_active, is_synced, updated_at, branch_id, terminal_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, 0, ?, ?, ?)
             ON CONFLICT(product_id, batch_number, expiry_date, purchase_rate, landing_cost, mrp, sale_rate, packing, supplier_name, gst_percent)
-            DO UPDATE SET current_stock = current_stock + excluded.current_stock
+            DO UPDATE SET current_stock = current_stock + excluded.current_stock, is_synced = 0, updated_at = excluded.updated_at
           ''', [
             prodId,
             item.batchNumber,
@@ -284,6 +301,9 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
             item.packSize,
             item.gstPercent,
             item.rack,
+            nowIso,
+            config.storeBranchId,
+            config.terminalId,
           ]);
 
           successCount++;
@@ -291,6 +311,10 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
       });
 
       await pharma.loadFromDatabase();
+      PharmacyConvergenceHelper.notifyBulkImportCompleted(
+        pharma,
+        categories: {'products', 'batches'},
+      );
 
       if (mounted) {
         setState(() {
@@ -299,7 +323,7 @@ class _OpeningStockScreenState extends State<OpeningStockScreen> {
 
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text("Success! $successCount products committed to live inventory."),
+            content: Text("Success! $successCount products committed and queued for cloud sync."),
             backgroundColor: const Color(0xFF10B981),
             duration: const Duration(seconds: 4),
           ),

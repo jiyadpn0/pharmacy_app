@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../providers/pharmacy_provider.dart';
 import '../providers/app_provider.dart';
+import '../services/sync_event_bus.dart';
 import '../utils/theme_constants.dart';
 import '../widgets/erp_tooltip.dart';
 import '../utils/report_pdf_generator.dart';
@@ -45,9 +47,11 @@ class _StockListScreenState extends State<StockListScreen> {
   List<Product> _filteredProducts = [];
   final ScrollController _horizScrollCtrl = ScrollController();
   final ScrollController _vertScrollCtrl = ScrollController();
+  StreamSubscription<dynamic>? _syncSub;
 
   @override
   void dispose() {
+    _syncSub?.cancel();
     _horizScrollCtrl.dispose();
     _vertScrollCtrl.dispose();
     super.dispose();
@@ -102,6 +106,12 @@ class _StockListScreenState extends State<StockListScreen> {
   @override
   void initState() {
     super.initState();
+    _syncSub = SyncEventBus.instance.stream.listen((event) {
+      final table = event is TableChangedEvent ? event.tableName : event?.toString();
+      if (table == 'stock_batches' || table == 'product_master') {
+        _recalculateFilters();
+      }
+    });
   }
 
   void _applyQuickFilter(int idx, String condition, String value) {
@@ -394,6 +404,8 @@ class _StockListScreenState extends State<StockListScreen> {
   }
 
   Widget _buildInventoryHeader(int total) {
+    final all = Provider.of<PharmacyProvider>(context, listen: false).productMaster;
+    final int lowStockCount = all.where((p) => p.stock < 10).length;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
       child: Row(
@@ -404,7 +416,7 @@ class _StockListScreenState extends State<StockListScreen> {
           const Spacer(),
           _summaryStat("ACTIVE ITEMS", total.toString(), Colors.blue),
           const SizedBox(width: 32),
-          _summaryStat("LOW STOCK", "12", AppColors.danger),
+          _summaryStat("LOW STOCK", lowStockCount.toString(), AppColors.danger),
         ],
       ),
     );

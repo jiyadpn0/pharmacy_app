@@ -10,6 +10,8 @@ import 'delta_sync_service.dart';
 import 'supabase_sync_service.dart';
 import 'app_notification_service.dart';
 import 'update_checker_service.dart';
+import 'sync_event_bus.dart';
+import '../database/db_helper.dart';
 
 /// Real-time service utilizing Postgres changes (lightweight WebSocket payloads)
 /// instead of .stream() full table scans.
@@ -282,7 +284,7 @@ class SupabaseRealtimeService {
 
   Future<void> _sendHeartbeatPing() async {
     final config = ServerConfigService.instance;
-    if (!config.isConnected) return;
+    if (!config.isConnected || config.isOfflineModeSelected) return;
     final url = ServerConfigService.cleanServerUrl(config.supabaseUrl);
     final key = config.supabaseAnonKey.trim();
     if (url.isEmpty || key.isEmpty) return;
@@ -291,62 +293,61 @@ class SupabaseRealtimeService {
     final terminalId = config.terminalId;
     final branchId = config.storeBranchId;
     final machineId = config.machineUuid;
-    final nowStr = DateTime.now().toIso8601String();
+    final nowStr = config.serverNowUtc.toIso8601String();
 
+    // 1. Primary: Atomic RPC heartbeat & terminal conflict check (fixes 42P10 & auto-resolves duplicates)
+    try {
+      final rpcUri = Uri.parse('$url/rest/v1/rpc/fn_heartbeat_and_check_terminal');
+      final rpcRes = await http.post(
+        rpcUri,
+        headers: config.restHeaders,
+        body: jsonEncode({
+          'p_machine_id': machineId,
+          'p_terminal_id': terminalId,
+          'p_branch_id': branchId,
+          'p_computer_name': config.computerName,
+        }),
+      ).timeout(const Duration(seconds: 5));
+
+      if (rpcRes.statusCode >= 200 && rpcRes.statusCode < 300) {
+        final decoded = jsonDecode(rpcRes.body);
+        if (decoded is Map && decoded['success'] == true) {
+          final conflict = decoded['conflict_detected'] == true;
+          final assigned = decoded['assigned_terminal_id']?.toString().trim().toUpperCase()
+              ?? decoded['terminal_id']?.toString().trim().toUpperCase()
+              ?? '';
+          if (conflict && assigned.isNotEmpty && assigned != terminalId) {
+            await config.setTerminalId(assigned);
+          }
+          return;
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fallback: Upsert active_computers by machine_id only (never on_conflict=terminal_id)
     final pingPayload = {
       'machine_id': machineId,
       'branch_id': branchId,
       'terminal_id': terminalId,
+      'computer_name': config.computerName,
       'app_version': UpdateCheckerService.currentVersion,
+      'last_seen': nowStr,
       'last_seen_at': nowStr,
     };
 
-    // 1. Try Supabase Client SDK if initialized
-    if (_isInitialized) {
-      try {
-        await Supabase.instance.client.from('active_computers').upsert(
-          pingPayload,
-          onConflict: 'machine_id',
-        );
-        // Only run terminal verification & lease check every 5 minutes (every 5th heartbeat)
-        if (_heartbeatCounter % 5 == 0) {
-          unawaited(config.verifyDistinctTerminalId());
-          unawaited(config.autoLeaseTerminalFromServer());
-        }
-        return;
-      } catch (_) {}
-    }
-
-    // 2. Fallback direct HTTP REST POST
     try {
       final uri = Uri.parse('$url/rest/v1/active_computers?on_conflict=machine_id');
       final headers = Map<String, String>.from(config.restHeaders);
       headers['Prefer'] = 'resolution=merge-duplicates';
 
-      final res = await http.post(
+      await http.post(
         uri,
         headers: headers,
         body: jsonEncode(pingPayload),
       ).timeout(const Duration(seconds: 5));
 
-      // Fallback for legacy schema where PK was terminal_id
-      if (res.statusCode >= 400) {
-        final legacyUri = Uri.parse('$url/rest/v1/active_computers?on_conflict=terminal_id');
-        await http.post(
-          legacyUri,
-          headers: headers,
-          body: jsonEncode({
-            'terminal_id': terminalId,
-            'machine_id': machineId,
-            'branch_id': branchId,
-            'last_seen_at': nowStr,
-          }),
-        ).timeout(const Duration(seconds: 5));
-      }
-
       if (_heartbeatCounter % 5 == 0) {
         unawaited(config.verifyDistinctTerminalId());
-        unawaited(config.autoLeaseTerminalFromServer());
       }
     } catch (e) {
       debugPrint('Supabase heartbeat ping notice: $e');
@@ -422,6 +423,8 @@ class SupabaseRealtimeService {
       'sales_return_items',
       'purchase_return_entries',
       'purchase_return_items',
+      'sync_journal',
+      'system_security',
     ];
 
     // If all channels are already subscribed and active, skip redundant re-subscription
@@ -447,6 +450,23 @@ class SupabaseRealtimeService {
 
             final rowRecord = payload.newRecord.isNotEmpty ? payload.newRecord : payload.oldRecord;
             if (rowRecord.isEmpty) return;
+
+            // Handle Global Wipe & Epoch Changes immediately across all terminals
+            if (tableName == 'system_security' || (tableName == 'sync_journal' && rowRecord['action'] == 'WIPE')) {
+              unawaited(SupabaseSyncService.instance.checkDatabaseEpoch());
+              return;
+            }
+
+            // Handle Instant Tombstone Deletion across all terminals
+            if (tableName == 'sync_journal') {
+              final targetTable = rowRecord['table_name']?.toString() ?? '';
+              final entityId = rowRecord['entity_id']?.toString() ?? '';
+              final action = rowRecord['action']?.toString() ?? '';
+              if (action == 'DELETE' && targetTable.isNotEmpty && entityId.isNotEmpty) {
+                unawaited(_handleRemoteDeleteFromJournal(targetTable, entityId));
+              }
+              return;
+            }
 
             // 0. Strict branch isolation filter check
             final rowBranch = rowRecord['branch_id']?.toString().trim() ?? '';
@@ -527,5 +547,27 @@ class SupabaseRealtimeService {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     disposeAllChannelsOnly();
+  }
+
+  Future<void> _handleRemoteDeleteFromJournal(String targetTable, String entityId) async {
+    try {
+      final db = await DbHelper.instance.database;
+      if (targetTable == 'purchase_entries') {
+        await db.delete('purchase_items', where: 'entry_no = ?', whereArgs: [entityId]);
+        await db.delete('purchase_entries', where: 'entry_no = ?', whereArgs: [entityId]);
+        SyncEventBus.instance.notifyTableChanged('purchase_entries');
+        AppLogger.instance.supabase("⚡ Realtime Tombstone: Purged Purchase Entry #$entityId from local DB");
+      } else if (targetTable == 'sales_invoices') {
+        await db.delete('sales_items', where: 'invoice_no = ?', whereArgs: [entityId]);
+        await db.delete('sales_invoices', where: 'invoice_no = ?', whereArgs: [entityId]);
+        SyncEventBus.instance.notifyTableChanged('sales_invoices');
+        AppLogger.instance.supabase("⚡ Realtime Tombstone: Purged Sale Invoice #$entityId from local DB");
+      } else if (targetTable == 'stock_batches') {
+        await db.delete('stock_batches', where: 'id = ?', whereArgs: [entityId]);
+        SyncEventBus.instance.notifyTableChanged('stock_batches');
+      }
+    } catch (e) {
+      debugPrint("Error handling remote delete from journal: $e");
+    }
   }
 }

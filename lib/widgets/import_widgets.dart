@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/pharmacy_provider.dart';
 import '../providers/mdi_controller.dart';
 import '../screens/master/product_registration_screen.dart';
+import '../utils/theme_constants.dart';
 
 class ImportFormatSelectionDialog extends StatelessWidget {
   final PharmacyProvider provider;
@@ -222,7 +224,28 @@ class ImportFormatSelectionDialog extends StatelessWidget {
           Tooltip(
             message: "Delete $label Format",
             child: InkWell(
-              onTap: () => prov.deleteImportMapping(actualIndex),
+              onTap: () async {
+                final confirmed = await showDialog<bool>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Delete Import Format?'),
+                    content: Text('Delete template "${m.name}"? This cannot be undone.'),
+                    actions: [
+                      TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('CANCEL')),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+                        onPressed: () => Navigator.pop(ctx, true),
+                        child: const Text('DELETE'),
+                      ),
+                    ],
+                  ),
+                );
+                if (confirmed != true || !context.mounted) return;
+                if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'delete_import_mapping_$actualIndex')) {
+                  return;
+                }
+                await prov.deleteImportMapping(actualIndex);
+              },
               child: const Padding(
                 padding: EdgeInsets.symmetric(horizontal: 2.0),
                 child: Icon(Icons.delete_forever_rounded, color: Colors.red, size: 16),
@@ -268,7 +291,23 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
   }
 
   FocusNode _getFocusNode(int index) {
-    return _focusNodes.putIfAbsent(index, () => FocusNode());
+    return _focusNodes.putIfAbsent(index, () {
+      final node = FocusNode();
+      node.addListener(() {
+        if (!node.hasFocus && mounted) {
+          final controller = _getSearchController(index);
+          final selected = _selectedMappings[index];
+          if (selected == null || controller.text.trim() != selected.name.trim()) {
+            if (selected != null) {
+              controller.text = selected.name;
+            } else {
+              controller.clear();
+            }
+          }
+        }
+      });
+      return node;
+    });
   }
 
   TextEditingController _getSearchController(int index) {
@@ -375,6 +414,10 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
   }
 
   void _saveMappingsAndImport() async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_product_mappings')) {
+      return;
+    }
+
     for (int i = 0; i < widget.unknownItems.length; i++) {
       if (_selectedMappings[i] == null) {
         final text = _getSearchController(i).text.trim();
@@ -425,7 +468,7 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
           pRate: base.pRate > 0 ? base.pRate : mappedProd.purchaseRate,
           sRate: base.sRate > 0 ? base.sRate : mappedProd.salePrice,
           discPercent: base.discPercent,
-          gstPercent: base.gstPercent > 0 ? base.gstPercent : 12.0,
+          gstPercent: base.gstPercent,
           hsnCode: base.hsnCode.isNotEmpty ? base.hsnCode : mappedProd.hsnCode,
         ));
       } else {
@@ -455,6 +498,7 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     if (_isLoading) {
       return const SizedBox(
         height: 250,
@@ -466,7 +510,7 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
       children: [
         Container(
           padding: const EdgeInsets.all(12),
-          color: Colors.blue.shade50,
+          color: c.isDark ? Colors.blue.withValues(alpha: 0.14) : Colors.blue.shade50,
           child: Row(
             children: [
               const Icon(Icons.info_outline, color: Colors.blue),
@@ -474,18 +518,18 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
               Expanded(
                 child: Text(
                   "Map unknown products from '${widget.wholesalerName}' to internal inventory. Mappings are remembered for future imports.",
-                  style: TextStyle(fontSize: 12, color: Colors.blue.shade900),
+                  style: TextStyle(fontSize: 12, color: c.isDark ? Colors.lightBlue.shade200 : Colors.blue.shade900),
                 ),
               ),
             ],
           ),
         ),
-        const Divider(height: 1),
+        Divider(height: 1, color: c.border),
         Expanded(
           child: ListView.separated(
             padding: const EdgeInsets.all(12),
             itemCount: widget.unknownItems.length,
-            separatorBuilder: (ctx, i) => const Divider(),
+            separatorBuilder: (ctx, i) => Divider(color: c.border),
             itemBuilder: (ctx, index) {
               final item = widget.unknownItems[index];
               final bool isMapped = _selectedMappings[index] != null;
@@ -501,19 +545,19 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                         children: [
                           Text(
                             item.externalName,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontWeight: FontWeight.bold,
                               fontSize: 13.5,
-                              color: Colors.black87,
+                              color: c.primaryText,
                             ),
                           ),
                           if (item.externalCode.isNotEmpty)
-                            Text("Code: ${item.externalCode}", style: const TextStyle(fontSize: 11, color: Colors.grey)),
-                          Text("Batch: ${item.batch} | Exp: ${item.expiry} | Qty: ${item.qty} | MRP: ₹${item.mrp}", style: const TextStyle(fontSize: 11, color: Colors.blueGrey)),
+                            Text("Code: ${item.externalCode}", style: TextStyle(fontSize: 11, color: c.secondaryText)),
+                          Text("Batch: ${item.batch} | Exp: ${item.expiry} | Qty: ${item.qty} | MRP: ₹${item.mrp}", style: TextStyle(fontSize: 11, color: c.secondaryText)),
                         ],
                       ),
                     ),
-                    const Icon(Icons.arrow_forward, color: Colors.grey, size: 16),
+                    Icon(Icons.arrow_forward, color: c.secondaryText, size: 16),
                     const SizedBox(width: 8),
                     Expanded(
                       flex: 4,
@@ -537,19 +581,6 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                           _moveToNextBox(index);
                         },
                         fieldViewBuilder: (context, controller, focusNode, onFieldSubmitted) {
-                          focusNode.addListener(() {
-                            if (!focusNode.hasFocus) {
-                              final selected = _selectedMappings[index];
-                              if (selected == null || controller.text.trim() != selected.name.trim()) {
-                                if (selected != null) {
-                                  controller.text = selected.name;
-                                } else {
-                                  controller.clear();
-                                }
-                              }
-                            }
-                          });
-
                           if (_selectedMappings[index] != null && controller.text.isEmpty) {
                             controller.text = _selectedMappings[index]!.name;
                           }
@@ -558,17 +589,22 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                             controller: controller,
                             focusNode: focusNode,
                             style: TextStyle(
-                              color: isMapped ? Colors.green.shade900 : Colors.black87,
+                              color: isMapped
+                                  ? (c.isDark ? Colors.greenAccent : Colors.green.shade900)
+                                  : c.primaryText,
                               fontWeight: isMapped ? FontWeight.w600 : FontWeight.normal,
                             ),
                             decoration: InputDecoration(
                               isDense: true,
                               hintText: "Search internal product...",
+                              hintStyle: TextStyle(color: c.secondaryText),
+                              filled: true,
+                              fillColor: c.inputBg,
                               contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                               border: const OutlineInputBorder(),
                               enabledBorder: OutlineInputBorder(
                                 borderSide: BorderSide(
-                                  color: isMapped ? Colors.green.shade600 : Colors.grey.shade400,
+                                  color: isMapped ? Colors.green.shade600 : c.border,
                                   width: isMapped ? 1.5 : 1.0,
                                 ),
                               ),
@@ -633,7 +669,7 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                             child: Material(
                               elevation: 6,
                               borderRadius: BorderRadius.circular(4),
-                              color: Colors.white,
+                              color: c.surface,
                               child: ConstrainedBox(
                                 constraints: const BoxConstraints(maxHeight: 250, maxWidth: 450),
                                 child: ListView.builder(
@@ -654,9 +690,11 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                                             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                             decoration: BoxDecoration(
                                               color: highlight
-                                                  ? (hasStock ? Colors.blue.shade50 : Colors.red.shade50)
-                                                  : (hasStock ? Colors.white : Colors.red.shade50.withAlpha(20)),
-                                              border: Border(bottom: BorderSide(color: Colors.grey.shade200)),
+                                                  ? (c.isDark
+                                                      ? (hasStock ? Colors.blue.withValues(alpha: 0.25) : Colors.red.withValues(alpha: 0.22))
+                                                      : (hasStock ? Colors.blue.shade50 : Colors.red.shade50))
+                                                  : (hasStock ? c.surface : Colors.red.withValues(alpha: c.isDark ? 0.12 : 0.08)),
+                                              border: Border(bottom: BorderSide(color: c.border)),
                                             ),
                                             child: Column(
                                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -669,7 +707,9 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                                                         style: TextStyle(
                                                           fontSize: 13,
                                                           fontWeight: FontWeight.bold,
-                                                          color: highlight ? Colors.blue.shade900 : Colors.black87,
+                                                          color: highlight
+                                                              ? (c.isDark ? Colors.lightBlueAccent : Colors.blue.shade900)
+                                                              : c.primaryText,
                                                         ),
                                                       ),
                                                     ),
@@ -677,10 +717,12 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                                                     Container(
                                                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                                                       decoration: BoxDecoration(
-                                                        color: hasStock ? Colors.green.shade50 : Colors.red.shade50,
+                                                        color: c.isDark
+                                                            ? (hasStock ? Colors.green.withValues(alpha: 0.2) : Colors.red.withValues(alpha: 0.2))
+                                                            : (hasStock ? Colors.green.shade50 : Colors.red.shade50),
                                                         borderRadius: BorderRadius.circular(4),
                                                         border: Border.all(
-                                                          color: hasStock ? Colors.green.shade300 : Colors.red.shade300,
+                                                          color: hasStock ? Colors.green.shade400 : Colors.red.shade400,
                                                         ),
                                                       ),
                                                       child: Text(
@@ -688,7 +730,9 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                                                         style: TextStyle(
                                                           fontSize: 10.5,
                                                           fontWeight: FontWeight.bold,
-                                                          color: hasStock ? Colors.green.shade800 : Colors.red.shade900,
+                                                          color: c.isDark
+                                                              ? (hasStock ? Colors.greenAccent : Colors.redAccent)
+                                                              : (hasStock ? Colors.green.shade800 : Colors.red.shade900),
                                                         ),
                                                       ),
                                                     ),
@@ -707,17 +751,17 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
                                                         overflow: TextOverflow.ellipsis,
                                                         style: TextStyle(
                                                           fontSize: 10.5,
-                                                          color: Colors.grey.shade600,
+                                                          color: c.secondaryText,
                                                         ),
                                                       ),
                                                     ),
                                                     const SizedBox(width: 8),
                                                     Text(
                                                       "MRP: ₹${option.mrp.toStringAsFixed(2)}",
-                                                      style: const TextStyle(
+                                                      style: TextStyle(
                                                         fontSize: 11,
                                                         fontWeight: FontWeight.bold,
-                                                        color: Colors.black87,
+                                                        color: c.primaryText,
                                                       ),
                                                     ),
                                                   ],
@@ -751,22 +795,22 @@ class _ProductMappingDialogState extends State<ProductMappingDialog> {
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
           decoration: BoxDecoration(
-            color: Colors.blue.shade50,
-            border: Border(top: BorderSide(color: Colors.blue.shade200, width: 1.5)),
+            color: c.isDark ? Colors.blue.withValues(alpha: 0.14) : Colors.blue.shade50,
+            border: Border(top: BorderSide(color: c.isDark ? Colors.blue.shade700 : Colors.blue.shade200, width: 1.5)),
           ),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
                 "${widget.unknownItems.length} Products to Link",
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.blue.shade900),
+                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: c.isDark ? Colors.lightBlue.shade200 : Colors.blue.shade900),
               ),
               Row(
                 children: [
                   OutlinedButton(
                     style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.grey.shade800,
-                      side: BorderSide(color: Colors.grey.shade400),
+                      foregroundColor: c.primaryText,
+                      side: BorderSide(color: c.border),
                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                     ),
                     onPressed: () => widget.onImportRequested(null),

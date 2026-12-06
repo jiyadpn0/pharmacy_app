@@ -121,7 +121,7 @@ class SalesHeader extends StatelessWidget {
               const SizedBox(width: 16),
 
               // ACTION BUTTONS
-              _actionBtn(Icons.add_box_rounded, "NEW (F2)", Colors.blue.shade700, onNewPressed),
+              _actionBtn(Icons.add_box_rounded, "NEW (F1)", Colors.blue.shade700, onNewPressed),
               const SizedBox(width: 8),
               _actionBtn(Icons.save_rounded, "SAVE (F6)", Colors.green.shade700, onSavePressed),
               const SizedBox(width: 8),
@@ -134,6 +134,64 @@ class SalesHeader extends StatelessWidget {
               _actionBtn(Icons.print_rounded, "PRINT (F12)", Colors.indigo.shade700, onPrintPressed),
 
               const Spacer(),
+
+              // PAYMENT ACCOUNT INPUT (customerAccCtrl)
+              Container(
+                width: 125,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: c.inputBg,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: c.border),
+                ),
+                child: Row(
+                  children: [
+                    Icon(Icons.account_balance_wallet_outlined, size: 14, color: c.secondaryText),
+                    const SizedBox(width: 4),
+                    Expanded(
+                      child: TextField(
+                        controller: customerAccCtrl,
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: c.primaryText),
+                        decoration: InputDecoration(
+                          hintText: "Acc",
+                          hintStyle: TextStyle(fontSize: 10, color: c.secondaryText),
+                          border: InputBorder.none,
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(vertical: 4),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+
+              // GST MODE SELECTOR (gstType / onGstTypeChanged)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: BoxDecoration(
+                  color: c.inputBg,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: c.border),
+                ),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<int>(
+                    value: [0, 1, 2].contains(gstType) ? gstType : 2,
+                    isDense: true,
+                    dropdownColor: c.surface,
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: c.primaryText),
+                    items: const [
+                      DropdownMenuItem(value: 0, child: Text("Tax Exempt")),
+                      DropdownMenuItem(value: 1, child: Text("GST Excl.")),
+                      DropdownMenuItem(value: 2, child: Text("GST Incl.")),
+                    ],
+                    onChanged: (val) {
+                      if (val != null) onGstTypeChanged(val);
+                    },
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
 
               // AGENT SELECTOR
               Container(
@@ -185,7 +243,7 @@ class SalesHeader extends StatelessWidget {
                 flex: 3,
                 child: _headerTextField(
                   c: c,
-                  label: "PATIENT / CUSTOMER (F7)",
+                  label: "PATIENT / CUSTOMER (F2 / F7)",
                   controller: patientCtrl,
                   focusNode: patientFocus,
                   icon: Icons.person_outline_rounded,

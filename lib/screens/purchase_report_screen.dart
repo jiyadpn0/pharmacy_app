@@ -6,17 +6,23 @@ import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:excel/excel.dart' as ex;
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../providers/pharmacy_report_queries.dart';
 import '../providers/app_provider.dart';
 import '../services/app_notification_service.dart';
+import '../services/blocking_dependency_service.dart';
 import '../widgets/app_date_picker.dart';
 import 'package:intl/intl.dart';
 import '../widgets/erp_tooltip.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../utils/report_pdf_generator.dart';
 import '../utils/printer_service.dart';
 import '../utils/app_formatters.dart';
 import '../utils/theme_constants.dart';
 import '../utils/pack_unit_converter.dart';
 import '../widgets/server_discrepancy_dialog.dart';
+import '../services/sync_event_bus.dart';
+import '../services/report_cache_service.dart';
 
 enum PurchaseReportType { detailed, summary, supplierWise, categoryWise }
 enum AggregationType { sum, min, max, count, average, none }
@@ -35,6 +41,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   final Map<String, Map<String, dynamic>> _activeFilters = {};
   final Map<String, AggregationType> _columnAggregations = {};
   double _headerHeight = 52.0;
+  bool _hideDeletedEntries = false;
 
   // Column header sorting
   String? _sortColumnKey;
@@ -56,19 +63,19 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   final ScrollController _horizontalScrollController = ScrollController();
 
   final Map<String, double> _colWidths = {
-    'entry_no': 80, 'date': 90, 'supplier': 150, 'supplier_acc': 120, 'inv_no': 100, 'po_no': 80,
+    'entry_no': 80, 'terminal_id': 70, 'date': 90, 'supplier': 150, 'supplier_acc': 120, 'inv_no': 100, 'po_no': 80,
     'gross': 80, 'disc': 80, 'net': 80, 'gst': 80, 'cgst': 70, 'sgst': 70, 'igst': 70,
-    'subtotal': 100, 'other_disc': 90, 'other_charge': 90, 'credit_note': 90, 'total': 110, 'status': 70, 'tax_type': 80,
+    'subtotal': 100, 'other_disc': 90, 'other_charge': 90, 'credit_note': 90, 'total': 110, 'status': 85, 'entry_status': 85, 'tax_type': 80,
     'name': 180, 'rack': 70, 'category': 100, 'sub_category': 100, 'hsn': 80, 'batch': 90, 'expiry': 80,
     'qty': 60, 'packing': 70, 'f_qty': 60, 'total_loose': 90, 'p_rate': 80, 'gst_amt': 80, 'l_cost': 80, 's_rate': 80, 'mrp': 80, 'mrp_total': 100,
-    'inv_count': 100, 'strip_qty': 80, 'loose_qty': 80
+    'inv_count': 100, 'strip_qty': 80, 'loose_qty': 80, 'actions': 55
   };
 
   List<Map<String, String>> _getColumns() {
     switch (_reportType) {
       case PurchaseReportType.summary:
         return [
-          {'key': 'entry_no', 'title': 'Entry No'}, {'key': 'date', 'title': 'Date'}, {'key': 'supplier', 'title': 'Supplier'},
+          {'key': 'entry_no', 'title': 'Entry No'}, {'key': 'terminal_id', 'title': 'PC'}, {'key': 'date', 'title': 'Date'}, {'key': 'supplier', 'title': 'Supplier'},
           {'key': 'supplier_acc', 'title': 'Supplier Acc'}, {'key': 'inv_no', 'title': 'Sup Inv No'}, {'key': 'po_no', 'title': 'Po.No'},
           {'key': 'gross', 'title': 'Gross', 'type': 'numeric'}, {'key': 'disc', 'title': 'Disc', 'type': 'numeric'},
           {'key': 'net', 'title': 'Net', 'type': 'numeric'},
@@ -76,11 +83,12 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
           {'key': 'sgst', 'title': 'sgst', 'type': 'numeric'}, {'key': 'igst', 'title': 'igst', 'type': 'numeric'},
           {'key': 'subtotal', 'title': 'Sub Total', 'type': 'numeric'}, {'key': 'other_disc', 'title': 'Other Disc', 'type': 'numeric'},
           {'key': 'other_charge', 'title': 'Other Ch...', 'type': 'numeric'}, {'key': 'credit_note', 'title': 'Credit Note', 'type': 'numeric'},
-          {'key': 'total', 'title': 'Grand Total', 'type': 'numeric'}, {'key': 'status', 'title': 'status'}, {'key': 'tax_type', 'title': 'Tax Type'},
+          {'key': 'total', 'title': 'Grand Total', 'type': 'numeric'}, {'key': 'status', 'title': 'Status'}, {'key': 'tax_type', 'title': 'Tax Type'},
+          {'key': 'actions', 'title': 'Act'},
         ];
       case PurchaseReportType.detailed:
         return [
-          {'key': 'entry_no', 'title': 'Entry No'}, {'key': 'date', 'title': 'Date'}, {'key': 'supplier', 'title': 'Supplier'},
+          {'key': 'entry_no', 'title': 'Entry No'}, {'key': 'terminal_id', 'title': 'PC'}, {'key': 'date', 'title': 'Date'}, {'key': 'supplier', 'title': 'Supplier'},
           {'key': 'name', 'title': 'Name'}, {'key': 'rack', 'title': 'Rack'}, {'key': 'category', 'title': 'Category'},
           {'key': 'sub_category', 'title': 'Sub Ca...'}, {'key': 'hsn', 'title': 'hsncode'}, {'key': 'batch', 'title': 'Batch'},
           {'key': 'expiry', 'title': 'Expiry'}, {'key': 'qty', 'title': 'Qty', 'type': 'numeric'}, {'key': 'packing', 'title': 'packing', 'type': 'numeric'},
@@ -91,6 +99,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
           {'key': 'sgst', 'title': 'sgst', 'type': 'numeric'}, {'key': 'gst_amt', 'title': 'gst_amt', 'type': 'numeric'},
           {'key': 'total', 'title': 'Total', 'type': 'numeric'}, {'key': 'l_cost', 'title': 'L.Cost', 'type': 'numeric'},
           {'key': 's_rate', 'title': 'S.Rate', 'type': 'numeric'}, {'key': 'mrp', 'title': 'MRP', 'type': 'numeric'}, {'key': 'mrp_total', 'title': 'Mrp Total', 'type': 'numeric'},
+          {'key': 'entry_status', 'title': 'Status'},
         ];
       case PurchaseReportType.supplierWise:
         return [
@@ -104,6 +113,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   }
 
   StreamSubscription<AppNotification>? _watchdogSub;
+  StreamSubscription<dynamic>? _syncBusSub;
   Timer? _watchdogDebounceTimer;
 
   @override
@@ -112,13 +122,27 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
     _scrollController.addListener(_onScroll);
     WidgetsBinding.instance.addPostFrameCallback((_) => _search());
 
+    _syncBusSub = SyncEventBus.instance.stream.listen((event) {
+      if (!mounted) return;
+      _watchdogDebounceTimer?.cancel();
+      _watchdogDebounceTimer = Timer(const Duration(milliseconds: 300), () {
+        if (mounted) {
+          ReportCacheService.instance.invalidate();
+          _search();
+        }
+      });
+    });
+
     _watchdogSub = AppNotificationService.instance.watchdogStream.listen((notif) {
       if (!mounted) return;
       final cat = notif.detectedCategory;
       if (cat == 'PURCHASES') {
         _watchdogDebounceTimer?.cancel();
         _watchdogDebounceTimer = Timer(const Duration(milliseconds: 500), () {
-          if (mounted) _search();
+          if (mounted) {
+            ReportCacheService.instance.invalidate();
+            _search();
+          }
         });
       }
     });
@@ -128,6 +152,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   void dispose() {
     _watchdogDebounceTimer?.cancel();
     _watchdogSub?.cancel();
+    _syncBusSub?.cancel();
     _scrollController.dispose();
     _horizontalScrollController.dispose();
     super.dispose();
@@ -142,6 +167,14 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   }
 
   void _search() async {
+    final cacheKey = "PURCHASE_V2_${_reportType.name}_${_from.toIso8601String()}_${_to.toIso8601String()}";
+    final cached = ReportCacheService.instance.get(cacheKey);
+    if (cached != null) {
+      _masterData = List.from(cached);
+      _applyFilters();
+      return;
+    }
+
     setState(() {
       _masterData = [];
       _displayData = [];
@@ -150,37 +183,68 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
       _isLoading = true;
     });
 
-    final provider = Provider.of<PharmacyProvider>(context, listen: false);
-    final dateFiltered = await provider.fetchPurchasesInDateRange(_from, _to, loadItems: true, limit: _pageSize, offset: 0);
+    try {
+      final provider = Provider.of<PharmacyProvider>(context, listen: false);
+      final dateFiltered = await PharmacyReportQueries.fetchPurchasesInDateRange(
+        provider,
+        _from,
+        _to,
+        loadItems: true,
+        includeDeleted: true,
+        limit: _pageSize,
+        offset: 0,
+      );
 
-    if (!mounted) return;
-    setState(() {
-      _masterData = _processRawData(dateFiltered, provider);
-      _displayData = List.from(_masterData);
+      if (!mounted) return;
+      final processed = _processRawData(dateFiltered, provider);
+      ReportCacheService.instance.put(cacheKey, processed);
+
+      _masterData = processed;
       _offset = dateFiltered.length;
       _hasMore = dateFiltered.length == _pageSize;
-      _isLoading = false;
       _applyFilters();
-    });
+    } catch (e) {
+      debugPrint("PurchaseReportScreen _search error: $e");
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
   }
 
   void _loadMore() async {
     if (_isLoading || !_hasMore) return;
     setState(() => _isLoading = true);
 
-    final provider = Provider.of<PharmacyProvider>(context, listen: false);
-    final nextPurchases = await provider.fetchPurchasesInDateRange(_from, _to, loadItems: true, limit: _pageSize, offset: _offset);
+    try {
+      final provider = Provider.of<PharmacyProvider>(context, listen: false);
+      final nextPurchases = await PharmacyReportQueries.fetchPurchasesInDateRange(
+        provider,
+        _from,
+        _to,
+        loadItems: true,
+        includeDeleted: true,
+        limit: _pageSize,
+        offset: _offset,
+      );
 
-    if (!mounted) return;
-    setState(() {
+      if (!mounted) return;
       final processed = _processRawData(nextPurchases, provider);
       _masterData.addAll(processed);
-      _displayData = List.from(_masterData);
       _offset += nextPurchases.length;
       _hasMore = nextPurchases.length == _pageSize;
-      _isLoading = false;
       _applyFilters();
-    });
+    } catch (e) {
+      debugPrint("PurchaseReportScreen _loadMore error: $e");
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
   }
 
   void _processData() {
@@ -201,7 +265,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
       final sheet = excel['Purchase Report'];
       excel.delete('Sheet1');
 
-      final columns = _getColumns();
+      final columns = _getColumns().where((c) => c['key'] != 'actions').toList();
       sheet.appendRow(columns.map((c) => ex.TextCellValue(c['title'] ?? '')).toList());
 
       for (var row in _displayData) {
@@ -226,6 +290,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   }
 
   bool checkIfDuplicate(PurchaseEntry current, List<PurchaseEntry> allPurchases, PharmacyProvider provider) {
+    if (current.isDeleted) return false;
     final currentCleanNo = cleanEntryNo(current.entryNo);
     final currentSupplier = current.supplierName.trim().toLowerCase();
     final currentInvNo = cleanInvoiceNo(current.supInvNo).trim().toLowerCase();
@@ -235,7 +300,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
         : provider.getCalculatedFY(current.date);
 
     return allPurchases.any((other) {
-      if (identical(other, current)) {
+      if (identical(other, current) || other.isDeleted) {
         return false;
       }
 
@@ -285,6 +350,14 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
     }
     final allPurchasesToCompare = uniqueCompareMap.values.toList();
 
+    // Fast O(1) product map lookup tables to avoid 50,000x linear scans on 50,810 master products
+    final Map<String, Product> prodById = {
+      for (var prod in provider.productMaster) if (prod.id.isNotEmpty) prod.id: prod
+    };
+    final Map<String, Product> prodByName = {
+      for (var prod in provider.productMaster) if (prod.name.isNotEmpty) prod.name.trim().toLowerCase(): prod
+    };
+
     switch (_reportType) {
       case PurchaseReportType.summary:
         reportData = dateFiltered.map((p) {
@@ -292,7 +365,13 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
           bool isDup = checkIfDuplicate(p, allPurchasesToCompare, provider);
           bool isInterstate = p.taxType == 'Interstate';
           return {
-            'entry_no': cleanEntryNo(p.entryNo), 'date': DateFormat('dd/MM/yyyy').format(p.date),
+            'raw_entry_no': p.entryNo,
+            'entry_no': formatSaleDisplayNo(p.entryNo),
+            'terminal_id': p.terminalId,
+            'raw_date': p.date,
+            'updated_at': p.updatedAt,
+            'product_name_hint': p.items.isNotEmpty ? p.items.first.productName : '',
+            'date': DateFormat('dd/MM/yyyy').format(p.date),
             'supplier': p.supplierName, 'supplier_acc': p.supplierName, 'inv_no': cleanInvoiceNo(p.supInvNo),
             'po_no': "", 'gross': p.subTotal, 'disc': p.discount,
             'net': p.subTotal - p.discount, 'gst': totalGst,
@@ -300,7 +379,10 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
             'sgst': isInterstate ? 0.0 : totalGst / 2,
             'igst': isInterstate ? totalGst : 0.0,
             'subtotal': p.subTotal, 'other_disc': 0.0, 'other_charge': p.otherCharge,
-            'credit_note': 0.0, 'total': p.grandTotal, 'status': p.paymentStatus == 1 ? "Paid" : "Saved",
+            'credit_note': 0.0, 'total': p.grandTotal,
+            'status': p.isDeleted ? 'DELETED ENTRY' : (p.paymentStatus == 1 ? "Paid" : "Saved"),
+            'entry_status': p.isDeleted ? 'DELETED ENTRY' : 'Active',
+            'is_deleted': p.isDeleted,
             'tax_type': p.taxType,
             'is_duplicate': isDup,
           };
@@ -312,7 +394,8 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
           bool isDup = checkIfDuplicate(p, allPurchasesToCompare, provider);
           bool isInterstate = p.taxType == 'Interstate';
           for (var item in p.items) {
-            final prod = provider.productMaster.firstWhere((element) => element.id == item.id || element.name == item.productName, orElse: () => Product(id: "", name: item.productName));
+            final pNameClean = item.productName.trim().toLowerCase();
+            final prod = prodById[item.id] ?? prodByName[pNameClean] ?? Product(id: "", name: item.productName);
             final int packSize = item.packin > 0 ? item.packin : 1;
             final int totalLoose = PackUnitConverter.toTotalLooseUnits(
               fullPacks: item.qty,
@@ -321,7 +404,10 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
               packing: packSize,
             );
             reportData.add({
-              'entry_no': cleanEntryNo(p.entryNo), 'date': DateFormat('dd/MM/yyyy').format(p.date), 'supplier': p.supplierName,
+              'raw_entry_no': p.entryNo,
+              'entry_no': formatSaleDisplayNo(p.entryNo),
+              'terminal_id': p.terminalId,
+              'date': DateFormat('dd/MM/yyyy').format(p.date), 'supplier': p.supplierName,
               'name': item.productName, 'rack': item.rack.isNotEmpty ? item.rack : prod.rack,
               'category': prod.category, 'sub_category': prod.subCategory, 'hsn': item.hsnCode.isNotEmpty ? item.hsnCode : prod.hsnCode,
               'batch': item.batch, 'expiry': item.expiry, 'qty': item.qty, 'packing': item.packin, 'f_qty': item.fQty,
@@ -332,6 +418,8 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
               'sgst': isInterstate ? 0.0 : item.gstAmt / 2,
               'gst_amt': item.gstAmt, 'total': item.total,
               'l_cost': item.lCost, 's_rate': item.sRate, 'mrp': item.mrp, 'mrp_total': item.mrp * (item.qty + item.fQty),
+              'entry_status': p.isDeleted ? 'DELETED ENTRY' : 'Active',
+              'is_deleted': p.isDeleted,
               'is_duplicate': isDup,
             });
           }
@@ -341,6 +429,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
       case PurchaseReportType.supplierWise:
         Map<String, Map<String, dynamic>> grouped = {};
         for (var p in dateFiltered) {
+          if (p.isDeleted) continue;
           if (!grouped.containsKey(p.supplierName)) {
             grouped[p.supplierName] = {'supplier': p.supplierName, 'total': 0.0, 'inv_count': 0};
           }
@@ -353,6 +442,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
       case PurchaseReportType.categoryWise:
         Map<String, Map<String, dynamic>> catGrouped = {};
         for (var p in dateFiltered) {
+          if (p.isDeleted) continue;
           for (var item in p.items) {
             if (!catGrouped.containsKey(item.productName)) {
               catGrouped[item.productName] = {'name': item.productName, 'strip_qty': 0, 'loose_qty': 0};
@@ -374,9 +464,18 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
     return reportData;
   }
 
+  bool _isRowDeleted(Map<String, dynamic> row) {
+    return row['is_deleted'] == true ||
+        row['entry_status'] == 'DELETED ENTRY' ||
+        row['status'] == 'DELETED ENTRY';
+  }
+
   void _applyFilters() {
     setState(() {
       var filtered = _masterData.where((data) {
+        if (_hideDeletedEntries && _isRowDeleted(data)) {
+          return false;
+        }
         bool matches = true;
         _activeFilters.forEach((key, filter) {
           if (!_matchesFilter(data[key], key)) matches = false;
@@ -515,12 +614,17 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _buildReportHeader(),
+                if (_isLoading)
+                  const SizedBox(
+                    height: 3,
+                    child: LinearProgressIndicator(minHeight: 3, backgroundColor: Color(0xFFD1D9E1), color: Colors.indigo),
+                  )
+                else
+                  const SizedBox(height: 3),
                 Expanded(
                   child: Container(
                     color: const Color(0xFFF5F5F5),
-                    child: _isLoading 
-                      ? const Center(child: CircularProgressIndicator()) 
-                      : Scrollbar(
+                    child: Scrollbar(
                           controller: _horizontalScrollController,
                           thumbVisibility: true,
                           trackVisibility: true,
@@ -571,7 +675,8 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
                                                   );
                                                 }
                                                 final row = _displayData[i];
-                                                final bool isDuplicate = row['is_duplicate'] == true;
+                                                final bool isDeleted = _isRowDeleted(row);
+                                                final bool isDuplicate = !isDeleted && row['is_duplicate'] == true;
                                                 final bool isSelected = i == _selectedIndex;
 
                                                 return InkWell(
@@ -580,8 +685,9 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
                                                     if (_lastTapIndex == i && _lastTapTime != null && now.difference(_lastTapTime!) < const Duration(milliseconds: 350)) {
                                                       _lastTapTime = null;
                                                       _lastTapIndex = -1;
-                                                      if (row.containsKey('entry_no') && row['entry_no'] != null && row['entry_no'].toString().isNotEmpty) {
-                                                        Provider.of<AppProvider>(context, listen: false).openPurchase(entryNo: row['entry_no'].toString());
+                                                      final targetEntryNo = (row['raw_entry_no'] ?? row['entry_no'])?.toString() ?? '';
+                                                      if (targetEntryNo.isNotEmpty) {
+                                                        Provider.of<AppProvider>(context, listen: false).openPurchase(entryNo: targetEntryNo);
                                                       }
                                                     } else {
                                                       _lastTapIndex = i;
@@ -589,45 +695,129 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
                                                       setState(() => _selectedIndex = i);
                                                     }
                                                   },
-                                                  child: Container(
-                                                    height: 25, 
-                                                    decoration: BoxDecoration(
-                                                      color: isSelected ? const Color(0xFFBAE6FD) : (isDuplicate ? Colors.red.shade50 : (i % 2 == 0 ? Colors.white : const Color(0xFFF9F9F9))),
-                                                      border: const Border(bottom: BorderSide(color: Colors.grey, width: 0.1))
-                                                    ),
-                                                    child: Row(children: [
-                                                      SizedBox(
-                                                        width: 40,
-                                                        child: Row(
-                                                          mainAxisAlignment: MainAxisAlignment.center,
-                                                          children: [
-                                                            Text("${i + 1}", style: const TextStyle(fontSize: 10, color: Colors.blueGrey)),
-                                                            if (isDuplicate)
-                                                              Padding(
-                                                                padding: const EdgeInsets.only(left: 2),
-                                                                child: Tooltip(
-                                                                  message: "Duplicate entry detected (Same Financial Year, Wholesaler, and Invoice Number)",
-                                                                  child: Icon(Icons.warning_amber_rounded, color: Colors.red.shade700, size: 12),
+                                                  child: DeletedEntryStyle.strikethroughRow(
+                                                    isDeleted: isDeleted,
+                                                    child: Container(
+                                                      height: 25,
+                                                      decoration: BoxDecoration(
+                                                        color: isDeleted
+                                                            ? (isSelected ? const Color(0xFFFECACA).withValues(alpha: 0.65) : Colors.transparent)
+                                                            : (isSelected ? const Color(0xFFBAE6FD) : (isDuplicate ? Colors.red.shade50 : (i % 2 == 0 ? Colors.white : const Color(0xFFF9F9F9)))),
+                                                        border: const Border(bottom: BorderSide(color: Colors.grey, width: 0.1))
+                                                      ),
+                                                      child: Row(children: [
+                                                        SizedBox(
+                                                          width: 40,
+                                                          child: Row(
+                                                            mainAxisAlignment: MainAxisAlignment.center,
+                                                            children: [
+                                                              Text(
+                                                                "${i + 1}",
+                                                                style: DeletedEntryStyle.textStyle(
+                                                                  isDeleted: isDeleted,
+                                                                  fontSize: 10,
+                                                                  fontWeight: isDeleted ? FontWeight.bold : FontWeight.normal,
+                                                                  color: Colors.blueGrey,
                                                                 ),
                                                               ),
-                                                          ],
+                                                              if (isDuplicate)
+                                                                Padding(
+                                                                  padding: const EdgeInsets.only(left: 2),
+                                                                  child: Tooltip(
+                                                                    message: "Duplicate entry detected (Same Financial Year, Wholesaler, and Invoice Number)",
+                                                                    child: Icon(Icons.warning_amber_rounded, color: Colors.red.shade700, size: 12),
+                                                                  ),
+                                                                ),
+                                                            ],
+                                                          ),
                                                         ),
-                                                      ),
-                                                      ...columns.map((col) {
-                                                        String val = row[col['key']]?.toString() ?? "";
-                                                        if (col['type'] == 'numeric') {
-                                                          try {
-                                                            double d = double.parse(val);
-                                                            val = d.toStringAsFixed(2);
-                                                          } catch (_) {}
-                                                        }
-                                                        return _Cell(val, 
-                                                          width: _colWidths[col['key']] ?? 100,
-                                                          align: col['type'] == 'numeric' ? TextAlign.right : TextAlign.left,
-                                                          fontWeight: col['key'] == 'total' ? FontWeight.bold : FontWeight.normal,
-                                                        );
-                                                      }),
-                                                    ]),
+                                                        ...columns.map((col) {
+                                                          final colKey = col['key']!;
+                                                          final colWidth = _colWidths[colKey] ?? 100;
+                                                          if (colKey == 'actions') {
+                                                            final targetEntryNo = (row['raw_entry_no'] ?? row['entry_no'])?.toString() ?? '';
+                                                            return Container(
+                                                              width: colWidth,
+                                                              padding: const EdgeInsets.symmetric(horizontal: 2),
+                                                              alignment: Alignment.center,
+                                                              decoration: const BoxDecoration(border: Border(right: BorderSide(color: Colors.grey, width: 0.5))),
+                                                              child: isDeleted
+                                                                  ? const Text("LOCKED", style: TextStyle(fontSize: 8, color: Colors.grey, fontWeight: FontWeight.bold))
+                                                                  : Tooltip(
+                                                                      message: "Delete",
+                                                                      child: InkWell(
+                                                                        onTap: () => _handleDelete(
+                                                                          targetEntryNo,
+                                                                          row['raw_date'] is DateTime ? row['raw_date'] as DateTime : DateTime.now(),
+                                                                          isDeleted: isDeleted,
+                                                                          expectedUpdatedAt: row['updated_at']?.toString(),
+                                                                          productNameHint: row['product_name_hint']?.toString() ?? '',
+                                                                        ),
+                                                                        child: const Padding(
+                                                                          padding: EdgeInsets.symmetric(horizontal: 3, vertical: 2),
+                                                                          child: Icon(Icons.delete_forever_rounded, color: Colors.redAccent, size: 14),
+                                                                        ),
+                                                                      ),
+                                                                    ),
+                                                            );
+                                                          }
+                                                          if (colKey == 'terminal_id') {
+                                                            final term = row['terminal_id']?.toString() ?? '';
+                                                            return ERPTooltip(
+                                                              message: term,
+                                                              child: Container(
+                                                                width: colWidth,
+                                                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                                                                alignment: Alignment.centerLeft,
+                                                                decoration: const BoxDecoration(border: Border(right: BorderSide(color: Colors.grey, width: 0.5))),
+                                                                child: DeletedEntryStyle.terminalBadge(term, isDeleted: isDeleted),
+                                                              ),
+                                                            );
+                                                          }
+                                                          if (colKey == 'entry_status' || (colKey == 'status' && isDeleted)) {
+                                                            final statusVal = row[colKey]?.toString() ?? '';
+                                                            return ERPTooltip(
+                                                              message: statusVal,
+                                                              child: Container(
+                                                                width: colWidth,
+                                                                padding: const EdgeInsets.symmetric(horizontal: 4),
+                                                                alignment: Alignment.centerLeft,
+                                                                decoration: const BoxDecoration(border: Border(right: BorderSide(color: Colors.grey, width: 0.5))),
+                                                                child: isDeleted
+                                                                    ? DeletedEntryStyle.deletedBadge()
+                                                                    : Container(
+                                                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                                                        decoration: BoxDecoration(
+                                                                          color: Colors.green.shade50,
+                                                                          borderRadius: BorderRadius.circular(4),
+                                                                          border: Border.all(color: Colors.green.shade300, width: 0.6),
+                                                                        ),
+                                                                        child: Text(
+                                                                          statusVal,
+                                                                          style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: Colors.green.shade800),
+                                                                          overflow: TextOverflow.ellipsis,
+                                                                        ),
+                                                                      ),
+                                                              ),
+                                                            );
+                                                          }
+                                                          String val = row[colKey]?.toString() ?? "";
+                                                          if (col['type'] == 'numeric') {
+                                                            try {
+                                                              double d = double.parse(val);
+                                                              val = d.toStringAsFixed(2);
+                                                            } catch (_) {}
+                                                          }
+                                                          return _Cell(
+                                                            val,
+                                                            width: colWidth,
+                                                            align: col['type'] == 'numeric' ? TextAlign.right : TextAlign.left,
+                                                            fontWeight: colKey == 'total' ? FontWeight.bold : FontWeight.normal,
+                                                            isDeleted: isDeleted,
+                                                          );
+                                                        }),
+                                                      ]),
+                                                    ),
                                                   ),
                                                 );
                                               },
@@ -723,6 +913,22 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
           _reportTypeRadio(PurchaseReportType.summary, "Summary"),
           _reportTypeRadio(PurchaseReportType.supplierWise, "Supplier Wise"),
           _reportTypeRadio(PurchaseReportType.categoryWise, "Category Wise"),
+          const Divider(height: 20),
+          CheckboxListTile(
+            value: _hideDeletedEntries,
+            onChanged: (v) {
+              _hideDeletedEntries = v ?? false;
+              _applyFilters();
+            },
+            title: const Text(
+              "Hide Deleted Entries",
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+            ),
+            controlAffinity: ListTileControlAffinity.leading,
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            visualDensity: VisualDensity.compact,
+          ),
           const Spacer(),
           Row(
             children: [
@@ -784,7 +990,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
       height: 30,
       child: RadioGroup<PurchaseReportType>(
         groupValue: _reportType,
-        onChanged: (v) { if (v != null) { setState(() => _reportType = v); _processData(); } },
+        onChanged: (v) { if (v != null) { setState(() { _reportType = v; _selectedIndex = 0; }); _processData(); } },
         child: Row(
           children: [
             Radio<PurchaseReportType>(
@@ -814,7 +1020,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
   void _printReport() async {
     if (_displayData.isEmpty) return;
     final pharma = Provider.of<PharmacyProvider>(context, listen: false);
-    final columns = _getColumns();
+    final columns = _getColumns().where((c) => c['key'] != 'actions').toList();
     
     final headers = columns.map((c) => c['title'] ?? "").toList();
     final data = _displayData.map((row) {
@@ -901,11 +1107,12 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
 
   String _calculateAggregation(String colKey, AggregationType type, List<Map<String, dynamic>> data) {
     if (type == AggregationType.none || data.isEmpty) return "";
-    if (type == AggregationType.count) return "${data.length}";
+    final activeRows = data.where((row) => !_isRowDeleted(row)).toList();
+    if (type == AggregationType.count) return "${activeRows.length}";
+    if (activeRows.isEmpty) return "";
 
     List<double> values = [];
-    for (var row in data) {
-      if (row['status'] == 'DELETED ENTRY') continue;
+    for (var row in activeRows) {
       final val = row[colKey];
       if (val is num) {
         values.add(val.toDouble());
@@ -1003,7 +1210,7 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
     final columns = _getColumns();
     double totalSum = 0.0;
     for (var p in data) {
-      if (p['status'] == 'DELETED ENTRY') continue;
+      if (_isRowDeleted(p)) continue;
       final t = p['total'];
       if (t is num) totalSum += t.toDouble();
     }
@@ -1018,44 +1225,123 @@ class _PurchaseReportScreenState extends State<PurchaseReportScreen> {
         scrollDirection: Axis.horizontal,
         physics: const NeverScrollableScrollPhysics(),
         child: Row(
-          children: columns.map((col) {
-            final key = col['key'] as String;
-            final colW = _colWidths[key] ?? 100.0;
-            final selectedAgg = _columnAggregations[key];
+          children: [
+            const SizedBox(width: 40),
+            ...columns.map((col) {
+              final key = col['key'] as String;
+              final colW = _colWidths[key] ?? 100.0;
+              final selectedAgg = _columnAggregations[key];
 
-            String valStr = '';
-            if (selectedAgg != null && selectedAgg != AggregationType.none) {
-              valStr = _calculateAggregation(key, selectedAgg, data);
-            } else if (key == 'date') {
-              valStr = 'TOTAL';
-            } else if (key == 'total') {
-              valStr = '₹${totalSum.toStringAsFixed(2)}';
-            }
+              String valStr = '';
+              if (selectedAgg != null && selectedAgg != AggregationType.none) {
+                valStr = _calculateAggregation(key, selectedAgg, data);
+              } else if (key == 'date' || (key == 'supplier' && _reportType == PurchaseReportType.supplierWise) || (key == 'name' && _reportType == PurchaseReportType.categoryWise)) {
+                valStr = 'TOTAL';
+              } else if (key == 'total') {
+                valStr = '₹${totalSum.toStringAsFixed(2)}';
+              }
 
-            return GestureDetector(
-              onTapDown: (details) => _showAggregationMenu(details.globalPosition, key, data),
-              onSecondaryTapDown: (details) => _showAggregationMenu(details.globalPosition, key, data),
-              child: ERPTooltip(
-                message: valStr,
-                child: Container(
-                  width: colW,
-                  padding: const EdgeInsets.symmetric(horizontal: 4),
-                  alignment: col['type'] == 'numeric' ? Alignment.centerRight : Alignment.centerLeft,
-                  decoration: BoxDecoration(
-                    border: Border(right: BorderSide(color: Colors.grey.shade300, width: 0.5)),
-                  ),
-                  child: Text(
-                    valStr,
-                    style: const TextStyle(color: Colors.blue, fontSize: 10, fontWeight: FontWeight.bold),
-                    overflow: TextOverflow.ellipsis,
+              return GestureDetector(
+                onTapDown: (details) => _showAggregationMenu(details.globalPosition, key, data),
+                onSecondaryTapDown: (details) => _showAggregationMenu(details.globalPosition, key, data),
+                child: ERPTooltip(
+                  message: valStr,
+                  child: Container(
+                    width: colW,
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    alignment: col['type'] == 'numeric' ? Alignment.centerRight : Alignment.centerLeft,
+                    decoration: BoxDecoration(
+                      border: Border(right: BorderSide(color: Colors.grey.shade300, width: 0.5)),
+                    ),
+                    child: Text(
+                      valStr,
+                      style: const TextStyle(color: Colors.blue, fontSize: 10, fontWeight: FontWeight.bold),
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ),
-              ),
-            );
-          }).toList(),
+              );
+            }),
+          ],
         ),
       ),
     );
+  }
+
+  void _handleDelete(
+    String entryNo,
+    DateTime date, {
+    bool isDeleted = false,
+    String? expectedUpdatedAt,
+    String productNameHint = '',
+  }) async {
+    if (isDeleted || entryNo.isEmpty) return;
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final displayNo = formatSaleDisplayNo(entryNo);
+
+    final hasPerm = await PharmacyConvergenceHelper.verifyDeletePermission(
+      context,
+      provider,
+      entryDate: date,
+      fromAnalysisOrReport: true,
+      entryLabel: 'Purchase #$displayNo',
+    );
+    if (!hasPerm || !mounted) return;
+
+    final bool? confirm = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Delete Purchase"),
+        content: Text(
+          "Are you sure you want to delete Purchase #$displayNo?\nOriginal totals & items will remain visible as DELETED ENTRY and stock will be reverted.",
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text("CANCEL")),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text("DELETE"),
+          ),
+        ],
+      ),
+    );
+
+    if (confirm == true && mounted) {
+      try {
+        await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+          context,
+          provider,
+          table: 'purchase_entries',
+          entryNo: entryNo,
+          expectedUpdatedAt: expectedUpdatedAt,
+          productNameHint: productNameHint,
+        );
+        ReportCacheService.instance.invalidate();
+        _search();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text("Purchase #$displayNo marked as DELETED ENTRY and stock reverted."),
+              backgroundColor: Colors.green.shade700,
+            ),
+          );
+        }
+      } on BlockingEntriesException catch (blk) {
+        if (mounted) {
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Error deleting Purchase #$displayNo: $e"), backgroundColor: Colors.red),
+          );
+        }
+      }
+    }
   }
 }
 
@@ -1242,16 +1528,30 @@ class _HdrState extends State<_Hdr> {
 }
 
 class _Cell extends StatelessWidget {
-  final String text; final double width; final Color? color; final FontWeight? fontWeight; final TextAlign align;
-  const _Cell(this.text, {required this.width, this.fontWeight, this.align = TextAlign.left}) : color = null;
+  final String text;
+  final double width;
+  final Color? color;
+  final FontWeight? fontWeight;
+  final TextAlign align;
+  final bool isDeleted;
+  const _Cell(this.text, {required this.width, this.fontWeight, this.align = TextAlign.left, this.isDeleted = false}) : color = null;
   @override Widget build(BuildContext context) => ERPTooltip(
     message: text,
     child: Container(
-      width: width, 
-      padding: const EdgeInsets.symmetric(horizontal: 4), 
+      width: width,
+      padding: const EdgeInsets.symmetric(horizontal: 4),
       alignment: align == TextAlign.left ? Alignment.centerLeft : (align == TextAlign.center ? Alignment.center : Alignment.centerRight),
-      decoration: const BoxDecoration(border: Border(right: BorderSide(color: Colors.grey, width: 0.5))), 
-      child: Text(text, style: TextStyle(fontSize: 10, color: color, fontWeight: fontWeight), overflow: TextOverflow.ellipsis)
+      decoration: const BoxDecoration(border: Border(right: BorderSide(color: Colors.grey, width: 0.5))),
+      child: Text(
+        text,
+        style: DeletedEntryStyle.textStyle(
+          isDeleted: isDeleted,
+          fontSize: 10,
+          fontWeight: isDeleted ? FontWeight.bold : (fontWeight ?? FontWeight.normal),
+          color: color,
+        ),
+        overflow: TextOverflow.ellipsis,
+      ),
     ),
   );
 }

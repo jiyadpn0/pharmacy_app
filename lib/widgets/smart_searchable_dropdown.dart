@@ -24,7 +24,11 @@ class SmartSearchableDropdown extends StatefulWidget {
 class _SmartSearchableDropdownState extends State<SmartSearchableDropdown> {
   late TextEditingController _controller;
   final FocusNode _focusNode = FocusNode();
+  final ScrollController _optionsScrollCtrl = ScrollController();
   int _highlightedIndex = 0;
+  bool _isDisposing = false;
+
+  static const double _optionItemExtent = 28.0;
 
   @override
   void initState() {
@@ -36,23 +40,37 @@ class _SmartSearchableDropdownState extends State<SmartSearchableDropdown> {
   @override
   void didUpdateWidget(covariant SmartSearchableDropdown oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.initialValue != widget.initialValue && _controller.text != widget.initialValue) {
+    if (oldWidget.initialValue != widget.initialValue &&
+        !_focusNode.hasFocus &&
+        _controller.text != widget.initialValue) {
       _controller.text = widget.initialValue;
     }
   }
 
   @override
   void dispose() {
+    _isDisposing = true;
     _focusNode.removeListener(_onFocusChange);
     _focusNode.dispose();
+    _optionsScrollCtrl.dispose();
     _controller.dispose();
     super.dispose();
   }
 
   void _onFocusChange() {
+    if (_isDisposing || !mounted) return;
     if (!_focusNode.hasFocus) {
       _resolveSelection();
     }
+  }
+
+  void _scrollToHighlighted() {
+    if (!_optionsScrollCtrl.hasClients) return;
+    final target = (_highlightedIndex * _optionItemExtent).clamp(
+      0.0,
+      _optionsScrollCtrl.position.maxScrollExtent,
+    );
+    _optionsScrollCtrl.jumpTo(target);
   }
 
   List<String> _getFilteredOptions(String text) {
@@ -66,6 +84,7 @@ class _SmartSearchableDropdownState extends State<SmartSearchableDropdown> {
   }
 
   void _resolveSelection() {
+    if (_isDisposing || !mounted) return;
     final currentText = _controller.text.trim();
     if (currentText.isEmpty) {
       _controller.text = "";
@@ -108,11 +127,13 @@ class _SmartSearchableDropdownState extends State<SmartSearchableDropdown> {
                   setState(() {
                     _highlightedIndex = (_highlightedIndex + 1).clamp(0, opts.length - 1);
                   });
+                  _scrollToHighlighted();
                   return KeyEventResult.handled;
                 } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
                   setState(() {
                     _highlightedIndex = (_highlightedIndex - 1).clamp(0, opts.length - 1);
                   });
+                  _scrollToHighlighted();
                   return KeyEventResult.handled;
                 } else if (event.logicalKey == LogicalKeyboardKey.enter || event.logicalKey == LogicalKeyboardKey.numpadEnter) {
                   int idx = _highlightedIndex.clamp(0, opts.length - 1);
@@ -158,32 +179,39 @@ class _SmartSearchableDropdownState extends State<SmartSearchableDropdown> {
           child: Material(
             elevation: 4.0,
             color: Colors.white,
-            child: ListView.builder(
-              padding: EdgeInsets.zero,
-              shrinkWrap: true,
-              itemCount: options.length,
-              itemBuilder: (context, index) {
-                final option = options.elementAt(index);
-                final isHighlighted = (index == _highlightedIndex.clamp(0, options.length - 1));
-                return InkWell(
-                  onTap: () {
-                    _highlightedIndex = index;
-                    onSelected(option);
-                  },
-                  child: Container(
-                    color: isHighlighted ? Colors.blue.shade50 : Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                    child: Text(
-                      option,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: isHighlighted ? FontWeight.bold : FontWeight.normal,
-                        color: isHighlighted ? Colors.blue.shade900 : Colors.black87,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 220, maxWidth: 260),
+              child: ListView.builder(
+                controller: _optionsScrollCtrl,
+                itemExtent: _optionItemExtent,
+                padding: EdgeInsets.zero,
+                shrinkWrap: true,
+                itemCount: options.length,
+                itemBuilder: (context, index) {
+                  final option = options.elementAt(index);
+                  final isHighlighted = (index == _highlightedIndex.clamp(0, options.length - 1));
+                  return InkWell(
+                    onTap: () {
+                      _highlightedIndex = index;
+                      onSelected(option);
+                    },
+                    child: Container(
+                      color: isHighlighted ? Colors.blue.shade50 : Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                      child: Text(
+                        option,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: isHighlighted ? FontWeight.bold : FontWeight.normal,
+                          color: isHighlighted ? Colors.blue.shade900 : Colors.black87,
+                        ),
                       ),
                     ),
-                  ),
-                );
-              },
+                  );
+                },
+              ),
             ),
           ),
         );

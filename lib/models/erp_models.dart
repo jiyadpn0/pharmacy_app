@@ -924,6 +924,8 @@ class SaleInvoice {
   final bool isPaid;
   final bool isDeleted;
   final int orderType; // 0 = NORMAL, 1 = SPECIAL ORDER, 2 = ONE TIME ORDER
+  final String terminalId;
+  final String updatedAt;
 
   String get invoiceNo => entryNo;
   set invoiceNo(String v) => entryNo = v;
@@ -960,6 +962,8 @@ class SaleInvoice {
       'is_paid': isPaid ? 1 : 0,
       'is_deleted': isDeleted ? 1 : 0,
       'order_type': orderType,
+      'terminal_id': terminalId,
+      'updated_at': updatedAt,
     };
   }
 
@@ -1004,6 +1008,8 @@ class SaleInvoice {
     this.isPaid = true,
     this.isDeleted = false,
     this.orderType = 0,
+    this.terminalId = "",
+    this.updatedAt = "",
   });
 
   factory SaleInvoice.fromMap(Map<String, dynamic> map) {
@@ -1055,6 +1061,8 @@ class SaleInvoice {
       isPaid: (map['is_paid'] == 1 || map['is_paid'] == true || map['isPaid'] == true),
       isDeleted: (map['is_deleted'] == 1 || map['is_deleted'] == true || map['isDeleted'] == true),
       orderType: int.tryParse((map['order_type'] ?? map['orderType'] ?? 0).toString()) ?? 0,
+      terminalId: (map['terminal_id'] ?? map['terminalId'] ?? '').toString(),
+      updatedAt: (map['updated_at'] ?? map['updatedAt'] ?? '').toString(),
     );
   }
 }
@@ -1212,6 +1220,8 @@ class PurchaseEntry {
   String? paymentRemarks;
   DateTime? paymentDate;
   double paidAmount;
+  final String terminalId;
+  final String updatedAt;
 
   Map<String, dynamic> toMap() {
     return {
@@ -1237,6 +1247,8 @@ class PurchaseEntry {
       'financial_year': financialYear,
       'tax_type': taxType,
       'is_deleted': isDeleted ? 1 : 0,
+      'terminal_id': terminalId,
+      'updated_at': updatedAt,
     };
   }
 
@@ -1272,6 +1284,8 @@ class PurchaseEntry {
     this.paymentRemarks,
     this.paymentDate,
     this.paidAmount = 0.0,
+    this.terminalId = "",
+    this.updatedAt = "",
   });
 }
 
@@ -1366,6 +1380,8 @@ class SaleReturnInvoice {
   final int gstMode;
   final String financialYear;
   final bool isDeleted;
+  final String terminalId;
+  final String updatedAt;
 
   SaleReturnInvoice({
     required this.entryNo,
@@ -1383,6 +1399,8 @@ class SaleReturnInvoice {
     this.gstMode = 1,
     this.financialYear = "",
     this.isDeleted = false,
+    this.terminalId = "",
+    this.updatedAt = "",
   });
 
   factory SaleReturnInvoice.fromMap(Map<String, dynamic> map) {
@@ -1418,6 +1436,8 @@ class SaleReturnInvoice {
       gstMode: int.tryParse((map['gst_mode'] ?? map['gstMode'] ?? 1).toString()) ?? 1,
       financialYear: (map['financial_year'] ?? map['financialYear'] ?? '').toString(),
       isDeleted: (map['is_deleted'] == 1 || map['is_deleted'] == true || map['isDeleted'] == true),
+      terminalId: (map['terminal_id'] ?? map['terminalId'] ?? '').toString(),
+      updatedAt: (map['updated_at'] ?? map['updatedAt'] ?? '').toString(),
     );
   }
 }
@@ -1432,6 +1452,9 @@ class PurchaseReturnEntry {
   final List<PurchaseItem> items;
   final double grandTotal;
   final String financialYear;
+  final bool isDeleted;
+  final String terminalId;
+  final String updatedAt;
 
   PurchaseReturnEntry({
     required this.entryNo,
@@ -1443,6 +1466,9 @@ class PurchaseReturnEntry {
     required this.items,
     this.grandTotal = 0.0,
     this.financialYear = "",
+    this.isDeleted = false,
+    this.terminalId = "",
+    this.updatedAt = "",
   });
 }
 
@@ -1796,6 +1822,8 @@ class StockAdjustment {
   final double grandTotal;
   final String financialYear;
   final bool isDeleted;
+  final String terminalId;
+  final String updatedAt;
 
   StockAdjustment({
     required this.entryNo,
@@ -1806,6 +1834,8 @@ class StockAdjustment {
     this.grandTotal = 0.0,
     this.financialYear = "",
     this.isDeleted = false,
+    this.terminalId = "",
+    this.updatedAt = "",
   });
 }
 
@@ -1831,6 +1861,9 @@ class StockWriteOff {
   final String reason;
   final double lossValue;
   final String financialYear;
+  final bool isDeleted;
+  final String terminalId;
+  final String updatedAt;
 
   StockWriteOff({
     required this.id,
@@ -1840,6 +1873,9 @@ class StockWriteOff {
     required this.reason,
     required this.lossValue,
     this.financialYear = "",
+    this.isDeleted = false,
+    this.terminalId = "",
+    this.updatedAt = "",
   });
 }
 

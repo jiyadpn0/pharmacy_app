@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import '../database/db_helper.dart';
+import 'server_config_service.dart';
 
 /// CustomerLedgerService
 ///
@@ -8,6 +9,26 @@ import '../database/db_helper.dart';
 class CustomerLedgerService {
   CustomerLedgerService._();
   static final CustomerLedgerService instance = CustomerLedgerService._();
+
+  Future<String> _buildBranchAndDeleteFilter(
+    dynamic db,
+    String table,
+    List<dynamic> args,
+  ) async {
+    final cols = await DbHelper.getTableColumns(db, table);
+    final clauses = <String>[];
+    if (cols.contains('is_deleted')) {
+      clauses.add('IFNULL(is_deleted, 0) = 0');
+    }
+    if (cols.contains('branch_id')) {
+      final branch = ServerConfigService.instance.storeBranchId.trim().isEmpty
+          ? 'MAIN_STORE'
+          : ServerConfigService.instance.storeBranchId.trim();
+      clauses.add("(branch_id = ? OR branch_id IS NULL OR branch_id = '')");
+      args.add(branch);
+    }
+    return clauses.isEmpty ? '' : ' AND ${clauses.join(' AND ')}';
+  }
 
   /// Fetches the unified, chronological ledger statement for [patientName].
   ///
@@ -22,10 +43,12 @@ class CustomerLedgerService {
 
     // 1. Sales Invoices
     try {
+      final salesArgs = <dynamic>[patientName];
+      final salesExtra = await _buildBranchAndDeleteFilter(db, 'sales_invoices', salesArgs);
       final List<Map<String, dynamic>> sales = await db.query(
         'sales_invoices',
-        where: 'patient = ? COLLATE NOCASE AND (is_deleted = 0 OR is_deleted IS NULL)',
-        whereArgs: [patientName],
+        where: 'patient = ? COLLATE NOCASE$salesExtra',
+        whereArgs: salesArgs,
         orderBy: 'date ASC',
       );
 
@@ -44,7 +67,7 @@ class CustomerLedgerService {
           'type': 'SALE',
           'method': custAcc,
           'invoice': s['entry_no']?.toString() ?? '',
-          'remarks': 'Sale Invoice #$grand',
+          'remarks': 'Sale Invoice #${s['entry_no'] ?? ''}',
         });
 
         // Immediate receipt / settlement on bill
@@ -71,10 +94,12 @@ class CustomerLedgerService {
 
     // 2. Sales Returns
     try {
+      final retArgs = <dynamic>[patientName];
+      final retExtra = await _buildBranchAndDeleteFilter(db, 'sales_return_invoices', retArgs);
       final List<Map<String, dynamic>> returns = await db.query(
         'sales_return_invoices',
-        where: 'patient = ? COLLATE NOCASE AND (is_deleted = 0 OR is_deleted IS NULL)',
-        whereArgs: [patientName],
+        where: 'patient = ? COLLATE NOCASE$retExtra',
+        whereArgs: retArgs,
         orderBy: 'date ASC',
       );
 
@@ -97,10 +122,12 @@ class CustomerLedgerService {
 
     // 3. Manual Receipts / Patient Payments
     try {
+      final payArgs = <dynamic>[patientName];
+      final payExtra = await _buildBranchAndDeleteFilter(db, 'patient_payments', payArgs);
       final List<Map<String, dynamic>> payments = await db.query(
         'patient_payments',
-        where: 'patient_name = ? COLLATE NOCASE',
-        whereArgs: [patientName],
+        where: 'patient_name = ? COLLATE NOCASE$payExtra',
+        whereArgs: payArgs,
         orderBy: 'date ASC',
       );
 

@@ -7,9 +7,11 @@ import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../utils/theme_constants.dart';
 import '../utils/tax_calculator.dart';
 import '../widgets/draggable_modal.dart';
+import '../widgets/pin_unlock_dialog.dart';
 import '../utils/watchdog_mixin.dart';
 import '../services/update_checker_service.dart';
 import '../services/excel_worker_service.dart';
@@ -711,7 +713,23 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
     if (filePath == null) return;
 
     if (!isExport) {
-      if (!mounted) return;
+      if (!mounted || !context.mounted) return;
+      if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+        context,
+        opKey: 'settings_import_$title',
+      )) {
+        return;
+      }
+      if (!mounted || !context.mounted) return;
+      if (provider.securityToggles['require_pin_db_reset_imports'] == true) {
+        final isUnlocked = await PinUnlockDialog.show(
+          context,
+          provider,
+          title: "High-Security Lock",
+          message: "Enter Master PIN to import bulk spreadsheet data ($title).",
+        );
+        if (!isUnlocked || !mounted || !context.mounted) return;
+      }
 
       Map<String, dynamic>? analysis;
       try {
@@ -783,32 +801,52 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
         }
 
         final selectedPath = filePath;
+        final Set<String> importCategories = {
+          if (isSales) 'sales',
+          if (isPurchase) 'purchases',
+          if (isReturn && title.toLowerCase().contains("sales")) 'sales_returns',
+          if (isReturn && title.toLowerCase().contains("purchase")) 'purchase_returns',
+          if (isDamage) 'prescriptions_adjustments',
+          if (isInventory) 'batches',
+          if (isProductMaster) 'products',
+        };
         provider.addSyncTask(
           title: title,
           type: 'Import',
           cachedFilePath: selectedPath,
           taskRunner: (onProgress) async {
+            final Map<String, dynamic> importRes;
             if (isSales) {
-              return await provider.importSalesFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+              importRes = await provider.importSalesFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
             } else if (isPurchase) {
-              return await provider.importPurchaseFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+              importRes = await provider.importPurchaseFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
             } else if (isReturn) {
               if (title.toLowerCase().contains("sales")) {
-                return await provider.importSalesReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+                importRes = await provider.importSalesReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
               } else if (title.toLowerCase().contains("purchase")) {
-                return await provider.importPurchaseReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+                importRes = await provider.importPurchaseReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
               } else {
-                return await provider.importReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+                importRes = await provider.importReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
               }
             } else if (isDamage) {
-              return await provider.importDamageFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
+              importRes = await provider.importDamageFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
             } else if (isInventory) {
-              return await provider.importInventoryFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
+              importRes = await provider.importInventoryFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
             } else if (isProductMaster) {
-              return await provider.importProductMasterFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
+              importRes = await provider.importProductMasterFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
             } else {
-              return await action(provider, selectedPath, onProgress, financialYear);
+              final raw = await action(provider, selectedPath, onProgress, financialYear);
+              importRes = raw is Map<String, dynamic>
+                  ? raw
+                  : {'success': true, 'message': '$title completed.'};
             }
+            if (importRes['success'] == true) {
+              PharmacyConvergenceHelper.notifyBulkImportCompleted(
+                provider,
+                categories: importCategories.isEmpty ? {'products', 'batches'} : importCategories,
+              );
+            }
+            return importRes;
           },
         );
 
@@ -857,6 +895,22 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
     required PharmacyProvider provider,
     String? financialYear,
   }) async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(
+      context,
+      opKey: 'bulk_delete_$title',
+    )) {
+      return;
+    }
+    if (!mounted) return;
+
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: "Enter Master PIN to delete '$title' (${financialYear ?? 'All Years'}).",
+    );
+    if (!isUnlocked || !mounted) return;
+
     bool? confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -879,8 +933,13 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
       title: "Delete $title",
       type: 'Delete',
       taskRunner: (onProgress) async {
-        onProgress(0.5, "Deleting records...");
-        return await deleteAction(provider, financialYear);
+        onProgress(0.4, "Deleting records from Cloud & Local...");
+        return await PharmacyConvergenceHelper.deleteBulkCategoryOnlineFirst(
+          provider,
+          title: title,
+          deleteAction: deleteAction,
+          financialYear: financialYear,
+        );
       },
     );
 
@@ -2204,6 +2263,23 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
   }
 
   Future<void> _confirmAndExecuteFullWipe(BuildContext context, PharmacyProvider provider, {bool cloudWipe = false}) async {
+    if (cloudWipe) {
+      if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'full_system_wipe')) {
+        return;
+      }
+      if (!context.mounted) return;
+    }
+
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Master Password Required",
+      message: cloudWipe
+          ? "Enter Master PIN to wipe BOTH Cloud and Local database tables."
+          : "Enter Master PIN to reset selected Local PC database tables.",
+    );
+    if (!isUnlocked || !context.mounted) return;
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -2332,6 +2408,9 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
 
       if (context.mounted) {
         final bool isSuccess = result['success'] == true;
+        if (isSuccess) {
+          PharmacyConvergenceHelper.invalidateCachesAfterRestore(provider);
+        }
         final int cloudSuccess = result['cloudSuccessCount'] as int? ?? 0;
         final int cloudTotal = result['cloudTotalCount'] as int? ?? (cloudWipe ? 13 : 0);
         final bool localSuccess = result['localSuccess'] == true;

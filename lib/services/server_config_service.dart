@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show Platform, HttpDate;
 import 'dart:math';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'supabase_sync_service.dart';
@@ -44,8 +45,8 @@ class ServerConfigService extends ChangeNotifier {
   static const String _keyTerminalConfigured = 'terminal_id_configured';
   static const String _keyComputerName = 'computer_registered_name';
 
-  static const String _defaultSupabaseUrl = 'https://awnfbjvvvtdzcluekwjl.supabase.co';
-  static const String _defaultSupabaseAnonKey = 'sb_publishable_VVg6DhhXbaRjytujA0dkEw_BBg7BYWS';
+  static const String _defaultSupabaseUrl = 'https://megmcfgqaosmqzvlirbt.supabase.co';
+  static const String _defaultSupabaseAnonKey = 'sb_publishable_wKR8f4Vlcd5R3o4QCCuA1w_ZsXlVLsS';
 
   bool _isServerModeEnabled = true;
   bool _isLanSyncEnabled = true;
@@ -87,25 +88,90 @@ class ServerConfigService extends ChangeNotifier {
   bool get isTerminalConfigured => _isTerminalConfigured;
   bool get isWiping => _isWiping;
 
+  Duration _serverTimeOffset = Duration.zero;
+  bool _hasServerTimeSync = false;
+  bool get hasServerTimeSync => _hasServerTimeSync;
+  Duration get serverTimeOffset => _serverTimeOffset;
+  DateTime get serverNowUtc => DateTime.now().toUtc().add(_serverTimeOffset);
+  DateTime get serverIstNow => serverNowUtc.add(const Duration(hours: 5, minutes: 30));
+
+  bool get isOfflineModeSelected =>
+      _syncMode == AppSyncMode.offline ||
+      _syncMode == AppSyncMode.lanOnly ||
+      !_isServerModeEnabled;
+
+  void _updateServerTimeFromIso(String? isoStr) {
+    if (isoStr == null || isoStr.trim().isEmpty) return;
+    final parsed = DateTime.tryParse(isoStr.trim());
+    if (parsed != null) {
+      _serverTimeOffset = parsed.toUtc().difference(DateTime.now().toUtc());
+      _hasServerTimeSync = true;
+    }
+  }
+
+  void _updateServerTimeFromHttpHeader(Map<String, String> headers) {
+    try {
+      final dateHdr = headers['date'] ?? headers['Date'];
+      if (dateHdr != null && dateHdr.isNotEmpty) {
+        final serverUtc = HttpDate.parse(dateHdr).toUtc();
+        _serverTimeOffset = serverUtc.difference(DateTime.now().toUtc());
+        _hasServerTimeSync = true;
+      }
+    } catch (_) {}
+  }
+
+  Future<bool> syncServerTime({Duration timeout = const Duration(seconds: 6)}) async {
+    final cleanUrl = cleanServerUrl(_supabaseUrl);
+    final cleanKey = _supabaseAnonKey.trim();
+    if (cleanUrl.isEmpty || cleanKey.isEmpty || isOfflineModeSelected) return false;
+    try {
+      final sw = Stopwatch()..start();
+      final uri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_get_server_time');
+      final res = await http.post(uri, headers: restHeaders, body: '{}').timeout(timeout);
+      sw.stop();
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is String) {
+          _updateServerTimeFromIso(decoded);
+        } else if (decoded is Map && decoded['server_time'] != null) {
+          _updateServerTimeFromIso(decoded['server_time'].toString());
+        } else {
+          _updateServerTimeFromHttpHeader(res.headers);
+        }
+        _lastPingMs = sw.elapsedMilliseconds;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   Future<void> setTerminalId(String id) async {
-    _terminalId = id.trim().toUpperCase();
+    final normalized = id.trim().toUpperCase();
+    if (normalized.isEmpty) return;
+    _terminalId = normalized;
     _isTerminalConfigured = true;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_keyTerminalId, _terminalId);
       await prefs.setBool(_keyTerminalConfigured, true);
 
-      // Keep Supabase registered_terminals updated with the user's manual terminal assignment
-      if (_supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty) {
+      if (_supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty && !isOfflineModeSelected) {
         final cleanUrl = cleanServerUrl(_supabaseUrl);
-        final regUri = Uri.parse('$cleanUrl/rest/v1/registered_terminals?machine_id=eq.$machineUuid');
-        unawaited(http.patch(
-          regUri,
+        final rpcUri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_heartbeat_and_check_terminal');
+        String hostName = _computerName;
+        if (hostName.isEmpty && !kIsWeb) {
+          try {
+            hostName = Platform.localHostname;
+          } catch (_) {}
+        }
+        unawaited(http.post(
+          rpcUri,
           headers: restHeaders,
           body: jsonEncode({
-            'terminal_id': _terminalId,
-            'branch_id': _storeBranchId,
-            'last_seen_at': DateTime.now().toUtc().toIso8601String(),
+            'p_machine_id': machineUuid,
+            'p_terminal_id': _terminalId,
+            'p_branch_id': _storeBranchId,
+            'p_computer_name': hostName,
           }),
         ).timeout(const Duration(seconds: 4)).catchError((_) => http.Response('', 500)));
       }
@@ -160,27 +226,17 @@ class ServerConfigService extends ChangeNotifier {
     }
   }
 
-  /// Dynamic terminal sequence prefix:
-  /// Single terminal (POS-01) produces clean numeric entries (1, 2, 3...).
-  /// Multi-terminal setups (POS-02, POS-03, etc.) automatically prefix entries (T2-, T3-) to guarantee zero collision.
-  String get terminalPrefix {
-    final term = _terminalId.trim().toUpperCase();
-    if (term.isEmpty || term == 'POS-01' || term == 'POS-1' || term == 'SERVER' || term == 'COUNTER-01') {
-      return '';
-    }
-    final digits = term.replaceAll(RegExp(r'\D'), '');
-    final num = int.tryParse(digits);
-    if (num != null && num > 1) {
-      return 'T$num-';
-    }
-    return '$term-';
-  }
+  /// Pure Global Integer Sequence Guarantee:
+  /// Entry numbers NEVER include PC/terminal prefixes (1, 2, 3...).
+  /// The PC/Terminal ID (POS-01, POS-02, POS-03...) is stored in its own dedicated `terminal_id` column.
+  String get terminalPrefix => '';
 
   String? _duplicateTerminalWarning;
   String? get duplicateTerminalWarning => _duplicateTerminalWarning;
 
-  /// Verifies that other active computers on Supabase do not share the exact same Terminal ID / Terminal Prefix.
-  /// Reports a setup issue if duplicate terminal configuration is detected.
+  /// Verifies that other active computers on Supabase do not share the exact same Terminal ID.
+  /// If a duplicate terminal ID is detected for another active machine_id, automatically assigns
+  /// the next unused POS-XX slot so every PC keeps a distinct `terminal_id`.
   Future<String?> verifyDistinctTerminalId({
     List<Map<String, dynamic>>? activeComputers,
     String? currentTerminalId,
@@ -198,8 +254,8 @@ class ServerConfigService extends ChangeNotifier {
         list = activeComputers;
       } else {
         final cleanUrl = cleanServerUrl(_supabaseUrl);
-        if (cleanUrl.isEmpty || _supabaseAnonKey.isEmpty) return null;
-        final uri = Uri.parse('$cleanUrl/rest/v1/active_computers?branch_id=eq.$_storeBranchId&select=machine_id,terminal_id,last_seen_at');
+        if (cleanUrl.isEmpty || _supabaseAnonKey.isEmpty || isOfflineModeSelected) return null;
+        final uri = Uri.parse('$cleanUrl/rest/v1/active_computers?branch_id=eq.$_storeBranchId&select=machine_id,terminal_id,last_seen_at,last_seen');
         final response = await http.get(uri, headers: restHeaders).timeout(const Duration(seconds: 5));
         if (response.statusCode == 200) {
           list = jsonDecode(response.body) as List;
@@ -208,49 +264,43 @@ class ServerConfigService extends ChangeNotifier {
         }
       }
 
-      final currentTerm = effectiveTerm;
-      final currentPref = terminalPrefix.toUpperCase();
-      final now = DateTime.now();
+      final nowUtc = serverNowUtc;
+      final Set<String> activeOtherTerminals = {};
+      bool conflictFound = false;
 
       for (var item in list) {
         final otherMachine = item['machine_id']?.toString().trim() ?? '';
-        // Skip this PC's own records and skip stale/legacy unmapped entries with missing machine_id
         if (otherMachine.isEmpty || otherMachine == _machineUuid) continue;
 
         final lastSeenStr = item['last_seen_at']?.toString() ?? item['last_seen']?.toString() ?? '';
-        final lastSeen = DateTime.tryParse(lastSeenStr);
-        if (lastSeen != null && now.difference(lastSeen).inMinutes > 10) continue;
+        final lastSeen = DateTime.tryParse(lastSeenStr)?.toUtc();
+        if (lastSeen != null && nowUtc.difference(lastSeen).inMinutes > 10) continue;
 
         final otherTerm = item['terminal_id']?.toString().trim().toUpperCase() ?? '';
         if (otherTerm.isEmpty) continue;
+        activeOtherTerminals.add(otherTerm);
 
-        // 1. Exact Duplicate Terminal ID Check (Auto-Resolve to POS-02 / POS-03)
-        if (otherTerm == currentTerm) {
-          final curNum = int.tryParse(currentTerm.replaceAll(RegExp(r'\D'), '')) ?? 1;
-          final nextTermNum = curNum + 1;
-          final newTermId = "POS-0$nextTermNum";
-          await setTerminalId(newTermId);
-          _duplicateTerminalWarning = "TERMINAL CONFLICT AUTO-RESOLVED: Another PC is using '$currentTerm'. Automatically assigned '$newTermId' to this PC.";
-          notifyListeners();
-          return _duplicateTerminalWarning;
-        }
-
-        // 2. Overlapping Sequence Prefix Check
-        final cleanOther = otherTerm.replaceAll(RegExp(r'[^0-9]'), '');
-        final numOther = int.tryParse(cleanOther);
-        final otherPref = numOther != null ? 'T$numOther-' : (cleanOther.isNotEmpty ? 'T$cleanOther-' : '$otherTerm-');
-
-        if (otherPref == currentPref) {
-          _duplicateTerminalWarning = "SETUP ISSUE DETECTED: Both PCs share terminal sequence prefix '$currentPref' (This PC: '$currentTerm', Other PC: '$otherTerm'). Please assign distinct Terminal IDs (e.g. POS-01 and POS-02) in Server Settings.";
-          notifyListeners();
-          return _duplicateTerminalWarning;
+        if (otherTerm == effectiveTerm) {
+          conflictFound = true;
         }
       }
 
-      if (!_isTerminalConfigured && effectiveTerm == 'POS-01') {
-        _duplicateTerminalWarning = "NOTICE: Terminal ID is using default 'POS-01'. If multiple PCs are running, ensure other computers use distinct IDs (e.g., POS-02).";
-        notifyListeners();
-        return _duplicateTerminalWarning;
+      if (conflictFound) {
+        String newTermId = effectiveTerm;
+        for (int n = 1; n <= 99; n++) {
+          final candidate = 'POS-${n.toString().padLeft(2, '0')}';
+          if (!activeOtherTerminals.contains(candidate)) {
+            newTermId = candidate;
+            break;
+          }
+        }
+        if (newTermId != effectiveTerm) {
+          await setTerminalId(newTermId);
+          _duplicateTerminalWarning = "TERMINAL CONFLICT AUTO-RESOLVED: Another PC is using '$effectiveTerm'. Automatically assigned '$newTermId' to this PC.";
+          AppLogger.instance.supabase(_duplicateTerminalWarning!);
+          notifyListeners();
+          return _duplicateTerminalWarning;
+        }
       }
 
       _duplicateTerminalWarning = null;
@@ -261,13 +311,12 @@ class ServerConfigService extends ChangeNotifier {
     return _duplicateTerminalWarning;
   }
 
-  /// Automatically requests, leases, or synchronizes this PC's Terminal ID and Computer Name
-  /// with Supabase `registered_terminals`. If the server administrator edited this PC's
-  /// assigned terminal ID or name on the server, this pulls and applies the update locally.
+  /// Registers this PC's `machine_id` with Supabase `fn_heartbeat_and_check_terminal`
+  /// and resolves any `terminal_id` collision across concurrent PCs automatically.
   Future<void> autoLeaseTerminalFromServer() async {
     final cleanUrl = cleanServerUrl(_supabaseUrl);
     final cleanKey = _supabaseAnonKey.trim();
-    if (cleanUrl.isEmpty || cleanKey.isEmpty) return;
+    if (cleanUrl.isEmpty || cleanKey.isEmpty || isOfflineModeSelected) return;
 
     final mId = machineUuid;
     String hostName = '';
@@ -281,33 +330,34 @@ class ServerConfigService extends ChangeNotifier {
       hostName = 'PC-$safeEnd';
     }
 
-    final uri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_auto_lease_terminal');
+    final uri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_heartbeat_and_check_terminal');
     try {
       final response = await http.post(
         uri,
         headers: restHeaders,
         body: jsonEncode({
           'p_machine_id': mId,
-          'p_computer_name': hostName,
+          'p_terminal_id': _terminalId,
           'p_branch_id': _storeBranchId,
+          'p_computer_name': hostName,
         }),
       ).timeout(const Duration(seconds: 6));
 
       if (response.statusCode >= 200 && response.statusCode < 300) {
         final data = jsonDecode(response.body);
         if (data is Map && data['success'] == true) {
-          final serverTerm = data['terminal_id']?.toString().trim().toUpperCase() ?? '';
-          final serverName = data['computer_name']?.toString().trim() ?? '';
+          final assignedTerm = data['terminal_id']?.toString().trim().toUpperCase() ?? '';
+          final conflictDetected = data['conflict_detected'] == true;
 
           bool hasChanges = false;
-          // Only auto-assign terminal from server if this PC has not been explicitly configured by user
-          if (!_isTerminalConfigured && serverTerm.isNotEmpty && serverTerm != _terminalId) {
-            _terminalId = serverTerm;
+          if (assignedTerm.isNotEmpty && assignedTerm != _terminalId && (conflictDetected || !_isTerminalConfigured)) {
+            _terminalId = assignedTerm;
             _isTerminalConfigured = true;
             hasChanges = true;
+            _duplicateTerminalWarning = data['message']?.toString();
           }
-          if (serverName.isNotEmpty && serverName != _computerName) {
-            _computerName = serverName;
+          if (hostName.isNotEmpty && hostName != _computerName) {
+            _computerName = hostName;
             hasChanges = true;
           }
 
@@ -316,13 +366,16 @@ class ServerConfigService extends ChangeNotifier {
             await prefs.setString(_keyTerminalId, _terminalId);
             await prefs.setString(_keyComputerName, _computerName);
             await prefs.setBool(_keyTerminalConfigured, true);
-            AppLogger.instance.supabase("AUTO-LEASED TERMINAL FROM SERVER: $_terminalId (${_computerName.isNotEmpty ? _computerName : hostName})");
+            AppLogger.instance.supabase("TERMINAL SYNCED WITH SERVER: $_terminalId (${_computerName.isNotEmpty ? _computerName : hostName})");
             notifyListeners();
           }
         }
+      } else {
+        await verifyDistinctTerminalId();
       }
     } catch (e) {
       debugPrint('autoLeaseTerminalFromServer notice: $e');
+      unawaited(verifyDistinctTerminalId());
     }
   }
 
@@ -331,6 +384,20 @@ class ServerConfigService extends ChangeNotifier {
   ServerConnectionStatus get status => _status;
   String get lastErrorMessage => _lastErrorMessage;
   bool get isConnected => _status == ServerConnectionStatus.connected;
+
+  /// Marks the server connection active after any successful live HTTP/REST request.
+  void markServerActive({int? pingMs}) {
+    if (pingMs != null && pingMs > 0) _lastPingMs = pingMs;
+    _lastSuccessfulProbeTime = DateTime.now();
+    if (_status != ServerConnectionStatus.connected) {
+      _status = ServerConnectionStatus.connected;
+      _lastErrorMessage = '';
+      notifyListeners();
+      SupabaseRealtimeService.instance.resumeSubscriptions();
+      SupabaseSyncService.instance.initRealtimeListeners();
+      unawaited(SupabaseRealtimeService.instance.ensureRealtimeListenersActive());
+    }
+  }
 
   http.Client? _persistentClient;
 
@@ -389,6 +456,10 @@ class ServerConfigService extends ChangeNotifier {
     while (clean.endsWith('/') || clean.endsWith(r'\') || clean.endsWith('.')) {
       clean = clean.substring(0, clean.length - 1).trim();
     }
+    // Auto prepend https:// if missing
+    if (clean.isNotEmpty && !clean.startsWith('http://') && !clean.startsWith('https://')) {
+      clean = 'https://$clean';
+    }
     return clean;
   }
 
@@ -404,7 +475,10 @@ class ServerConfigService extends ChangeNotifier {
         await prefs.setString(_keySupabaseUrl, _supabaseUrl);
         await prefs.setString(_keySupabaseAnonKey, _supabaseAnonKey);
       }
-      if (_supabaseAnonKey.isEmpty) _supabaseAnonKey = _defaultSupabaseAnonKey;
+      if (_supabaseAnonKey.isEmpty || _supabaseAnonKey.length < 20) {
+        _supabaseAnonKey = _defaultSupabaseAnonKey;
+        await prefs.setString(_keySupabaseAnonKey, _supabaseAnonKey);
+      }
       _storeBranchId = prefs.getString(_keyStoreBranchId) ?? 'MAIN_STORE';
       _machineUuid = prefs.getString(_keyMachineUuid) ?? '';
       if (_machineUuid.isEmpty) {
@@ -535,6 +609,128 @@ class ServerConfigService extends ChangeNotifier {
   Future<bool>? _inFlightCheck;
   DateTime? _lastSuccessfulProbeTime;
 
+  /// Strict live reachability verification (never trusts a stale cached status).
+  /// Used before ANY Save / Edit / Delete / Import / Merge mutation to enforce Offline Read-Only Mode.
+  Future<bool> checkLiveReachability({Duration timeout = const Duration(seconds: 12)}) async {
+    if (_isWiping) return false;
+    if (isOfflineModeSelected) {
+      if (_status != ServerConnectionStatus.disconnected) {
+        _status = ServerConnectionStatus.disconnected;
+        _lastErrorMessage = "You're in offline mode.";
+        notifyListeners();
+      }
+      return false;
+    }
+
+    final cleanUrl = cleanServerUrl(_supabaseUrl);
+    final cleanKey = _supabaseAnonKey.trim();
+    if (cleanUrl.isEmpty || cleanKey.isEmpty) {
+      _status = ServerConnectionStatus.disconnected;
+      _lastErrorMessage = 'Server URL or API key is missing.';
+      notifyListeners();
+      return false;
+    }
+
+    final wasConnected = _status == ServerConnectionStatus.connected;
+
+    // 1. Live RPC ping + Server Time Sync
+    try {
+      final sw = Stopwatch()..start();
+      final rpcUri = Uri.parse('$cleanUrl/rest/v1/rpc/fn_get_server_time');
+      final res = await http.post(rpcUri, headers: restHeaders, body: '{}').timeout(timeout);
+      sw.stop();
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is String) {
+          _updateServerTimeFromIso(decoded);
+        } else if (decoded is Map && decoded['server_time'] != null) {
+          _updateServerTimeFromIso(decoded['server_time'].toString());
+        } else {
+          _updateServerTimeFromHttpHeader(res.headers);
+        }
+        _lastPingMs = sw.elapsedMilliseconds;
+        _lastSuccessfulProbeTime = DateTime.now();
+        if (!wasConnected || _lastErrorMessage.isNotEmpty) {
+          _status = ServerConnectionStatus.connected;
+          _lastErrorMessage = '';
+          notifyListeners();
+          SupabaseRealtimeService.instance.resumeSubscriptions();
+          SupabaseSyncService.instance.initRealtimeListeners();
+          unawaited(SupabaseRealtimeService.instance.ensureRealtimeListenersActive());
+        }
+        return true;
+      }
+
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        _status = ServerConnectionStatus.error;
+        _lastErrorMessage = 'HTTP ${res.statusCode} Unauthorized: Invalid Supabase API key.';
+        notifyListeners();
+        return false;
+      }
+    } catch (e) {
+      final eStr = e.toString().toLowerCase();
+      if (e is TimeoutException || eStr.contains('timeout') || eStr.contains('socketexception') || eStr.contains('failed host lookup') || eStr.contains('network is unreachable') || eStr.contains('11001')) {
+        _status = ServerConnectionStatus.error;
+        _lastErrorMessage = "You're in offline: Server unreachable.";
+        notifyListeners();
+        return false;
+      }
+    }
+
+    // 2. Fallback REST probe (e.g. if fn_get_server_time isn't deployed yet)
+    final isAlive = await testConnection(cleanUrl, cleanKey, timeout: timeout);
+    if (isAlive) {
+      _lastSuccessfulProbeTime = DateTime.now();
+      if (!wasConnected) {
+        SupabaseRealtimeService.instance.resumeSubscriptions();
+        SupabaseSyncService.instance.initRealtimeListeners();
+        unawaited(SupabaseRealtimeService.instance.ensureRealtimeListenersActive());
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  /// Verifies live Supabase reachability and shows an explicit "You're in offline" popup if offline.
+  /// Returns true ONLY when the server responded live; false blocks the mutation.
+  Future<bool> verifyLiveConnectionOrWarn(
+    BuildContext? context, {
+    Duration timeout = const Duration(seconds: 12),
+    String actionLabel = 'Save / Edit / Delete',
+  }) async {
+    final ok = await checkLiveReachability(timeout: timeout);
+    if (ok) return true;
+
+    if (context != null && context.mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.cloud_off_rounded, color: Colors.red),
+              SizedBox(width: 8),
+              Text("You're in offline"),
+            ],
+          ),
+          content: Text(
+            "You're in offline.\n\n"
+            "Live Supabase server connection is required for $actionLabel. "
+            "No changes were saved. Please reconnect to the live server and try again.",
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+    }
+    return false;
+  }
+
   /// Fast manual / on-demand probe that checks connection immediately without waiting for watchdog
   Future<bool> checkConnectionNow({Duration timeout = const Duration(seconds: 3)}) async {
     if (_isWiping) return false;
@@ -591,18 +787,14 @@ class ServerConfigService extends ChangeNotifier {
     if (!isPureCloud && !_isServerModeEnabled) return;
     if (_supabaseUrl.isEmpty || _supabaseAnonKey.isEmpty) return;
 
-    // Ultra-fast recovery watchdog:
-    // When offline/disconnected, check every 1.5 seconds with a tight 2s timeout so the moment internet
-    // is back, the app recovers in ~1.5s instead of waiting 6-10s!
-    // Once connected, relax to 6 seconds to avoid unnecessary network overhead.
     final Duration interval = (_status == ServerConnectionStatus.connected)
         ? const Duration(seconds: 25)
-        : const Duration(seconds: 3);
+        : const Duration(seconds: 4);
 
     _reconnectWatchdogTimer = Timer(interval, () async {
       final probeTimeout = (_status == ServerConnectionStatus.connected)
-          ? const Duration(seconds: 3)
-          : const Duration(milliseconds: 2000);
+          ? const Duration(seconds: 4)
+          : const Duration(seconds: 6);
       await checkConnectionNow(timeout: probeTimeout);
     });
   }
@@ -616,7 +808,7 @@ class ServerConfigService extends ChangeNotifier {
         if (_isWiping || !_isServerModeEnabled) return;
         if (_supabaseUrl.isNotEmpty && _supabaseAnonKey.isNotEmpty) {
           if (_status != ServerConnectionStatus.connected) {
-            await checkConnectionNow(timeout: const Duration(seconds: 2));
+            await checkConnectionNow(timeout: const Duration(seconds: 5));
           }
         }
       });
@@ -725,15 +917,20 @@ class ServerConfigService extends ChangeNotifier {
   }
 
   /// Tests connection latency and health for a given Supabase URL and Key.
+  /// Tests connection latency and health for a given Supabase URL and Key.
   Future<bool> testConnection(
     String url,
     String anonKey, {
-    Duration timeout = const Duration(seconds: 4),
+    Duration timeout = const Duration(seconds: 6),
   }) async {
     if (_isWiping) return true;
     _lastErrorMessage = '';
     final cleanUrl = cleanServerUrl(url);
-    final cleanKey = anonKey.trim();
+    var cleanKey = anonKey.trim();
+    if ((cleanKey.startsWith('"') && cleanKey.endsWith('"')) ||
+        (cleanKey.startsWith("'") && cleanKey.endsWith("'"))) {
+      cleanKey = cleanKey.substring(1, cleanKey.length - 1).trim();
+    }
 
     if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
       const newMsg = 'Invalid URL format (must start with https://)';
@@ -755,18 +952,75 @@ class ServerConfigService extends ChangeNotifier {
       return false;
     }
 
+    final headers = {
+      'apikey': cleanKey,
+      'Authorization': 'Bearer $cleanKey',
+    };
+
+    // 1. Primary Health Check: Test the database REST endpoint directly
+    // This directly confirms database connectivity, API key validity, PostgREST operation,
+    // and works reliably with BOTH legacy JWT anon keys and new sb_publishable keys.
     try {
       final sw = Stopwatch()..start();
-      // Ping Supabase Gateway auth settings endpoint to verify URL reachability and API key validity
-      // without depending on business table RLS permissions
-      var uri = Uri.parse('$cleanUrl/auth/v1/settings');
-      var res = await http.get(uri, headers: {
-        'apikey': cleanKey,
-        'Authorization': 'Bearer $cleanKey',
-      }).timeout(timeout);
+      final tableUri = Uri.parse('$cleanUrl/rest/v1/product_master?select=id&limit=1');
+      final res = await http.get(tableUri, headers: headers).timeout(timeout);
       sw.stop();
 
-      debugPrint('Supabase connection check status code: ${res.statusCode} (${sw.elapsedMilliseconds}ms)');
+      debugPrint('Supabase REST connection check status code: ${res.statusCode} (${sw.elapsedMilliseconds}ms)');
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        _lastPingMs = sw.elapsedMilliseconds;
+        _updateServerTimeFromHttpHeader(res.headers);
+        if (_status != ServerConnectionStatus.connected || _lastErrorMessage.isNotEmpty) {
+          _status = ServerConnectionStatus.connected;
+          _lastErrorMessage = '';
+          notifyListeners();
+        }
+        return true;
+      }
+
+      // If REST returns 401 or 403, key is invalid or RLS blocked
+      if (res.statusCode == 401 || res.statusCode == 403) {
+        String newError = 'HTTP ${res.statusCode} Unauthorized: Invalid API Key. Please verify your Supabase anon key.';
+        if (res.body.contains('permission denied') || res.body.contains('42501')) {
+          newError = 'Database Permission Error (42501): The "anon" role lacks permissions on Supabase.';
+        }
+        if (_status != ServerConnectionStatus.error || _lastErrorMessage != newError) {
+          _status = ServerConnectionStatus.error;
+          _lastErrorMessage = newError;
+          notifyListeners();
+        }
+        return false;
+      }
+    } catch (e) {
+      debugPrint('Primary REST probe notice: $e');
+      // If primary probe timed out or threw, try secondary fallbacks below
+    }
+
+    // 2. Secondary fallback: Test sales_invoices endpoint
+    try {
+      final sw = Stopwatch()..start();
+      final tableUri = Uri.parse('$cleanUrl/rest/v1/sales_invoices?select=entry_no&limit=1');
+      final res = await http.get(tableUri, headers: headers).timeout(timeout);
+      sw.stop();
+
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        _lastPingMs = sw.elapsedMilliseconds;
+        if (_status != ServerConnectionStatus.connected || _lastErrorMessage.isNotEmpty) {
+          _status = ServerConnectionStatus.connected;
+          _lastErrorMessage = '';
+          notifyListeners();
+        }
+        return true;
+      }
+    } catch (_) {}
+
+    // 3. Tertiary fallback: /auth/v1/settings
+    try {
+      final sw = Stopwatch()..start();
+      final uri = Uri.parse('$cleanUrl/auth/v1/settings');
+      final res = await http.get(uri, headers: headers).timeout(timeout);
+      sw.stop();
 
       if (res.statusCode >= 200 && res.statusCode < 300) {
         _lastPingMs = sw.elapsedMilliseconds;
@@ -778,36 +1032,9 @@ class ServerConfigService extends ChangeNotifier {
         return true;
       }
 
-      // Fallback check to table REST endpoint if GoTrue auth service is disabled or self-hosted
-      if (res.statusCode == 404) {
-        final fbSw = Stopwatch()..start();
-        final tableUri = Uri.parse('$cleanUrl/rest/v1/sales_invoices?select=entry_no&limit=1');
-        final tableRes = await http.get(tableUri, headers: {
-          'apikey': cleanKey,
-          'Authorization': 'Bearer $cleanKey',
-        }).timeout(timeout);
-        fbSw.stop();
-
-        if (tableRes.statusCode >= 200 && tableRes.statusCode < 300) {
-          _lastPingMs = fbSw.elapsedMilliseconds;
-          if (_status != ServerConnectionStatus.connected || _lastErrorMessage.isNotEmpty) {
-            _status = ServerConnectionStatus.connected;
-            _lastErrorMessage = '';
-            notifyListeners();
-          }
-          return true;
-        }
-      }
-
       String newError = 'HTTP ${res.statusCode}: Connection failed.';
       if (res.statusCode == 401 || res.statusCode == 403) {
-        if (res.body.contains('permission denied') || res.body.contains('42501')) {
-          newError = 'Database Permission Error (42501): The "anon" role lacks permissions on Supabase.';
-        } else if (res.body.contains('relation') && res.body.contains('does not exist')) {
-          newError = 'Database Tables Missing: Schema not created on Supabase.';
-        } else {
-          newError = 'HTTP ${res.statusCode} Unauthorized: Invalid API Key. Please verify your Supabase anon key.';
-        }
+        newError = 'HTTP ${res.statusCode} Unauthorized: Invalid API Key. Please verify your Supabase anon key.';
       } else if (res.statusCode == 404) {
         newError = 'HTTP 404: Incorrect Supabase URL or project path.';
       } else if (res.statusCode >= 500) {

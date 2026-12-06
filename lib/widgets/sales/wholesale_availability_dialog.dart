@@ -52,18 +52,23 @@ class _WholesaleAvailabilityDialogState extends State<WholesaleAvailabilityDialo
 
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _scrollCtrl = ScrollController();
+  final FocusNode _dialogFocusNode = FocusNode();
 
   @override
   void initState() {
     super.initState();
     _loadAvailability();
     _searchCtrl.addListener(_applyFilter);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _dialogFocusNode.requestFocus();
+    });
   }
 
   @override
   void dispose() {
     _searchCtrl.dispose();
     _scrollCtrl.dispose();
+    _dialogFocusNode.dispose();
     super.dispose();
   }
 
@@ -148,7 +153,7 @@ class _WholesaleAvailabilityDialogState extends State<WholesaleAvailabilityDialo
     final int yellowCount = _allResults.where((r) => r.status == WholesalerMatchStatus.directoryMatch).length;
 
     return KeyboardListener(
-      focusNode: FocusNode()..requestFocus(),
+      focusNode: _dialogFocusNode,
       onKeyEvent: _handleKeyDown,
       child: Dialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),

@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:sqflite/sqflite.dart';
 import '../database/db_helper.dart';
+import '../utils/app_logger.dart';
+import 'stock_outbox_service.dart';
 
 /// Comprehensive snapshot of SQLite database size, memory, and structural integrity.
 class DatabaseHealthReport {
@@ -74,6 +76,7 @@ class MaintenanceResult {
   final int checkpointedFrames;
   final int remainingFrames;
   final Duration duration;
+  final int prunedRecordsCount;
 
   const MaintenanceResult({
     required this.success,
@@ -87,6 +90,7 @@ class MaintenanceResult {
     required this.checkpointedFrames,
     required this.remainingFrames,
     required this.duration,
+    this.prunedRecordsCount = 0,
   });
 
   double get walFreedMb =>
@@ -96,6 +100,7 @@ class MaintenanceResult {
         'success': success,
         'message': message,
         'wal_freed_mb': walFreedMb,
+        'pruned_records_count': prunedRecordsCount,
         'initial_wal_size_bytes': initialWalSizeBytes,
         'final_wal_size_bytes': finalWalSizeBytes,
         'initial_db_size_bytes': initialDbSizeBytes,
@@ -342,13 +347,111 @@ class DatabaseMaintenanceService extends ChangeNotifier {
     return report;
   }
 
+  /// Prunes processed sync events older than [olderThan] (default 7 days)
+  Future<int> pruneProcessedSyncEvents({
+    Database? db,
+    Duration olderThan = const Duration(days: 7),
+  }) async {
+    final targetDb = db ?? await DbHelper.instance.database;
+    if (!await _tableExists(targetDb, 'processed_sync_events')) return 0;
+    try {
+      final cutoff = DateTime.now().subtract(olderThan).toIso8601String();
+      return await targetDb.delete(
+        'processed_sync_events',
+        where: 'processed_at < ?',
+        whereArgs: [cutoff],
+      );
+    } catch (e) {
+      debugPrint("pruneProcessedSyncEvents note: $e");
+      return 0;
+    }
+  }
+
+  /// Prunes old system audit logs older than [olderThan] (default 30 days)
+  Future<int> pruneOldAuditLogs({
+    Database? db,
+    Duration olderThan = const Duration(days: 30),
+  }) async {
+    final targetDb = db ?? await DbHelper.instance.database;
+    if (!await _tableExists(targetDb, 'system_audit_logs')) return 0;
+    try {
+      final cutoff = DateTime.now().subtract(olderThan).toIso8601String();
+      return await targetDb.delete(
+        'system_audit_logs',
+        where: 'timestamp < ?',
+        whereArgs: [cutoff],
+      );
+    } catch (e) {
+      debugPrint("pruneOldAuditLogs note: $e");
+      return 0;
+    }
+  }
+
+  /// Prunes old sync conflict logs older than [olderThan] (default 30 days)
+  Future<int> pruneOldConflictLogs({
+    Database? db,
+    Duration olderThan = const Duration(days: 30),
+  }) async {
+    final targetDb = db ?? await DbHelper.instance.database;
+    if (!await _tableExists(targetDb, 'sync_conflict_logs')) return 0;
+    try {
+      final cutoff = DateTime.now().subtract(olderThan).toIso8601String();
+      return await targetDb.delete(
+        'sync_conflict_logs',
+        where: 'timestamp < ?',
+        whereArgs: [cutoff],
+      );
+    } catch (e) {
+      debugPrint("pruneOldConflictLogs note: $e");
+      return 0;
+    }
+  }
+
+  /// Consolidated housekeeping routine to prune old accepted outbox rows,
+  /// processed events, and logs without blocking active sales transactions.
+  Future<int> pruneOldHousekeepingData({
+    Database? targetDb,
+    Duration outboxAge = const Duration(days: 7),
+    Duration eventsAge = const Duration(days: 7),
+    Duration logsAge = const Duration(days: 30),
+  }) async {
+    int totalPruned = 0;
+    try {
+      final outboxPruned = await StockOutboxService.instance.pruneAcceptedEntries(olderThan: outboxAge);
+      totalPruned += outboxPruned;
+    } catch (e) {
+      debugPrint("Housekeeping outbox pruning note: $e");
+    }
+
+    try {
+      final db = targetDb ?? await DbHelper.instance.database;
+      final eventsPruned = await pruneProcessedSyncEvents(db: db, olderThan: eventsAge);
+      totalPruned += eventsPruned;
+      final auditPruned = await pruneOldAuditLogs(db: db, olderThan: logsAge);
+      totalPruned += auditPruned;
+      final conflictPruned = await pruneOldConflictLogs(db: db, olderThan: logsAge);
+      totalPruned += conflictPruned;
+    } catch (e) {
+      debugPrint("Housekeeping db pruning note: $e");
+    }
+
+    if (totalPruned > 0) {
+      AppLogger.instance.info(
+        "HOUSEKEEPING",
+        "🧹 Housekeeping pruned $totalPruned legacy sync/log records from SQLite database.",
+      );
+    }
+    return totalPruned;
+  }
+
   /// Performs WAL compaction (TRUNCATE), query planner optimization, and quick integrity audit.
-  /// If active readers hold locks on the WAL, falls back to non-blocking PASSIVE checkpoint
+  /// If active readers hold locks on the WAL or billing is active, falls back to non-blocking PASSIVE checkpoint
   /// without failing or interrupting running transactions.
   Future<MaintenanceResult> performMaintenance({
     Database? targetDb,
     bool truncateWal = true,
     bool runOptimize = true,
+    bool pruneHousekeeping = true,
   }) async {
     if (_isMaintenanceRunning) {
       return const MaintenanceResult(
@@ -363,6 +466,7 @@ class DatabaseMaintenanceService extends ChangeNotifier {
         checkpointedFrames: 0,
         remainingFrames: 0,
         duration: Duration.zero,
+        prunedRecordsCount: 0,
       );
     }
 
@@ -371,6 +475,24 @@ class DatabaseMaintenanceService extends ChangeNotifier {
 
     final stopwatch = Stopwatch()..start();
     final db = targetDb ?? await DbHelper.instance.database;
+
+    // Billing safety guard: If active billing is occurring at the POS terminal,
+    // downgrade TRUNCATE to PASSIVE so the cashier never encounters a locked database!
+    bool effectiveTruncate = truncateWal;
+    if (truncateWal && DbHelper.isBillingActive) {
+      debugPrint("DatabaseMaintenanceService: Billing transaction currently active. Downgrading TRUNCATE to non-blocking PASSIVE checkpoint to protect POS throughput.");
+      effectiveTruncate = false;
+    }
+
+    // Step 0: Housekeeping Pruning (accepted outbox records, processed sync events, logs)
+    int prunedCount = 0;
+    if (pruneHousekeeping) {
+      try {
+        prunedCount = await pruneOldHousekeepingData(targetDb: db);
+      } catch (e) {
+        debugPrint("Housekeeping pruning error in performMaintenance: $e");
+      }
+    }
 
     int initialDbSize = 0;
     int initialWalSize = 0;
@@ -394,7 +516,7 @@ class DatabaseMaintenanceService extends ChangeNotifier {
 
     // Step 1: WAL Checkpoint (TRUNCATE or PASSIVE)
     try {
-      final pragmaCmd = truncateWal ? 'PRAGMA wal_checkpoint(TRUNCATE);' : 'PRAGMA wal_checkpoint(PASSIVE);';
+      final pragmaCmd = effectiveTruncate ? 'PRAGMA wal_checkpoint(TRUNCATE);' : 'PRAGMA wal_checkpoint(PASSIVE);';
       final res = await db.rawQuery(pragmaCmd);
       if (res.isNotEmpty) {
         final row = res.first;
@@ -404,7 +526,7 @@ class DatabaseMaintenanceService extends ChangeNotifier {
         checkpointedFrames = chk;
         remainingFrames = (log >= chk) ? (log - chk) : 0;
 
-        if (busy && truncateWal) {
+        if (busy && effectiveTruncate) {
           debugPrint("TRUNCATE checkpoint reported busy readers. Executing PASSIVE checkpoint fallback.");
           await db.rawQuery('PRAGMA wal_checkpoint(PASSIVE);');
         }
@@ -458,6 +580,7 @@ class DatabaseMaintenanceService extends ChangeNotifier {
     final statusMsg = checkpointSuccess && quickCheckPassed
         ? "Database maintenance completed in ${stopwatch.elapsedMilliseconds}ms. "
             "${freedMb > 0.05 ? 'Compacted WAL: freed ${freedMb.toStringAsFixed(2)} MB. ' : ''}"
+            "${prunedCount > 0 ? 'Pruned $prunedCount obsolete records. ' : ''}"
             "Integrity verified (OK)."
         : "Database maintenance completed with warnings: $quickCheckResult";
 
@@ -473,6 +596,7 @@ class DatabaseMaintenanceService extends ChangeNotifier {
       checkpointedFrames: checkpointedFrames,
       remainingFrames: remainingFrames,
       duration: stopwatch.elapsed,
+      prunedRecordsCount: prunedCount,
     );
 
     _lastResult = result;
@@ -772,6 +896,13 @@ class DatabaseMaintenanceService extends ChangeNotifier {
           debugPrint("Auto-heal outbox error: $e");
         }
       }
+    }
+
+    // Prune obsolete housekeeping data prior to vacuum to maximize reclaimed disk space
+    try {
+      await pruneOldHousekeepingData(targetDb: db);
+    } catch (e) {
+      debugPrint("Auto-heal housekeeping pruning note: $e");
     }
 
     bool reindexDone = false;

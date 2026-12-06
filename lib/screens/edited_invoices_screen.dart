@@ -3,12 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import '../providers/pharmacy_provider.dart';
+import '../providers/pharmacy_report_queries.dart';
 import '../providers/app_provider.dart';
 import '../utils/theme_constants.dart';
 import '../utils/app_formatters.dart';
 import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/edit_history_dialog.dart';
 import '../widgets/app_date_picker.dart';
+import '../widgets/deleted_entry_style.dart';
 import '../utils/invoice_pdf_generator.dart';
 import '../utils/printer_service.dart';
 
@@ -123,10 +125,15 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
     
     return _editedData.where((item) {
       final entryNo = item['entry_no']?.toString().toLowerCase() ?? "";
+      final terminalId = item['terminal_id']?.toString().toLowerCase() ?? "";
       final party = (item['patient'] ?? item['supplier_name'] ?? "").toString().toLowerCase();
       final summary = (item['_edit_summary'] ?? "").toString().toLowerCase();
       final entryLabel = _getEntryLabel(item).toLowerCase();
-      return entryNo.contains(query) || party.contains(query) || summary.contains(query) || entryLabel.contains(query);
+      return entryNo.contains(query) ||
+          terminalId.contains(query) ||
+          party.contains(query) ||
+          summary.contains(query) ||
+          entryLabel.contains(query);
     }).toList();
   }
 
@@ -182,7 +189,7 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
               controller: _searchCtrl,
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
-                hintText: "Search Entry or Party...",
+                hintText: "Search Entry, PC or Party...",
                 prefixIcon: const Icon(Icons.search, size: 18),
                 isDense: true,
                 border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide(color: Colors.grey.shade300)),
@@ -337,7 +344,8 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
                   const _Hdr("SL", width: 40, textAlign: TextAlign.center),
                   const _Hdr("DATE", width: 80),
                   const _Hdr("TIME", width: 60),
-                  const _Hdr("ENTRY", width: 130),
+                  const _Hdr("ENTRY", width: 150),
+                  const _Hdr("PC", width: 75),
                   _Hdr(partyHeader, flex: 2),
                   const _Hdr("EDIT DETAILS", flex: 3),
                   const _Hdr("OLD TOTAL", width: 100, textAlign: TextAlign.right),
@@ -359,6 +367,12 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
                   final oldTotal = (item['previous_grand_total'] as num?)?.toDouble() ?? 0.0;
                   final newTotal = (item['grand_total'] as num?)?.toDouble() ?? 0.0;
                   final entryLabel = _getEntryLabel(item);
+                  final String entryNoDisp = formatSaleDisplayNo(item['entry_no']?.toString() ?? "");
+                  final String entryText = entryNoDisp.isNotEmpty ? "$entryLabel #$entryNoDisp" : entryLabel;
+                  final String terminalId = item['terminal_id']?.toString() ?? "";
+                  final bool isDeleted = item['is_deleted'] == 1 ||
+                      item['is_deleted'] == true ||
+                      item['is_deleted']?.toString() == '1';
                   final bool isSelected = (i == _selectedIndex);
 
                   return InkWell(
@@ -374,42 +388,82 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
                         _lastTapTime = now;
                       }
                     },
-                    child: Container(
-                      height: 45,
-                      decoration: BoxDecoration(
-                        color: isSelected ? const Color(0xFFBAE6FD) : (i % 2 == 0 ? Colors.white : Colors.grey.shade50),
-                        border: Border(bottom: BorderSide(color: isSelected ? Colors.blue.shade300 : Colors.grey.shade100)),
-                      ),
-                      child: Row(
-                        children: [
-                          _Cell("${i + 1}", width: 40, textAlign: TextAlign.center),
-                          _Cell(DateFormat('dd/MM/yy').format(dt), width: 80),
-                          _Cell(DateFormat('HH:mm').format(dt), width: 60),
-                          _Cell(entryLabel, width: 130, fontWeight: FontWeight.bold, color: Colors.blue.shade900),
-                          _Cell(party.toUpperCase(), flex: 2, fontWeight: FontWeight.bold),
-                          _Cell(editSummary, flex: 3, color: Colors.blueGrey.shade800, fontWeight: FontWeight.w600),
-                          _Cell(oldTotal.toStringAsFixed(2), width: 100, textAlign: TextAlign.right, color: Colors.red.shade700),
-                          _Cell(newTotal.toStringAsFixed(2), width: 100, textAlign: TextAlign.right, fontWeight: FontWeight.bold, color: AppColors.secondary),
-                          Container(
-                            width: 90,
-                            alignment: Alignment.center,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                IconButton(
-                                  icon: const Icon(Icons.edit_document, color: Colors.orange, size: 18),
-                                  tooltip: "Edit Invoice",
-                                  onPressed: () => _openInvoiceInEditor(item),
-                                ),
-                                IconButton(
-                                  icon: const Icon(Icons.print, color: Colors.blueGrey, size: 18),
-                                  tooltip: "Print Preview",
-                                  onPressed: () => _showPrintPreview(item),
-                                ),
-                              ],
+                    child: DeletedEntryStyle.strikethroughRow(
+                      isDeleted: isDeleted,
+                      child: Container(
+                        height: 45,
+                        decoration: BoxDecoration(
+                          color: isDeleted
+                              ? Colors.transparent
+                              : (isSelected ? const Color(0xFFBAE6FD) : (i % 2 == 0 ? Colors.white : Colors.grey.shade50)),
+                          border: Border(bottom: BorderSide(color: isSelected ? Colors.blue.shade300 : Colors.grey.shade100)),
+                        ),
+                        child: Row(
+                          children: [
+                            _Cell("${i + 1}", width: 40, textAlign: TextAlign.center, isDeleted: isDeleted),
+                            _Cell(DateFormat('dd/MM/yy').format(dt), width: 80, isDeleted: isDeleted),
+                            _Cell(DateFormat('HH:mm').format(dt), width: 60, isDeleted: isDeleted),
+                            Container(
+                              width: 150,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              alignment: Alignment.centerLeft,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: Tooltip(
+                                      message: entryText,
+                                      waitDuration: const Duration(milliseconds: 300),
+                                      child: Text(
+                                        entryText,
+                                        style: DeletedEntryStyle.textStyle(
+                                          isDeleted: isDeleted,
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.bold,
+                                          color: Colors.blue.shade900,
+                                        ),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  ),
+                                  if (isDeleted) ...[
+                                    const SizedBox(width: 4),
+                                    DeletedEntryStyle.deletedBadge(),
+                                  ],
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
+                            Container(
+                              width: 75,
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              alignment: Alignment.centerLeft,
+                              child: DeletedEntryStyle.terminalBadge(terminalId, isDeleted: isDeleted),
+                            ),
+                            _Cell(party.toUpperCase(), flex: 2, fontWeight: FontWeight.bold, isDeleted: isDeleted),
+                            _Cell(editSummary, flex: 3, color: Colors.blueGrey.shade800, fontWeight: FontWeight.w600, isDeleted: isDeleted),
+                            _Cell(oldTotal.toStringAsFixed(2), width: 100, textAlign: TextAlign.right, color: Colors.red.shade700, isDeleted: isDeleted),
+                            _Cell(newTotal.toStringAsFixed(2), width: 100, textAlign: TextAlign.right, fontWeight: FontWeight.bold, color: AppColors.secondary, isDeleted: isDeleted),
+                            Container(
+                              width: 90,
+                              alignment: Alignment.center,
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  IconButton(
+                                    icon: Icon(Icons.edit_document, color: isDeleted ? Colors.deepOrange : Colors.orange, size: 18),
+                                    tooltip: isDeleted ? "Edit & Restore (No PIN)" : "Edit Invoice",
+                                    onPressed: () => _openInvoiceInEditor(item),
+                                  ),
+                                  IconButton(
+                                    icon: Icon(Icons.print, color: isDeleted ? Colors.grey.shade400 : Colors.blueGrey, size: 18),
+                                    tooltip: isDeleted ? "Deleted entries cannot be printed" : "Print Preview",
+                                    onPressed: () => _showPrintPreview(item),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   );
@@ -424,6 +478,9 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
 
   void _openInvoiceInEditor(Map<String, dynamic> item) async {
     final entryNo = item['entry_no']?.toString() ?? "";
+    final bool isDeleted = item['is_deleted'] == 1 ||
+        item['is_deleted'] == true ||
+        item['is_deleted']?.toString() == '1';
     DateTime dt = DateTime.tryParse(item['date']?.toString() ?? "") ?? DateTime.now();
 
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
@@ -431,7 +488,8 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
 
     bool isLocked = provider.isEditLocked(dt);
 
-    if (isLocked) {
+    // Restoring / editing a soft-deleted entry does NOT require Master PIN
+    if (isLocked && !isDeleted) {
       bool isUnlocked = await PinUnlockDialog.show(
           context,
           provider,
@@ -456,17 +514,32 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
     } else if (entryLabel == 'DAMAGE' || _selectedType == 'Damage') {
       appProvider.openDamageEntry();
     } else if (entryLabel == 'ADJUSTMENT' || _selectedType == 'Adjustment') {
-      appProvider.openStockAdjustment();
+      appProvider.openStockAdjustmentBatch(entryNo: entryNo);
     }
 
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text("Editing $entryLabel #${formatSaleDisplayNo(entryNo)}"),
-      backgroundColor: Colors.orange,
+      content: Text(isDeleted
+          ? "Restoring/Editing $entryLabel #${formatSaleDisplayNo(entryNo)}"
+          : "Editing $entryLabel #${formatSaleDisplayNo(entryNo)}"),
+      backgroundColor: isDeleted ? Colors.deepOrange : Colors.orange,
       duration: const Duration(seconds: 2),
     ));
   }
 
   void _showPrintPreview(Map<String, dynamic> item) async {
+    final bool isDeleted = item['is_deleted'] == 1 ||
+        item['is_deleted'] == true ||
+        item['is_deleted']?.toString() == '1';
+    if (isDeleted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text("Deleted entries cannot be printed. Edit to restore first."),
+          backgroundColor: Colors.red,
+        ),
+      );
+      return;
+    }
+
     final entryNo = item['entry_no']?.toString() ?? "";
     final label = _getEntryLabel(item);
     final p = Provider.of<PharmacyProvider>(context, listen: false);
@@ -478,7 +551,13 @@ class _EditedInvoicesScreenState extends State<EditedInvoicesScreen> {
       if (!mounted) return;
       PrinterService.showProfessionalPreview(context: context, doc: doc, title: "Invoice $entryNo Preview");
     } else if (label == 'purchase entry' || _selectedType == 'Purchase') {
-      final purList = await p.fetchPurchasesInDateRange(_fromDate, _toDate, loadItems: true);
+      final purList = await PharmacyReportQueries.fetchPurchasesInDateRange(
+        p,
+        _fromDate,
+        _toDate,
+        loadItems: true,
+        includeDeleted: false,
+      );
       final entry = purList.cast<PurchaseEntry?>().firstWhere((e) => e?.entryNo == entryNo, orElse: () => null);
       if (entry == null || !mounted) return;
       final doc = await InvoicePdfGenerator.buildPurchasePdf(entry, p.companyProfile);
@@ -515,8 +594,8 @@ class _Hdr extends StatelessWidget {
 }
 
 class _Cell extends StatelessWidget {
-  final String text; final double? width; final int? flex; final TextAlign textAlign; final Color? color; final FontWeight fontWeight;
-  const _Cell(this.text, {this.width, this.flex, this.textAlign = TextAlign.left, this.color, this.fontWeight = FontWeight.normal});
+  final String text; final double? width; final int? flex; final TextAlign textAlign; final Color? color; final FontWeight fontWeight; final bool isDeleted;
+  const _Cell(this.text, {this.width, this.flex, this.textAlign = TextAlign.left, this.color, this.fontWeight = FontWeight.normal, this.isDeleted = false});
   @override Widget build(BuildContext context) {
     final c = AppColors.of(context);
     Widget child = Container(
@@ -524,7 +603,16 @@ class _Cell extends StatelessWidget {
       child: Tooltip(
         message: text,
         waitDuration: const Duration(milliseconds: 300),
-        child: Text(text, style: TextStyle(fontSize: 13, color: color ?? c.primaryText, fontWeight: fontWeight), overflow: TextOverflow.ellipsis),
+        child: Text(
+          text,
+          style: DeletedEntryStyle.textStyle(
+            isDeleted: isDeleted,
+            fontSize: 13,
+            color: color ?? c.primaryText,
+            fontWeight: fontWeight,
+          ),
+          overflow: TextOverflow.ellipsis,
+        ),
       ),
     );
     return flex != null ? Expanded(flex: flex!, child: child) : child;

@@ -8,9 +8,11 @@ import 'package:pdf/widgets.dart' as pw;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../providers/app_provider.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
+import '../../services/blocking_dependency_service.dart';
 import '../../services/expiry_alert_service.dart';
-import '../../services/stock_outbox_service.dart';
 import '../../services/server_config_service.dart';
+import '../../services/supabase_sync_service.dart';
 import '../../database/db_helper.dart';
 
 class SupplierExpiryReturnScreen extends StatefulWidget {
@@ -26,6 +28,7 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
   String _selectedSupplier = "ALL";
   List<String> _suppliers = ["ALL"];
   bool _isLoading = false;
+  bool _isSaving = false;
 
   @override
   void initState() {
@@ -44,6 +47,7 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
       }
     }
 
+    if (!mounted) return;
     setState(() {
       _expiringItems = items;
       _suppliers = supplierSet.toList()..sort();
@@ -79,6 +83,7 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
   }
 
   Future<void> _generateSupplierDebitNote() async {
+    if (_isSaving) return;
     final selectedList = _filteredItems.where((i) => _selectedKeys.contains("${i.productId}|${i.batchNumber}")).toList();
 
     if (selectedList.isEmpty) {
@@ -86,179 +91,142 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
       return;
     }
 
-    final db = await DbHelper.instance.database;
-    final now = DateTime.now();
-    final dateStr = DateFormat('yyyy-MM-dd').format(now);
-    final entryNo = "PRET-DN-${now.millisecondsSinceEpoch.toString().substring(5)}";
-    final supplierName = selectedList.first.supplierName.isNotEmpty ? selectedList.first.supplierName : "Wholesaler";
-
-    double totalAmt = 0.0;
-    List<Map<String, dynamic>> itemsToInsert = [];
-
-    for (var item in selectedList) {
-      double rate = 0.0;
-      double mrp = 0.0;
-      int packing = 1;
-      final res = await db.query(
-        'stock_batches',
-        columns: ['purchase_rate', 'mrp', 'packing'],
-        where: 'product_id = ? AND batch_number = ?',
-        whereArgs: [item.productId, item.batchNumber],
-      );
-      if (res.isNotEmpty) {
-        rate = (res.first['purchase_rate'] as num?)?.toDouble() ?? 0.0;
-        mrp = (res.first['mrp'] as num?)?.toDouble() ?? 0.0;
-        packing = (res.first['packing'] as num?)?.toInt() ?? 1;
-      }
-
-      double lineTotal = rate * item.currentStock;
-      totalAmt += lineTotal;
-
-      itemsToInsert.add({
-        'entry_no': entryNo,
-        'product_name': item.productName,
-        'batch': item.batchNumber,
-        'expiry': item.expiryDateStr,
-        'qty': item.currentStock.toInt(),
-        'loose_qty': 0,
-        'f_qty': 0,
-        'unit': 'Strip',
-        'packin': packing,
-        'mrp': mrp,
-        'p_rate': rate,
-        's_rate': mrp,
-        'disc_percent': 0.0,
-        'gst_percent': 12.0,
-        'total': lineTotal,
-        'reason': 'Near Expiry Return',
-        'supplier': supplierName,
-        'productId': item.productId,
-      });
+    final distinctSuppliers = selectedList
+        .map((e) => e.supplierName.trim())
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    if (distinctSuppliers.length > 1) {
+      _showSnackBar("Please select items belonging to a single Supplier before generating a Debit Note.", isError: true);
+      return;
     }
 
-    await db.transaction((txn) async {
-      await txn.insert('purchase_return_entries', {
-        'entry_no': entryNo,
-        'date': now.toIso8601String(),
-        'supplier_name': supplierName,
-        'original_purchase_no': '',
-        'done_by': 'Admin',
-        'grand_total': totalAmt,
-        'gst_mode': 1,
-        'financial_year': '',
-      });
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
 
-      for (var it in itemsToInsert) {
-        final pId = it['productId'] as String;
-        final batch = it['batch'] as String;
-        final qty = it['qty'] as int;
-        final pRate = (it['p_rate'] as num?)?.toDouble() ?? 0.0;
-        final pMrp = (it['mrp'] as num?)?.toDouble() ?? 0.0;
+    setState(() => _isSaving = true);
+    try {
+      final pharmacyProv = Provider.of<PharmacyProvider>(context, listen: false);
+      final db = await DbHelper.instance.database;
+      final now = DateTime.now();
+      final dateStr = DateFormat('yyyy-MM-dd').format(now);
+      final supplierName = selectedList.first.supplierName.isNotEmpty ? selectedList.first.supplierName : "Wholesaler";
 
-        await txn.insert('purchase_return_items', {
-          'entry_no': it['entry_no'],
-          'product_name': it['product_name'],
-          'batch': batch,
-          'expiry': it['expiry'],
-          'qty': qty,
-          'loose_qty': 0,
-          'f_qty': 0,
-          'unit': it['unit'],
-          'packin': it['packin'],
-          'mrp': pMrp,
-          'p_rate': pRate,
-          's_rate': it['s_rate'],
-          'disc_percent': it['disc_percent'],
-          'gst_percent': it['gst_percent'],
-          'total': it['total'],
-          'reason': it['reason'],
-          'supplier': it['supplier'],
-        });
+      double totalAmt = 0.0;
+      final List<PurchaseItem> purchaseItems = [];
+      final List<Map<String, dynamic>> pdfItems = [];
 
-        // Deduct returned stock from stock_batches
-        await txn.rawUpdate(
-          'UPDATE stock_batches SET current_stock = MAX(0, current_stock - ?), is_synced = 0, updated_at = ? WHERE product_id = ? AND batch_number = ? COLLATE NOCASE',
-          [qty, DateTime.now().toUtc().toIso8601String(), pId, batch],
+      for (var item in selectedList) {
+        double rate = 0.0;
+        double mrp = 0.0;
+        double sRate = 0.0;
+        int packing = 1;
+        final res = await db.query(
+          'stock_batches',
+          columns: ['purchase_rate', 'mrp', 'sale_rate', 'packing'],
+          where: 'product_id = ? AND batch_number = ?',
+          whereArgs: [item.productId, item.batchNumber],
         );
-
-        // Record immutable audit movement in stock_ledger
-        final idempKey = StockOutboxService.generateIdempotencyKey(
-          branchId: ServerConfigService.instance.storeBranchId,
-          terminalId: ServerConfigService.instance.terminalId,
-          operationType: 'PURCHASE_RETURN',
-          referenceNo: "$entryNo-$pId-$batch",
-        );
-        await DbHelper.instance.recordStockLedgerEntryInTxn(
-          txn,
-          entryType: 'PURCHASE_RETURN',
-          referenceNo: entryNo,
-          productId: pId,
-          batchNumber: batch,
-          quantityDelta: -qty,
-          qtyIn: 0,
-          qtyOut: qty,
-          purchaseRate: pRate,
-          mrp: pMrp,
-          supplierName: supplierName,
-          remarks: 'Near-Expiry Wholesaler Debit Note / Claim',
-          branchId: ServerConfigService.instance.storeBranchId,
-          terminalId: ServerConfigService.instance.terminalId,
-          idempotencyKey: idempKey,
-        );
-      }
-
-      // Reduce supplier payable balance
-      if (supplierName.isNotEmpty && totalAmt > 0) {
-        final updated = await txn.rawUpdate(
-          'UPDATE suppliers SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
-          [totalAmt, supplierName],
-        );
-        if (updated == 0) {
-          await txn.insert('suppliers', {
-            'id': "SUP_${DateTime.now().millisecondsSinceEpoch}",
-            'name': supplierName,
-            'current_balance': -totalAmt,
-            'phone': '', 'address': '', 'gst_in': '', 'dl_number': '',
-          });
+        if (res.isNotEmpty) {
+          rate = (res.first['purchase_rate'] as num?)?.toDouble() ?? 0.0;
+          mrp = (res.first['mrp'] as num?)?.toDouble() ?? 0.0;
+          sRate = (res.first['sale_rate'] as num?)?.toDouble() ?? mrp;
+          packing = (res.first['packing'] as num?)?.toInt() ?? 1;
         }
+        final int effPack = packing > 0 ? packing : 1;
+        final int stockUnits = item.currentStock.toInt();
+        final int fullPacks = stockUnits ~/ effPack;
+        final int looseUnits = stockUnits % effPack;
+
+        final double lineTotal = rate * (stockUnits / effPack);
+        totalAmt += lineTotal;
+
+        purchaseItems.add(PurchaseItem(
+          id: item.productId,
+          productName: item.productName,
+          batch: item.batchNumber,
+          expiry: item.expiryDateStr,
+          packin: effPack,
+          qty: fullPacks,
+          looseQty: looseUnits,
+          fQty: 0,
+          mrp: mrp,
+          pRate: rate,
+          gross: lineTotal,
+          discPercent: 0.0,
+          discAmt: 0.0,
+          net: lineTotal,
+          gstPercent: 12.0,
+          gstAmt: 0.0,
+          total: lineTotal,
+          sRate: sRate > 0 ? sRate : mrp,
+          unit: 'Strip',
+          reason: 'Near Expiry Return',
+          supplier: supplierName,
+        ));
+
+        pdfItems.add({
+          'product_name': item.productName,
+          'batch': item.batchNumber,
+          'expiry': item.expiryDateStr,
+          'qty': fullPacks,
+          'loose_qty': looseUnits,
+          'p_rate': rate,
+          'mrp': mrp,
+          'total': lineTotal,
+        });
       }
-    });
 
-    // Queue operation in durable outbox for server / multi-counter sync
-    final outboxIdempKey = StockOutboxService.generateIdempotencyKey(
-      branchId: ServerConfigService.instance.storeBranchId,
-      terminalId: ServerConfigService.instance.terminalId,
-      operationType: 'PURCHASE_RETURN',
-      referenceNo: entryNo,
-    );
-    unawaited(StockOutboxService.instance.queueOperation(
-      operationType: 'PURCHASE_RETURN',
-      referenceNo: entryNo,
-      payload: {
-        'entry_no': entryNo,
-        'date': now.toIso8601String(),
-        'supplier_name': supplierName,
-        'grand_total': totalAmt,
-        'items': itemsToInsert,
-        'branch_id': ServerConfigService.instance.storeBranchId,
-        'terminal_id': ServerConfigService.instance.terminalId,
-      },
-      idempotencyKey: outboxIdempKey,
-    ));
-
-    // Refresh provider state if mounted
-    if (mounted) {
+      if (!mounted) return;
+      String nextEntryNo = '';
       try {
-        final pharmacyProv = Provider.of<PharmacyProvider>(context, listen: false);
-        unawaited(pharmacyProv.syncInventoryFromDb());
-        unawaited(pharmacyProv.fetchAccounts());
+        if (ServerConfigService.instance.isConnected) {
+          final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
+            'purchase_return_entries',
+            pharmacyProv.selectedFinancialYear,
+          );
+          if (allocated != null && allocated > 0) {
+            nextEntryNo = allocated.toString();
+          }
+        }
       } catch (_) {}
+      if (nextEntryNo.isEmpty) {
+        nextEntryNo = await pharmacyProv.getNextPurchaseReturnEntryNo();
+      }
+      if (!mounted) return;
+
+      final retEntry = PurchaseReturnEntry(
+        entryNo: nextEntryNo,
+        date: now,
+        supplierName: supplierName,
+        originalPurchaseNo: '',
+        doneBy: 'Admin',
+        gstMode: 1,
+        items: purchaseItems,
+        grandTotal: totalAmt,
+        financialYear: pharmacyProv.selectedFinancialYear,
+      );
+
+      final res = await PharmacyConvergenceHelper.saveOrEditPurchaseReturn(
+        context,
+        pharmacyProv,
+        retEntry,
+        isEditMode: false,
+      );
+      final String assignedNo = res['entry_no']?.toString() ?? nextEntryNo;
+
+      _selectedKeys.clear();
+      _showSnackBar("Generated Supplier Debit Note #$assignedNo for ₹${totalAmt.toStringAsFixed(2)}");
+      _printDebitNotePdf(assignedNo, supplierName, dateStr, pdfItems, totalAmt);
+      if (mounted) _fetchData();
+    } on BlockingEntriesException catch (blk) {
+      if (mounted) {
+        await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+      }
+    } catch (e) {
+      _showSnackBar("Failed to generate Debit Note: $e", isError: true);
+    } finally {
+      if (mounted) setState(() => _isSaving = false);
     }
-
-    _showSnackBar("Generated Supplier Debit Note #$entryNo for ₹${totalAmt.toStringAsFixed(2)}");
-
-    _printDebitNotePdf(entryNo, supplierName, dateStr, itemsToInsert, totalAmt);
-    if (mounted) _fetchData();
   }
 
   void _openInPurchaseReturn() {
@@ -382,6 +350,8 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
                 data: List.generate(items.length, (idx) {
                   final it = items[idx];
                   final qty = (it['qty'] as num?)?.toInt() ?? 0;
+                  final loose = (it['loose_qty'] as num?)?.toInt() ?? 0;
+                  final qtyLabel = loose > 0 ? "$qty Packs + $loose Loose" : "$qty Packs";
                   final pRate = (it['p_rate'] as num?)?.toDouble() ?? 0.0;
                   final mrp = (it['mrp'] as num?)?.toDouble() ?? 0.0;
                   final lineTot = (it['total'] as num?)?.toDouble() ?? 0.0;
@@ -390,7 +360,7 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
                     it['product_name']?.toString() ?? '',
                     it['batch']?.toString() ?? '',
                     it['expiry']?.toString() ?? '',
-                    "$qty Packs",
+                    qtyLabel,
                     pRate.toStringAsFixed(2),
                     mrp.toStringAsFixed(2),
                     lineTot.toStringAsFixed(2),
@@ -482,19 +452,32 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
       final preferredPrinterName = prefs.getString('preferred_printer_name');
       if (preferredPrinterName != null && preferredPrinterName.isNotEmpty) {
         final printers = await Printing.listPrinters();
-        targetPrinter = printers.firstWhere(
-          (p) => p.name.toLowerCase() == preferredPrinterName.toLowerCase(),
-          orElse: () => printers.firstWhere((p) => p.isDefault, orElse: () => printers.first),
-        );
+        if (printers.isNotEmpty) {
+          targetPrinter = printers.firstWhere(
+            (p) => p.name.toLowerCase() == preferredPrinterName.toLowerCase(),
+            orElse: () => printers.firstWhere((p) => p.isDefault, orElse: () => printers.first),
+          );
+        }
       }
     } catch (_) {}
 
     if (targetPrinter != null) {
-      await Printing.directPrintPdf(
-        printer: targetPrinter,
-        onLayout: (format) async => pdf.save(),
-        name: "Debit_Note_$entryNo.pdf",
-      );
+      final p = targetPrinter;
+      try {
+        await Future(() => Printing.directPrintPdf(
+          printer: p,
+          onLayout: (format) async => pdf.save(),
+          name: "Debit_Note_$entryNo.pdf",
+        )).timeout(
+          const Duration(seconds: 4),
+          onTimeout: () {
+            debugPrint("Debit note print timed out after 4s");
+            return false;
+          },
+        );
+      } catch (e) {
+        debugPrint("Direct print debit note note: $e");
+      }
     } else {
       await Printing.layoutPdf(
         onLayout: (format) async => pdf.save(),
@@ -562,9 +545,9 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
           ),
           const Spacer(),
           ElevatedButton.icon(
-            onPressed: _generateSupplierDebitNote,
+            onPressed: _isSaving ? null : _generateSupplierDebitNote,
             icon: const Icon(Icons.note_add_rounded, size: 16),
-            label: Text("GENERATE DEBIT NOTE (${_selectedKeys.length})"),
+            label: Text(_isSaving ? "SAVING..." : "GENERATE DEBIT NOTE (${_selectedKeys.length})"),
             style: ElevatedButton.styleFrom(backgroundColor: Colors.green.shade800, foregroundColor: Colors.white),
           ),
           const SizedBox(width: 8),

@@ -529,6 +529,17 @@ class ERPWindowListener extends WindowListener {
       SupabaseRealtimeService.instance.disposeAll();
       LanSyncService.instance.dispose();
 
+      // Perform a final fast maintenance cycle (WAL compaction and outbox pruning)
+      try {
+        await DatabaseMaintenanceService.instance.performMaintenance(
+          truncateWal: true,
+          runOptimize: true,
+          pruneHousekeeping: true,
+        );
+      } catch (e) {
+        debugPrint("Close maintenance note: $e");
+      }
+
       bool isPreventClose = await windowManager.isPreventClose();
       if (isPreventClose) {
         try {

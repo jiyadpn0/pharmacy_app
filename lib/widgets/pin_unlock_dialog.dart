@@ -50,76 +50,80 @@ class PinUnlockDialog {
     final TextEditingController pinCtrl = TextEditingController();
     String errorText = "";
 
-    return await showDialog<bool>(
-      context: context,
-      barrierDismissible: false, // Force them to enter PIN or hit Cancel
-      builder: (ctx) {
-        return StatefulBuilder(
-            builder: (context, setState) {
-              return AlertDialog(
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                title: Row(
-                  children: [
-                    const Icon(Icons.lock_person_rounded, color: Colors.redAccent),
-                    const SizedBox(width: 10),
-                    Expanded(child: Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18))),
-                  ],
-                ),
-                content: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(message, style: TextStyle(color: Colors.grey.shade700, fontSize: 14)),
-                    const SizedBox(height: 16),
-                    TextField(
-                      controller: pinCtrl,
-                      obscureText: true,
-                      autofocus: true,
-                      decoration: InputDecoration(
-                        hintText: "Enter PIN / Password",
-                        errorText: errorText.isNotEmpty ? errorText : null,
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
-                        filled: true,
-                        fillColor: Colors.grey.shade50,
-                        prefixIcon: const Icon(Icons.key_rounded, color: Colors.blueGrey),
+    try {
+      return await showDialog<bool>(
+        context: context,
+        barrierDismissible: false, // Force them to enter PIN or hit Cancel
+        builder: (ctx) {
+          return StatefulBuilder(
+              builder: (context, setState) {
+                return AlertDialog(
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  title: Row(
+                    children: [
+                      const Icon(Icons.lock_person_rounded, color: Colors.redAccent),
+                      const SizedBox(width: 10),
+                      Expanded(child: Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18))),
+                    ],
+                  ),
+                  content: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(message, style: TextStyle(color: Colors.grey.shade700, fontSize: 14)),
+                      const SizedBox(height: 16),
+                      TextField(
+                        controller: pinCtrl,
+                        obscureText: true,
+                        autofocus: true,
+                        decoration: InputDecoration(
+                          hintText: "Enter PIN / Password",
+                          errorText: errorText.isNotEmpty ? errorText : null,
+                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                          filled: true,
+                          fillColor: Colors.grey.shade50,
+                          prefixIcon: const Icon(Icons.key_rounded, color: Colors.blueGrey),
+                        ),
+                        onSubmitted: (value) {
+                          // Allow hitting "Enter" on keyboard to submit using salted SHA-256 verification
+                          if (provider.verifyMasterPin(value)) {
+                            Navigator.pop(ctx, true);
+                          } else {
+                            setState(() { errorText = "Incorrect password"; });
+                            pinCtrl.clear();
+                          }
+                        },
                       ),
-                      onSubmitted: (value) {
-                        // Allow hitting "Enter" on keyboard to submit using salted SHA-256 verification
-                        if (provider.verifyMasterPin(value)) {
-                          Navigator.pop(ctx, true);
+                    ],
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx, false),
+                      child: const Text("CANCEL", style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold)),
+                    ),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: AppColors.primary,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8))
+                      ),
+                      onPressed: () {
+                        if (provider.verifyMasterPin(pinCtrl.text)) {
+                          Navigator.pop(ctx, true); // Success!
                         } else {
                           setState(() { errorText = "Incorrect password"; });
                           pinCtrl.clear();
                         }
                       },
-                    ),
+                      child: const Text("UNLOCK", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                    )
                   ],
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(ctx, false),
-                    child: const Text("CANCEL", style: TextStyle(color: Colors.grey, fontWeight: FontWeight.bold)),
-                  ),
-                  ElevatedButton(
-                    style: ElevatedButton.styleFrom(
-                        backgroundColor: AppColors.primary,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8))
-                    ),
-                    onPressed: () {
-                      if (provider.verifyMasterPin(pinCtrl.text)) {
-                        Navigator.pop(ctx, true); // Success!
-                      } else {
-                        setState(() { errorText = "Incorrect password"; });
-                        pinCtrl.clear();
-                      }
-                    },
-                    child: const Text("UNLOCK", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                  )
-                ],
-              );
-            }
-        );
-      },
-    ) ?? false; // If they tap completely outside (if barrier isn't perfectly respected), default to false
+                );
+              }
+          );
+        },
+      ) ?? false; // If they tap completely outside (if barrier isn't perfectly respected), default to false
+    } finally {
+      pinCtrl.dispose();
+    }
   }
 }

@@ -5,7 +5,6 @@ import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:printing/printing.dart';
@@ -19,6 +18,7 @@ import '../services/supabase_sync_service.dart';
 import '../services/delta_sync_service.dart';
 import '../services/app_notification_service.dart';
 import '../services/pure_cloud_service.dart';
+import '../services/product_history_cache.dart';
 import '../services/stock_outbox_service.dart';
 import '../services/schedule_h1_register_service.dart';
 import '../services/clinical_interaction_service.dart';
@@ -54,6 +54,9 @@ import '../widgets/sales/clinical_interaction_dialog.dart';
 import '../widgets/sales/wholesale_availability_dialog.dart';
 import '../widgets/sales/dynamic_upi_qr_dialog.dart';
 import '../widgets/erp_grid_text_field.dart';
+import '../widgets/deleted_entry_style.dart';
+import '../providers/pharmacy_convergence_helper.dart';
+import '../services/blocking_dependency_service.dart';
 import '../windows/window_spawner.dart';
 
 
@@ -111,18 +114,13 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
   bool _isDirty = false; // NEW: Tracks if any changes were made to an existing entry
   bool _isDeleted = false; // NEW: Tracks if the loaded entry is marked as deleted
   bool _isImported = false; // NEW: Tracks if record was imported from historical data
-  bool get _isBeforeToday {
-    if (!_isExistingEntry) return false;
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final entryDay = DateTime(_date.year, _date.month, _date.day);
-    return entryDay.isBefore(today);
-  }
   bool _isResetting = false; // Prevents recursive re-entrant reset loops
   bool _hasNewMobileOrder = false;
   bool _showProfitColumn = false; 
   SaleInvoice? _originalLoadedInvoice; 
   String _loadedInvoiceUpdatedAt = "";
+  String _entryTerminalId = "";
+  List<SaleInvoice> _recentSalesIncludingDeleted = [];
   final Map<SaleItem, Map<String, dynamic>> _originalItemSnapshots = {};
   bool _highlightEdits = false;
 
@@ -420,12 +418,11 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       });
     }
 
-    final String termPrefix = ServerConfigService.instance.terminalPrefix;
     String nextNo;
     if (ServerConfigService.instance.isPureCloud) {
-      nextNo = await PureCloudService.instance.getNextSequenceNumber('sales_invoices', p.selectedFinancialYear, prefix: termPrefix);
+      nextNo = await PureCloudService.instance.getNextSequenceNumber('sales_invoices', p.selectedFinancialYear);
     } else {
-      nextNo = await p.getNextSaleEntryNo(prefix: termPrefix);
+      nextNo = await p.getNextSaleEntryNo();
     }
 
     if (mounted && !_isExistingEntry) {
@@ -493,67 +490,41 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         final prov = Provider.of<PharmacyProvider>(context, listen: false);
         prov.refreshLiveStock();
       }
-
-      if (_isExistingEntry && _entryNo.isNotEmpty) {
-        final bool matchesCurrentEntry = notif.message.contains('#$_entryNo') ||
-            (notif.actionPayload != null &&
-                notif.actionPayload!['entryNo'].toString().trim() == _entryNo.trim());
-
-        if (matchesCurrentEntry) {
-          final isDel = notif.operationType == 'DELETE' || notif.message.toLowerCase().contains('deleted');
-          if (isDel) {
-            // Live auto-reset when deleted on another computer
-            ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
-            _resetPage(force: true);
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text("⚡ Sales Invoice #$_entryNo was deleted on ${notif.terminalName ?? 'another PC'}. Screen reset."),
-                backgroundColor: Colors.red.shade800,
-                duration: const Duration(seconds: 4),
-              ),
-            );
-          } else if (!_isDirty && !hasUnsavedChanges()) {
-            // Live auto-reload when updated on another computer (cashier not currently editing)
-            ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
-            _loadSaleData(_entryNo);
-          } else {
-            // Cashier has unsaved local edits: show polite non-intrusive banner
-            ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
-            ScaffoldMessenger.of(context).showMaterialBanner(
-              MaterialBanner(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                content: Text(
-                  "⚡ Live Notice: Invoice #$_entryNo was updated on another PC (${notif.terminalName ?? 'Cloud Server'}).",
-                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-                ),
-                leading: const Icon(Icons.bolt_rounded, color: Colors.amberAccent),
-                backgroundColor: Colors.purple.shade900,
-                actions: [
-                  TextButton(
-                    onPressed: () {
-                      ScaffoldMessenger.of(context).hideCurrentMaterialBanner();
-                      _loadSaleData(_entryNo);
-                    },
-                    child: const Text("RELOAD INVOICE", style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.close_rounded, color: Colors.white, size: 16),
-                    onPressed: () => ScaffoldMessenger.of(context).hideCurrentMaterialBanner(),
-                  ),
-                ],
-              ),
-            );
-          }
-        }
-      }
     });
 
     _syncBusSub = SyncEventBus.instance.stream.listen((event) {
       if (!mounted) return;
       final table = (event is TableChangedEvent) ? event.tableName : event.toString();
-      if (table == 'stock_batches' || table == 'product_master' || table == 'sales_invoices' || table == 'sales_items' || table == 'patients') {
+      if (table == 'stock_batches' || table == 'product_master' || table == 'sales_invoices' || table == 'sales_items' || table == 'patients' || table == 'voucher_sequences') {
         final p = Provider.of<PharmacyProvider>(context, listen: false);
-        p.syncInventoryFromDb();
+        p.syncInventoryFromDb().then((_) {
+          if (mounted && _items.isNotEmpty) {
+            for (var it in _items) {
+              if (it.product.id.isNotEmpty && it.product.batch.isNotEmpty) {
+                Product? fresh;
+                try {
+                  fresh = p.products.firstWhere(
+                    (prod) => prod.id == it.product.id && prod.batch.trim().toUpperCase() == it.product.batch.trim().toUpperCase(),
+                  );
+                } catch (_) {}
+                if (fresh != null) {
+                  it.product = it.product.copyWith(stock: fresh.stock);
+                }
+              }
+            }
+            setState(() {});
+          }
+        });
+        if (table == 'sales_invoices' || table == 'sales_items') {
+          DbHelper.instance.database.then((db) {
+            if (mounted) {
+              p.loadRecentDocumentsFromDb(db).then((_) {
+                if (mounted) setState(() {});
+              });
+            }
+          });
+          _refreshRecentSalesList();
+        }
         if (!_isExistingEntry && _items.isEmpty && !_isDirty) {
           _checkAndRefreshEntryNo();
         }
@@ -567,6 +538,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         await _initializeNewBillNumber();
       }
       _loadNotificationData();
+      _refreshRecentSalesList();
     });
 
     // ---> START AUTO-SAVE TIMER (Every 30 seconds) <---
@@ -587,9 +559,27 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
     LanSyncService.instance.initLanListener(
       onLanEvent: (event) {
-        if (event['action'] == 'SALE_COMPLETED' || event['action'] == 'SALE_SAVED') {
-          // If PC 2 is currently sitting on an empty, unsaved bill:
-          if (!_isExistingEntry && _items.isEmpty && mounted) {
+        final action = event['action']?.toString() ?? '';
+        final eventEntryNo = cleanEntryNo(event['entry_no']?.toString() ?? event['reference_no']?.toString() ?? '');
+        final termId = event['terminal_id']?.toString() ?? 'another counter';
+
+        if (action.contains('SALE') || action.contains('DOCUMENT')) {
+          if (_isExistingEntry && eventEntryNo.isNotEmpty && eventEntryNo == _entryNo && termId != ServerConfigService.instance.terminalId) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text("⚠️ Entry #$_entryNo was updated on $termId."),
+                  backgroundColor: Colors.amber.shade900,
+                  duration: const Duration(seconds: 8),
+                  action: SnackBarAction(
+                    label: "RELOAD",
+                    textColor: Colors.white,
+                    onPressed: () => _loadSaleData(_entryNo),
+                  ),
+                ),
+              );
+            }
+          } else if (!_isExistingEntry && _items.isEmpty && mounted) {
             final p = Provider.of<PharmacyProvider>(context, listen: false);
             p.getNextSaleEntryNo().then((freshNext) {
               if (mounted && !_isExistingEntry && _items.isEmpty) {
@@ -633,6 +623,14 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         _loadSaleData(widget.initialInvoiceNo!);
       } else {
         _focusProductFirstBox();
+      }
+      // Revalidate recent sales against server in background for zero-lag live accuracy
+      if (ServerConfigService.instance.isConnected) {
+        DbHelper.instance.database.then((db) {
+          if (mounted) {
+            p.loadRecentDocumentsFromDb(db);
+          }
+        });
       }
     });
   }
@@ -843,8 +841,34 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     return _gridFocusNodes[it]![col]!;
   }
 
-  void _saveAndPrintBill() {
+  Future<void> _refreshRecentSalesList() async {
+    if (!mounted) return;
+    try {
+      final p = Provider.of<PharmacyProvider>(context, listen: false);
+      final list = await PharmacyConvergenceHelper.loadRecentSalesIncludingDeleted(
+        p.selectedFinancialYear,
+        limit: 40,
+      );
+      if (mounted) {
+        setState(() => _recentSalesIncludingDeleted = list);
+      }
+    } catch (_) {}
+  }
+
+  void _saveAndPrintBill() async {
     if (_isSaving || _isLoading || _isDialogOpen) return;
+    if (_isDeleted) {
+      _showFastDialog(
+        title: "Action Blocked (Deleted Entry)",
+        content: "Deleted entries cannot be printed. Click Edit (no PIN required) to modify & restore first.",
+      );
+      return;
+    }
+    if (_isExistingEntry) {
+      _printSale();
+      return;
+    }
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
     _promptSave(autoPrint: true);
   }
 
@@ -893,6 +917,21 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     }
 
     if (found != null) {
+      // Isolate and clean up any text fields that caught rapid scanner keystrokes
+      if (_patientCtrl.text.endsWith(cleanCode)) {
+        _patientCtrl.text = _patientCtrl.text.substring(0, _patientCtrl.text.length - cleanCode.length).trim();
+        if (_patientCtrl.text.isEmpty) _patientCtrl.text = "P1";
+      }
+      if (_mobileCtrl.text.endsWith(cleanCode)) {
+        _mobileCtrl.text = _mobileCtrl.text.substring(0, _mobileCtrl.text.length - cleanCode.length).trim();
+      }
+      if (_focusedRowIndex >= 0 && _focusedColIndex == 2) {
+        final ctrl = _getGridCtrl(_focusedRowIndex, 2);
+        if (ctrl.text.trim().toUpperCase() == cleanCode || cleanCode.contains(ctrl.text.trim().toUpperCase())) {
+          ctrl.clear();
+        }
+      }
+
       // Check if this exact product and batch is already in the grid
       int existingRowIndex = _items.indexWhere((it) => 
           it.product.id == found!.id && it.product.batch == found.batch);
@@ -982,7 +1021,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         int idx = code.indexOf('(17)');
         int start = idx + 4;
         if (code.length >= start + 6) {
-          expiry = code.substring(start, start + 6);
+          final rawExp = code.substring(start, start + 6);
+          if (rawExp.length >= 4) {
+            expiry = '${rawExp.substring(2, 4)}/${rawExp.substring(0, 2)}';
+          } else {
+            expiry = rawExp;
+          }
         }
       }
       if (code.contains('(10)')) {
@@ -1407,10 +1451,23 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
   bool existingNamesInByPass(String name, Set<String> set) => set.contains(name);
 
   void _updateHistory(String productName) {
+    if (productName.trim().isEmpty) {
+      if (mounted) setState(() => _productHistory = []);
+      return;
+    }
+
+    // 1. Instant RAM Cache hit (< 1ms)
+    final cached = ProductHistoryCache.instance.getSalesHistory(productName);
+    if (cached != null) {
+      if (mounted) setState(() => _productHistory = cached);
+      return;
+    }
+
     _historyDebouncer.run(() async {
       final p = Provider.of<PharmacyProvider>(context, listen: false);
       final history = await p.getProductSaleHistory(productName);
       if (!mounted) return;
+      ProductHistoryCache.instance.putSalesHistory(productName, history);
       if (mounted) {
         setState(() {
           _productHistory = history;
@@ -1564,6 +1621,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         _doctorSearchList.value.isNotEmpty;
 
     if (isOverlayOpen && (event is KeyDownEvent || event is KeyRepeatEvent)) {
+      if (key == LogicalKeyboardKey.escape) {
+        _abortAllActiveSearches();
+        _rebindGridFocusPostFrame();
+        return true;
+      }
+
       final list = _patientSearchList.value.isNotEmpty ? _patientSearchList.value
           : _doctorSearchList.value.isNotEmpty ? _doctorSearchList.value
           : _specialSearchList.value.isNotEmpty ? _specialSearchList.value
@@ -1652,9 +1715,16 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         }
         return true;
       }
-      // F2: Generic / Substitute Search
+      // F2: Focus Customer / Patient Name
       if (event.logicalKey == LogicalKeyboardKey.f2) {
-        _openGenericSearchDialog();
+        if (isShift || isCtrl) {
+          _openGenericSearchDialog();
+        } else {
+          _patientFocus.requestFocus();
+          if (_patientCtrl.text.isNotEmpty) {
+            _patientCtrl.selection = TextSelection(baseOffset: 0, extentOffset: _patientCtrl.text.length);
+          }
+        }
         return true;
       }
       // F3: Wholesale Availability Directory
@@ -1674,17 +1744,29 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       }
       // F6: Save Invoice (Always creates a new entry on fresh blank page)
       if (event.logicalKey == LogicalKeyboardKey.f6) {
-        _saveSale(isEdit: false);
+        if (_isExistingEntry) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Viewing existing Entry #${formatSaleDisplayNo(_entryNo)}. Click Edit button to update, or F1 for New.")),
+          );
+        } else {
+          _saveSale(isEdit: false);
+        }
         return true;
       }
       // F7: Focus Customer / Patient Name
       if (event.logicalKey == LogicalKeyboardKey.f7) {
         _patientFocus.requestFocus();
+        if (_patientCtrl.text.isNotEmpty) {
+          _patientCtrl.selection = TextSelection(baseOffset: 0, extentOffset: _patientCtrl.text.length);
+        }
         return true;
       }
       // F8: Focus Cash Received Amount (Pay)
       if (event.logicalKey == LogicalKeyboardKey.f8) {
         _rcvdAmtFocus.requestFocus();
+        if (_rcvdAmtCtrl.text.isNotEmpty) {
+          _rcvdAmtCtrl.selection = TextSelection(baseOffset: 0, extentOffset: _rcvdAmtCtrl.text.length);
+        }
         return true;
       }
       // F9: Export / Preview Invoice PDF
@@ -1694,7 +1776,13 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       }
       // F10: Save Invoice (Always creates a new entry on fresh blank page)
       if (event.logicalKey == LogicalKeyboardKey.f10) {
-        _saveSale(isEdit: false);
+        if (_isExistingEntry) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text("Viewing existing Entry #${formatSaleDisplayNo(_entryNo)}. Click Edit button to update, or F1 for New.")),
+          );
+        } else {
+          _saveSale(isEdit: false);
+        }
         return true;
       }
       // F11: Hold current billing session and switch workspace
@@ -1735,6 +1823,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     // === Ctrl + Q FOR DYNAMIC UPI QR PAYMENT ===
     if (isCtrl && key == LogicalKeyboardKey.keyQ) {
       _triggerDynamicUpiQrPayment();
+      return true;
+    }
+
+    // === Ctrl + D FOR QUICK REPEAT BILL (Clone Previous Invoice) ===
+    if (isCtrl && key == LogicalKeyboardKey.keyD) {
+      _promptQuickRepeatBill();
       return true;
     }
 
@@ -2464,8 +2558,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         _updateFooter(Product(id: "", name: ""));
       }
 
-      // 1. FAST LOCAL SQLITE FALLBACK: If RAM search found only "NEW", query SQLite product_master immediately (< 5ms)
-      if (query.length >= 2 && (list.isEmpty || list.every((p) => p.id == "NEW"))) {
+      // 1. FAST LOCAL SQLITE CATALOG AUGMENTATION: If results are fewer than 50, query SQLite product_master to include catalog medicines (< 5ms)
+      if (query.length >= 2 && list.where((p) => p.id != "NEW").length < 50) {
         Future.microtask(() async {
           try {
             final db = await DbHelper.instance.database;
@@ -2641,6 +2735,127 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _specialSearchFocus.requestFocus();
     });
+  }
+
+  Future<void> _promptQuickRepeatBill() async {
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    final String currentPatient = _patientCtrl.text.trim();
+
+    List<SaleInvoice> candidateInvoices = [];
+    if (currentPatient.isNotEmpty) {
+      candidateInvoices = provider.sales.where((s) => 
+        s.patient.toLowerCase().contains(currentPatient.toLowerCase()) && !s.isDeleted
+      ).toList();
+    }
+    if (candidateInvoices.isEmpty) {
+      candidateInvoices = provider.sales.where((s) => !s.isDeleted).take(15).toList();
+    }
+
+    if (candidateInvoices.isEmpty) {
+      _showFastDialog(
+        title: "No Previous Bills",
+        content: "No previous sales invoices found to repeat.",
+      );
+      return;
+    }
+
+    candidateInvoices.sort((a, b) => b.date.compareTo(a.date));
+
+    final SaleInvoice? selected = await showDialog<SaleInvoice>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.copy, color: Colors.blue, size: 20),
+            const SizedBox(width: 8),
+            Text(
+              currentPatient.isNotEmpty
+                  ? "Repeat Bill for Patient: $currentPatient"
+                  : "Quick Repeat Previous Bill (Ctrl+D)",
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+            ),
+          ],
+        ),
+        content: SizedBox(
+          width: 500,
+          height: 350,
+          child: ListView.builder(
+            itemCount: candidateInvoices.length,
+            itemBuilder: (context, idx) {
+              final inv = candidateInvoices[idx];
+              final dateStr = DateFormat('dd/MM/yyyy').format(inv.date);
+              final itemCount = inv.items.length;
+              return ListTile(
+                dense: true,
+                title: Text(
+                  "Entry #${formatSaleDisplayNo(inv.entryNo)} - ${inv.patient.isNotEmpty ? inv.patient : 'Cash'} (₹${inv.grandTotal.toStringAsFixed(2)})",
+                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                ),
+                subtitle: Text("$dateStr • $itemCount Item${itemCount == 1 ? '' : 's'} • Dr: ${inv.doctor}"),
+                trailing: const Icon(Icons.arrow_forward_ios, size: 14, color: Colors.blue),
+                onTap: () => Navigator.pop(ctx, inv),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text("CANCEL"),
+          ),
+        ],
+      ),
+    );
+
+    if (selected == null || !mounted) return;
+
+    setState(() {
+      if (_patientCtrl.text.trim().isEmpty) _patientCtrl.text = selected.patient;
+      if (_mobileCtrl.text.trim().isEmpty) _mobileCtrl.text = selected.mobile;
+      if (_doctorCtrl.text.trim().isEmpty) _doctorCtrl.text = selected.doctor;
+
+      for (var oldItem in selected.items) {
+        final item = SaleItem(
+          product: Product(
+            id: oldItem.product.id,
+            name: oldItem.product.name,
+            batch: oldItem.product.batch,
+            expiry: oldItem.product.expiry,
+            packSize: oldItem.product.packSize,
+            mrp: oldItem.product.mrp,
+            salePrice: oldItem.product.salePrice,
+            purchaseRate: oldItem.purchaseRate,
+            hsnCode: oldItem.product.hsnCode,
+            rack: oldItem.product.rack,
+            genericName: oldItem.product.genericName,
+          ),
+          qty: oldItem.qty,
+          fQty: oldItem.fQty,
+          discPercent: oldItem.discPercent,
+          discAmt: oldItem.discAmt,
+          gstPercent: oldItem.gstPercent,
+          sRate: oldItem.sRate,
+          purchaseRate: oldItem.purchaseRate,
+          landingCost: oldItem.landingCost,
+          supplier: oldItem.supplier,
+          packin: oldItem.packin,
+        );
+
+        _recalculateItem(item, isGstMode: _gstType == 1);
+        _items.add(item);
+      }
+
+      _calculateFooter();
+      _isDirty = true;
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text("REPEATED BILL: Cloned ${selected.items.length} items from Entry #${formatSaleDisplayNo(selected.entryNo)}!"),
+        backgroundColor: Colors.green.shade800,
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _promptCreateNewProduct(String productName) async {
@@ -2997,6 +3212,25 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       double unitSRate = targetProduct.salePrice > 0 ? (targetProduct.salePrice / pack) : unitMrp;
       double unitLCost = targetProduct.landingCost > 0 ? (targetProduct.landingCost / pack) : (targetProduct.purchaseRate / pack);
 
+      // DEDUPLICATION GUARD: If same product + batch is already in grid, increment qty
+      if (targetProduct.batch.isNotEmpty) {
+        final existingIdx = _items.indexWhere(
+          (it) => (it.product.id == targetProduct.id || it.product.name.trim().toUpperCase() == targetProduct.name.trim().toUpperCase()) &&
+                  it.product.batch.trim().toUpperCase() == targetProduct.batch.trim().toUpperCase()
+        );
+
+        if (existingIdx != -1 && existingIdx != row) {
+          setState(() {
+            _items[existingIdx].qty += 1;
+            _getGridCtrl(existingIdx, 7).text = _items[existingIdx].qty.toString();
+            _calculateItem(existingIdx);
+          });
+          _updateFooter(_items[existingIdx].product);
+          _moveFocus(existingIdx, 7);
+          return;
+        }
+      }
+
       setState(() {
         _getGridCtrl(row, 2, targetProduct.name).text = targetProduct.name;
         _getGridCtrl(row, 3).text = resRack;
@@ -3224,6 +3458,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
   }
 
   void _saveSpecialOrderOnly() async {
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
     final String currentPatient = _patientCtrl.text.trim();
     final String currentDoctor = _doctorCtrl.text.trim();
 
@@ -3312,8 +3548,6 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       p.clearSaleDraft();
     }
 
-    setState(() => _isLoading = true);
-
     // Kill dropdowns before loading
     _closeAllDropdowns();
 
@@ -3321,11 +3555,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     try {
       Map<String, dynamic>? data = initialData;
       if (data == null) {
-        if (PureCloudService.instance.isActive) {
+        // 1. Instant Local-First RAM/SQLite lookup (< 0.1ms)
+        data = await p.navigateInvoice(invNo, 'find', isPurchase: false);
+
+        // 2. Non-blocking cloud lookup if not found locally
+        if (PureCloudService.instance.isActive && data == null) {
           data = await PureCloudService.instance.findDocument('sales_invoices', invNo);
-          data ??= await p.navigateInvoice(invNo, 'find', isPurchase: false);
-        } else {
-          data = await p.navigateInvoice(invNo, 'find', isPurchase: false);
         }
       }
       if (!mounted) return false;
@@ -3342,6 +3577,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
             _isDeleted = false;
             _isImported = false;
             _isDirty = false;
+            _entryTerminalId = '';
+            _loadedInvoiceUpdatedAt = '';
             _items.clear();
             _rawEntryNo = loadedData['entry_no']?.toString() ?? invNo;
             _entryNo = cleanEntryNo(_rawEntryNo);
@@ -3415,6 +3652,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
           String rawEntry = cleanEntryNo(actualDbEntry);
           _entryNo = rawEntry;
           _entryNoCtrl.text = formatSaleDisplayNo(_entryNo);
+          _entryTerminalId = loadedData['terminal_id']?.toString() ?? '';
           _date = DateTime.tryParse(loadedData['date'].toString()) ?? DateTime.now();
           _timeNotifier.value = DateFormat('hh:mm a').format(_date);
           _customerAcc = loadedData['customer_acc']?.toString() ?? 'Cash';
@@ -3593,8 +3831,10 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
             String itemExpiry = (m['expiry_date'] ?? m['expiry'] ?? m['exp_date'] ?? '').toString().trim();
             if (itemExpiry.isNotEmpty && itemExpiry != 'MM/YY') {
               prod.expiry = itemExpiry;
-            } else if (prod.expiry.isEmpty || prod.expiry == 'MM/YY') {
-              prod.expiry = (batchMatch?.expiry.trim().isNotEmpty == true && batchMatch!.expiry != 'MM/YY') ? batchMatch.expiry : '';
+            } else if (batchMatch != null && batchMatch.expiry.trim().isNotEmpty && batchMatch.expiry != 'MM/YY') {
+              prod.expiry = batchMatch.expiry;
+            } else if (masterMatch != null && masterMatch.expiry.trim().isNotEmpty && masterMatch.expiry != 'MM/YY') {
+              prod.expiry = masterMatch.expiry;
             }
 
             if (prod.sDiscPercent <= 0 && itemDiscPct > 0) {
@@ -3664,6 +3904,9 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
             secondaryAmt: (loadedData['secondary_amt'] as num?)?.toDouble() ?? 0.0,
             paymentRemarks: loadedData['payment_remarks'] ?? "",
             isPaid: (loadedData['is_paid'] as int?) == 1,
+            terminalId: _entryTerminalId,
+            updatedAt: loadedData['updated_at']?.toString() ?? '',
+            isDeleted: _isDeleted,
           );
           _loadedInvoiceUpdatedAt = loadedData['updated_at']?.toString() ?? loadedData['date']?.toString() ?? DateTime.now().toIso8601String();
 
@@ -3718,6 +3961,19 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
   void _promptSave({bool autoPrint = false}) async {
     if (_isSaving || _isLoading || _isDialogOpen) return;
+    if (_isDeleted) {
+      _showFastDialog(
+        title: "Deleted Entry",
+        content: "Deleted Entry #${formatSaleDisplayNo(_entryNo)} cannot be saved as new or printed. Click the Edit button (no PIN required) to modify & restore it.",
+      );
+      return;
+    }
+    if (_isExistingEntry) {
+      _editSale();
+      return;
+    }
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
 
     // PRE-COMMIT HOOK: Validate / Auto-populate fields before prompting for payment
     String currentAcc = _customerAccCtrl.text.trim().isNotEmpty ? _customerAccCtrl.text.trim() : _customerAcc.trim();
@@ -4106,12 +4362,17 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       final String currentNavKey = _rawEntryNo.isNotEmpty ? _rawEntryNo : _entryNo;
       final String targetFy = _originalLoadedInvoice?.financialYear ?? p.selectedFinancialYear;
       Map<String, dynamic>? data;
+      if (!_isExistingEntry) {
+        PureCloudService.invalidateNavCache();
+        p.invalidateNavCache('sales_invoices');
+      }
       if (PureCloudService.instance.isActive) {
         data = await PureCloudService.instance.navigateCloudDocument(
           table: 'sales_invoices',
           currentEntry: currentNavKey,
           direction: dir,
           fy: targetFy,
+          isExistingEntry: _isExistingEntry,
         );
         data ??= await p.navigateInvoice(
           currentNavKey, 
@@ -4154,57 +4415,39 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
 
 
-  // --- EDIT CONFIRMATION METHOD ---
+  // --- EDIT CONFIRMATION METHOD (Works for Active & Deleted entries with NO PIN) ---
   void _editSale() async {
     AppLogger.instance.info("USER_ACTION", "[EDIT_CLICKED] Edit/Update initiated for Sales Entry #${formatSaleDisplayNo(_entryNo)} ($_entryNo)");
 
-    if (_isBeforeToday) {
-      _showFastDialog(
-        title: "Locked Historical Entry",
-        content: "Sales Entry #$_entryNo was created on ${DateFormat('dd/MM/yyyy').format(_date)} (prior to today).\n\nHistorical records are sealed (Read-Only) to protect daily closing, accounting, and GST integrity and cannot be modified.",
+    if (!_isExistingEntry) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Select an existing sale entry first to edit.")),
       );
       return;
     }
 
-    if (!ServerConfigService.instance.isConnected) {
-      final recovered = await ServerConfigService.instance.checkConnectionNow();
-      if (!recovered) {
-        _showFastDialog(
-          title: "Server Disconnected",
-          content: "SERVER DISCONNECTED — WORKING IN OFFLINE READ-ONLY MODE\n\nCannot update sales invoice while disconnected from Supabase Cloud Server.",
-        );
-        return;
-      }
-      if (!mounted) return;
-    }
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
 
-    final p = Provider.of<PharmacyProvider>(context, listen: false);
-    final String? origTerminalId = _originalLoadedInvoice?.agent; // Or terminal context
-
-    if (!p.canEditCrossTerminalEntry(origTerminalId)) {
-      _showFastDialog(
-        title: "Online Connection Required",
-        content: "This invoice was created on another counter.\n\nEditing entries from other counters requires an active internet connection to prevent edit conflicts.",
-      );
-      return;
-    }
+    final String titleText = _isDeleted ? "Restore & Update Deleted Invoice" : "Update Sales Invoice";
+    final String bodyText = _isDeleted
+        ? "Entry #${formatSaleDisplayNo(_entryNo)} is currently DELETED.\n\nNo PIN is required to edit a deleted entry. Updating will restore it to active status, apply net stock deductions, and log 'RESTORED FROM DELETED'."
+        : "Are you sure you want to update Entry #${formatSaleDisplayNo(_entryNo)}?\nNet stock changes will be synced atomically with the server.";
 
     final confirmed = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.save_rounded, color: Colors.blue, size: 28),
-            SizedBox(width: 10),
-            Text("Update Sales Invoice", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+            Icon(_isDeleted ? Icons.restore_page_rounded : Icons.save_rounded,
+                color: _isDeleted ? Colors.orange.shade800 : Colors.blue, size: 28),
+            const SizedBox(width: 10),
+            Expanded(child: Text(titleText, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17))),
           ],
         ),
-        content: Text(
-          "Are you sure you want to update Entry #${formatSaleDisplayNo(_entryNo)}?\nAll modifications will be saved to your stock and customer ledger.",
-          style: const TextStyle(fontSize: 14, height: 1.4),
-        ),
+        content: Text(bodyText, style: const TextStyle(fontSize: 14, height: 1.4)),
         actions: [
           OutlinedButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -4213,11 +4456,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
           ElevatedButton(
             onPressed: () => Navigator.pop(ctx, true),
             style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.blue.shade800,
+              backgroundColor: _isDeleted ? Colors.orange.shade700 : Colors.blue.shade800,
               foregroundColor: Colors.white,
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
             ),
-            child: const Text("Update Invoice", style: TextStyle(fontWeight: FontWeight.bold)),
+            child: Text(_isDeleted ? "Restore & Update" : "Update Invoice",
+                style: const TextStyle(fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -4230,6 +4474,13 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
   }
 
   void _printSale() async {
+    if (_isDeleted) {
+      _showFastDialog(
+        title: "Print Locked (Deleted Entry)",
+        content: "Deleted entries cannot be printed. Click Edit (no PIN required) to restore first.",
+      );
+      return;
+    }
     if (_items.isEmpty) return;
     final pharma = Provider.of<PharmacyProvider>(context, listen: false);
     final invoice = SaleInvoice(
@@ -4279,6 +4530,13 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
   }
 
   void _exportToPdf() async {
+    if (_isDeleted) {
+      _showFastDialog(
+        title: "PDF Locked (Deleted Entry)",
+        content: "Deleted entries cannot be exported as PDF. Click Edit (no PIN required) to restore first.",
+      );
+      return;
+    }
     final validItems = _items.where((it) => it.product.name.trim().isNotEmpty && it.qty > 0).toList();
     if (validItems.isEmpty) {
       AppDialogs.showFastDialog(
@@ -4670,21 +4928,20 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     // 1. Hard Re-entrancy Guard (Stops duplicate saves)
     if (_isSaving || _isLoading) return;
 
-    // === STRICT OFFLINE SAVE BLOCK (PURE CLOUD LIVE) ===
-    if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
-      final recovered = await ServerConfigService.instance.checkConnectionNow();
-      if (!mounted) return;
-      if (!recovered) {
-        _isSaving = false;
-        setState(() {});
-        AppDialogs.showFastDialog(
-          context: context,
-          title: "Pure Cloud Disconnected",
-          content: "PURE CLOUD DISCONNECTED — CANNOT SAVE OFFLINE\n\nSaving sales invoices is strictly locked while disconnected from Supabase Cloud Server.",
-        );
-        return;
-      }
+    // 2. Strict Save vs Edit separation: Save NEVER overwrites an existing entry
+    if (!isEdit && _isExistingEntry) {
+      _showFastDialog(
+        title: "Existing Entry Loaded",
+        content: "You are viewing existing Sales Entry #${formatSaleDisplayNo(_entryNo)}.\n\nUse the Edit button to update it, or press New (F1) to create a fresh entry.",
+      );
+      return;
     }
+
+    // 3. STRICT OFFLINE READ-ONLY GUARD ("You're in offline")
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_sale')) {
+      return;
+    }
+    if (!mounted) return;
 
     _isSaving = true;
     if (mounted) setState(() {});
@@ -4704,6 +4961,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         _customerAccFocus.requestFocus();
         _isSaving = false;
         if (mounted) setState(() {});
+        AppLogger.instance.warn("VALIDATION_FAILED", "Account Name is mandatory. Save aborted.");
         _showFastDialog(
           title: "Validation Error",
           content: "Account Name is mandatory. Please enter Account Name before saving.",
@@ -4711,14 +4969,17 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         return;
       }
 
-      final validItems = _items.where((it) => it.product.name.trim().isNotEmpty).toList();
+      final validItems = _items.where((it) => it.product.name.trim().isNotEmpty && (it.qty > 0 || it.fQty > 0)).toList();
       if (validItems.isEmpty || _cachedValidationError != null) {
         _isSaving = false;
         if (mounted) setState(() {});
-        final errText = _cachedValidationError ?? "Please add at least one valid item before saving.";
-        _showFastDialog(title: "Incomplete Data", content: errText);
+        final errText = _cachedValidationError ?? "Cannot Save Empty Entry: Please add at least one line item with valid quantity before saving.";
+        AppLogger.instance.warn("VALIDATION_FAILED", "Save stopped: $errText");
+        _showFastDialog(title: "Cannot Save Empty Entry", content: errText);
         return;
       }
+
+      AppLogger.instance.info("VALIDATION_PASSED", "Sale Pre-save Validation Passed — Items: ${validItems.length}, Total: ₹${_netTotalCtrl.text}");
 
     // --- Statutory Schedule H1 / Schedule X / Narcotic Compliance Guard ---
     final regulatedItems = validItems.where((it) {
@@ -4838,15 +5099,31 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         }
       }
 
-      if (availableStock < requiredQty) {
+      // Query the physical database to get authoritative, up-to-the-millisecond stock across multi-terminal LAN updates
+      try {
+        final db = await DbHelper.instance.database;
+        final res = await db.rawQuery(
+          'SELECT SUM(current_stock) as cur_stock FROM stock_batches WHERE product_id = ? AND LOWER(TRIM(batch_number)) = LOWER(TRIM(?))',
+          [pId, batchNo],
+        );
+        if (res.isNotEmpty && res.first['cur_stock'] != null) {
+          availableStock = (res.first['cur_stock'] as num).toInt();
+        }
+      } catch (_) {}
+
+      final int existingOrigQty = isEdit ? (_originalInvoiceBatchQtys["$pId|$batchNo"] ?? _originalInvoiceBatchQtys["${matchingProduct?.id}|$batchNo"] ?? 0) : 0;
+      final int effectiveAvail = availableStock + existingOrigQty;
+
+      if (effectiveAvail < requiredQty) {
         final prodName = matchingProduct?.name ?? p.getProductMasterByName(pId)?.name ?? "Product";
-        zeroStockViolations.add("• $prodName (Batch: $batchNo) — Required: $requiredQty, Available Stock in Batch: $availableStock");
+        zeroStockViolations.add("• $prodName (Batch: $batchNo) — Required: $requiredQty, Available Stock in Batch: $effectiveAvail");
       }
     }
 
     if (zeroStockViolations.isNotEmpty) {
       _isSaving = false;
       if (mounted) setState(() {});
+      if (!mounted) return;
       await showDialog(
         context: context,
         builder: (ctx) => AlertDialog(
@@ -4902,6 +5179,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         if (!p.isAdminSessionActive()) {
           _isSaving = false;
           if (mounted) setState(() {});
+          if (!mounted) return;
           bool isUnlocked = await PinUnlockDialog.show(
             context,
             p,
@@ -5022,6 +5300,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     if (validationErrors.isNotEmpty) {
       _isSaving = false;
       if (mounted) setState(() {});
+      if (!mounted) return;
       AppDialogs.showFastDialog(
         context: context, 
         title: "Save Blocked: Incomplete Data", 
@@ -5135,46 +5414,11 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     try {
       DbHelper.setBillingActive(true);
       final days = int.tryParse(_daysCtrl.text) ?? 0;
-      final db = await DbHelper.instance.database;
-      // 1. DYNAMIC NUMBER CLAIMING & OVERWRITE PROTECTION (Only for NEW bills, not when editing)
-      String finalEntryNo = isEdit ? _entryNo : "";
-      if (!isEdit) {
-        _date = DateTime.now();
-        String rawText = _entryNo.replaceAll(RegExp(r'^(T\d+-|POS-\d+_)'), '').trim();
-        String requested = cleanEntryNo(rawText);
+      String finalEntryNo = isEdit ? cleanEntryNo(_entryNo) : cleanEntryNo(_entryNo);
 
-        final isCleanNum = RegExp(r'^\d+$').hasMatch(requested);
-        final currentNum = int.tryParse(requested) ?? 0;
-        final taken = await db.query('sales_invoices', where: 'entry_no = ?', whereArgs: [requested], limit: 1);
-
-        if (!isCleanNum || taken.isNotEmpty || currentNum == 0 || requested.isEmpty || requested == "AUTO") {
-          try {
-            if (ServerConfigService.instance.isConnected) {
-              final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
-                'sales_invoices',
-                p.selectedFinancialYear,
-              );
-              if (allocated != null && allocated > 0) {
-                requested = allocated.toString();
-              }
-            }
-
-            final localTaken = await db.query('sales_invoices', where: 'entry_no = ?', whereArgs: [requested], limit: 1);
-            if (localTaken.isNotEmpty) {
-              requested = await p.resolveGuaranteedNextEntryNo('sales_invoices', requested.isNotEmpty ? requested : "1", checkCloud: false);
-            }
-          } catch (_) {}
-        }
-
-        finalEntryNo = requested;
-        _entryNo = requested;
-        _entryNoCtrl.text = formatSaleDisplayNo(_entryNo);
-      }
-
-      // 2. Build the invoice object with the confirmed number and terminal ID
       final sale = SaleInvoice(
-        entryNo: finalEntryNo, 
-        date: _date,
+        entryNo: finalEntryNo,
+        date: isEdit ? _date : ServerConfigService.instance.serverIstNow,
         customerAcc: chosenPrimaryAcc,
         patient: chosenPatient,
         mobile: _mobileCtrl.text,
@@ -5193,15 +5437,18 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         secondaryAcc: secondaryAcc ?? "",
         secondaryAmt: secondaryAmt ?? 0.0,
         isPaid: isFullyPaid,
-        agent: p.salesSessions[p.activeSessionIdx]['agent']?.toString().isNotEmpty == true 
-               ? p.salesSessions[p.activeSessionIdx]['agent'].toString() 
+        agent: p.salesSessions[p.activeSessionIdx]['agent']?.toString().isNotEmpty == true
+               ? p.salesSessions[p.activeSessionIdx]['agent'].toString()
                : "Admin",
         expectingDate: _expectingDateCtrl.text,
         specialCustomerName: _specialCustomerNameCtrl.text,
         specialCustomerPhone: _specialCustomerPhoneCtrl.text,
         salesReturn: double.tryParse(_salesReturnCtrl.text) ?? 0.0,
         orderType: _orderType,
-        financialYear: p.selectedFinancialYear,
+        financialYear: _isExistingEntry
+            ? (_originalLoadedInvoice?.financialYear ?? p.selectedFinancialYear)
+            : p.selectedFinancialYear,
+        terminalId: ServerConfigService.instance.terminalId,
       );
 
       // Patient Registration Check (Ignores defaults and whitespace)
@@ -5242,133 +5489,69 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         }
       }
 
-      // Save to database
+      if (!mounted) return;
+      bool wasRestoredFromDeleted = false;
       try {
-        await p.saveSaleOnlineFirst(sale, isEditMode: isEdit);
+        final res = await PharmacyConvergenceHelper.saveOrEditSale(
+          context,
+          p,
+          sale,
+          isEditMode: isEdit,
+          expectedUpdatedAt: _loadedInvoiceUpdatedAt,
+          editReason: _isDeleted ? 'Restored & Edited from Sales Screen' : 'Manual Edit',
+        );
+        finalEntryNo = cleanEntryNo(res['entry_no']?.toString() ?? finalEntryNo);
+        wasRestoredFromDeleted = res['restored_from_deleted'] == true;
+        sale.entryNo = finalEntryNo;
+        _entryNo = finalEntryNo;
+        _entryNoCtrl.text = formatSaleDisplayNo(finalEntryNo);
         unawaited(ScheduleH1RegisterService.instance.logSaleTransaction(sale));
+      } on BlockingEntriesException catch (blk) {
+        if (mounted) {
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+        }
+        return;
       } catch (e) {
         if (!mounted) return;
+        final errStr = e.toString().toLowerCase();
+        final bool isRace = errStr.contains('race condition') || errStr.contains('insufficient stock') || errStr.contains('shortage') || errStr.contains('conflict');
         await AppDialogs.showFastDialog(
           context: context,
-          title: "Pure Cloud Live Save Failed",
-          content: "Unable to save bill to Cloud Server.\n\n${e.toString().replaceAll('Exception: ', '')}",
+          title: isRace ? "Stock / Concurrency Conflict" : "Save Failed",
+          content: "Unable to save bill.\n\n${e.toString().replaceAll('Exception: ', '')}",
         );
-        return; // Abort clearing form so user's typed items are preserved
+        return; // Preserve user's typed items
       }
       if (!mounted) return;
 
-      // Broadcast instant 1ms local network update to PC 2 and PC 3
-      final eventId = "EVT_${DateTime.now().microsecondsSinceEpoch}_${Random().nextInt(100000)}";
-      final invoiceMap = {
-        'entry_no': finalEntryNo,
-        'terminal_id': ServerConfigService.instance.terminalId,
-        'event_id': eventId,
-      };
-      final deductions = validItems.map((it) => {
-        'batch_id': it.product.batch,
-        'product_id': it.product.id,
-        'quantity_deducted': (it.qty + it.fQty) * it.packin,
-      }).toList();
-
-      LanSyncService.instance.broadcastEvent('SALE_SAVED', {
-        'event_id': eventId,
-        'entry_no': finalEntryNo,
-        'invoice': invoiceMap,
-        'batch_deductions': deductions,
-      });
-      LanSyncService.instance.broadcastEvent('SALE_COMPLETED', {
-        'event_id': eventId,
-        'entry_no': finalEntryNo,
-        'terminal_id': ServerConfigService.instance.terminalId,
-        'invoice': invoiceMap,
-        'batch_deductions': deductions,
-        'items': validItems.map((it) => {
-          'product_id': it.product.id,
-          'product_name': it.product.name,
-          'batch_number': it.product.batch,
-          'qty': it.qty,
-        }).toList(),
-      });
-
       unawaited(p.clearSaleDraft());
-
-      // Write edit history asynchronously in background without blocking UI thread
-      if (isEdit && _originalLoadedInvoice != null) {
-        unawaited(() async {
-          List<Map<String, dynamic>> completeOldSnapshot = _originalLoadedInvoice!.items.map((i) => {
-            'name': i.product.name,
-            'batch': i.product.batch,
-            'expiry': i.product.expiry,
-            'qty': i.qty,
-            'pack': i.product.packSize,
-            'mrp': i.mrp,
-            's_rate': i.sRate,
-            'disc_percent': i.discPercent,
-            'disc_amt': i.discAmt,
-            'gst_percent': i.gstPercent,
-            'total': i.total,
-          }).toList();
-
-          List<Map<String, dynamic>> completeNewSnapshot = validItems.map((i) => {
-            'name': i.product.name,
-            'batch': i.product.batch,
-            'expiry': i.product.expiry,
-            'qty': i.qty,
-            'pack': i.product.packSize,
-            'mrp': i.mrp,
-            's_rate': i.sRate,
-            'disc_percent': i.discPercent,
-            'disc_amt': i.discAmt,
-            'gst_percent': i.gstPercent,
-            'total': i.total,
-          }).toList();
-
-          await p.logEditHistory(
-            entryNo: finalEntryNo,
-            oldTotal: _originalLoadedInvoice!.grandTotal,
-            oldItemsJson: jsonEncode(completeOldSnapshot),
-            newItemsJson: jsonEncode(completeNewSnapshot),
-            reason: "Manual Edit",
-          );
-        }());
-      }
-
       SystemSound.play(SystemSoundType.alert);
-
       AppLogger.instance.info("BUSINESS", "[SAVE_COMPLETED] Sales Entry #${formatSaleDisplayNo(finalEntryNo)} ($finalEntryNo) saved successfully.");
 
-      final bool bgSyncEnabled = ServerConfigService.instance.bgSyncOnSave;
-      if (bgSyncEnabled) {
+      if (ServerConfigService.instance.bgSyncOnSave) {
         unawaited(() async {
           DeltaSyncService.instance.triggerBackgroundSync(forcePostSave: true);
           SupabaseSyncService.instance.triggerInstantSync();
         }());
       }
 
-      final savedInvoiceSnapshot = SaleInvoice(
-        entryNo: finalEntryNo,
-        date: _date,
-        customerAcc: chosenPrimaryAcc,
-        patient: chosenPatient,
-        doctor: chosenDoctor,
-        mobile: _mobileCtrl.text.trim(),
-        items: List<SaleItem>.from(validItems),
-        subTotal: sub,
-        discount: discAmt,
-        grandTotal: finalGrandTotal,
-        taxType: _gstType == 1 ? "Gst" : "Non Gst",
-      );
+      final savedInvoiceSnapshot = sale;
 
+      await _refreshRecentSalesList();
       if (mounted) {
         _isDirty = false;
         final messenger = ScaffoldMessenger.of(context);
-        PureCloudService.recordSavedSequence('sales_invoices', finalEntryNo, fy: p.selectedFinancialYear, prefix: ServerConfigService.instance.terminalPrefix);
         final optimisticNext = PureCloudService.calculateOptimisticNextNo(finalEntryNo);
-        await _resetPage(force: true, nextEntryNo: optimisticNext);
+        await _resetPage(force: true, nextEntryNo: isEdit ? null : optimisticNext);
         if (!mounted) return;
         messenger.showSnackBar(
           SnackBar(
-            content: Text(autoPrint ? "Entry Saved & Printing..." : "Entry Saved", style: const TextStyle(fontWeight: FontWeight.bold)),
+            content: Text(
+              wasRestoredFromDeleted
+                  ? "Deleted Entry #$finalEntryNo Restored & Updated!"
+                  : (autoPrint ? "Entry #$finalEntryNo Saved & Printing..." : (isEdit ? "Entry #$finalEntryNo Updated!" : "Entry #$finalEntryNo Saved")),
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
             backgroundColor: Colors.green.shade800,
             behavior: SnackBarBehavior.floating,
             margin: const EdgeInsets.only(bottom: 50, left: 10, right: 1000),
@@ -5388,8 +5571,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     } catch (e) {
       if (mounted) {
         _showFastDialog(
-            title: "Save Failed",
-            content: "An error occurred while saving: $e"
+          title: "Save Failed",
+          content: "An error occurred while saving: $e",
         );
       }
     } finally {
@@ -5406,93 +5589,83 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     }
   }
 
-
-  // --- NEW: DELETE SALE METHOD ---
+  // --- NEW: SOFT-VOID DELETE SALE METHOD ---
   void _deleteSale() async {
     AppLogger.instance.info("USER_ACTION", "[DELETE_CLICKED] Delete requested for Sales Entry #${formatSaleDisplayNo(_entryNo)} ($_entryNo)");
 
     if (_isDeleting || _isSaving || _isLoading) return;
-
-    // === STRICT OFFLINE DELETE BLOCK (PURE CLOUD LIVE) ===
-    if (ServerConfigService.instance.isPureCloud && !ServerConfigService.instance.isConnected) {
+    if (!_isExistingEntry) {
+      _showFastDialog(title: "Invalid Operation", content: "Cannot delete a new, unsaved entry.");
+      return;
+    }
+    if (_isDeleted) {
       _showFastDialog(
-        title: "Pure Cloud Disconnected",
-        content: "PURE CLOUD DISCONNECTED — CANNOT DELETE OFFLINE\n\nDeleting transactions is strictly locked while disconnected from Supabase Cloud Server.",
+        title: "Already Deleted",
+        content: "Sales Entry #${formatSaleDisplayNo(_entryNo)} is already marked as Deleted.",
       );
       return;
     }
 
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+    if (!mounted) return;
+
+    final p = Provider.of<PharmacyProvider>(context, listen: false);
+    final allowed = await PharmacyConvergenceHelper.verifyDeletePermission(
+      context,
+      p,
+      entryDate: _date,
+      fromAnalysisOrReport: false,
+      entryLabel: 'Sales #${formatSaleDisplayNo(_entryNo)}',
+    );
+    if (!allowed || !mounted) return;
+
     _isDeleting = true;
-
     try {
-      if (!_isExistingEntry) {
-        _showFastDialog(title: "Invalid Operation", content: "Cannot delete a new, unsaved entry.");
-        return;
-      }
-
-      // 1. Prior-day check: Entries before today are sealed and cannot be deleted
-      if (_isBeforeToday) {
-        _showFastDialog(
-          title: "Locked Historical Entry",
-          content: "Sales Entry #$_entryNo was created on ${DateFormat('dd/MM/yyyy').format(_date)} (prior to today).\n\nHistorical records are sealed to protect daily closing, accounting, and GST integrity and cannot be deleted.",
-        );
-        return;
-      }
-
-      final p = Provider.of<PharmacyProvider>(context, listen: false);
-
-      // 2. Same-day entries: Single manual delete is completely FREE without master password
       final confirmed = await _showFastDialog(
-          title: "Delete Entry?",
-          content: "Are you sure you want to delete Sales Entry $_entryNo? This will restore the stock and mark the entry as deleted.",
-          isYesNo: true,
-          initialFocusIdx: 2
+        title: "Delete Sales Entry?",
+        content: "Are you sure you want to delete Sales Entry #${formatSaleDisplayNo(_entryNo)}?\n\nStock will be restored and the entry will remain visible with a red strikethrough (Deleted).",
+        isYesNo: true,
+        initialFocusIdx: 2,
       );
+      if (!mounted || confirmed != true) return;
+
+      setState(() => _isLoading = true);
+      DbHelper.setBillingActive(true);
+      try {
+        await PharmacyConvergenceHelper.voidDocumentOnlineFirst(
+          context,
+          p,
+          table: 'sales_invoices',
+          entryNo: _entryNo,
+          expectedUpdatedAt: _loadedInvoiceUpdatedAt,
+        );
+      } on BlockingEntriesException catch (blk) {
+        if (mounted) {
+          await PharmacyConvergenceHelper.showBlockingEntriesDialog(context, blk);
+        }
+        return;
+      } finally {
+        DbHelper.setBillingActive(false);
+      }
+
+      AppLogger.instance.info("BUSINESS", "[DELETE_COMPLETED] Sales Entry #${formatSaleDisplayNo(_entryNo)} ($_entryNo) marked as DELETED.");
+      await _refreshRecentSalesList();
       if (!mounted) return;
 
-      if (confirmed == true) {
-        setState(() => _isLoading = true);
-        try {
-          final oldItems = await p.getCurrentInvoiceItems(_entryNo);
-          final oldItemsJson = jsonEncode(oldItems);
-          final oldTotal = double.tryParse(_netTotalCtrl.text) ?? 0.0;
-          final staffId = _agentCtrl.text.trim().isNotEmpty ? _agentCtrl.text.trim() : "Admin";
-
-          await p.logEditHistory(
-            entryNo: _entryNo,
-            oldTotal: oldTotal,
-            oldItemsJson: oldItemsJson,
-            newItemsJson: jsonEncode([]),
-            reason: "DELETED by $staffId: Sales Entry #$_entryNo marked as deleted",
-          );
-
-          _isExistingEntry = false;
-          _originalLoadedInvoice = null;
-          _loadedInvoiceUpdatedAt = "";
-          if (PureCloudService.instance.isActive) {
-            await PureCloudService.instance.deleteDocument(
-              table: 'sales_invoices',
-              itemsTable: 'sales_items',
-              foreignKey: 'invoice_no',
-              entryNo: _entryNo,
-            );
-          }
-          await p.deleteSale(_entryNo);
-          AppLogger.instance.info("BUSINESS", "[DELETE_COMPLETED] Sales Entry #${formatSaleDisplayNo(_entryNo)} ($_entryNo) marked as DELETED.");
-          if (!mounted) return;
-          p.logAudit('DELETE_SALE', 'Sales Entry $_entryNo deleted by $staffId.', userId: staffId);
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text("Entry Deleted Successfully"), backgroundColor: Colors.red)
-            );
-            _isDirty = false;
-            await _resetPage(force: true);
-          }
-        } catch (e) {
-          if (mounted) _showFastDialog(title: "Delete Failed", content: "Error: $e");
-        }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Entry Marked as Deleted (Stock Restored)"), backgroundColor: Colors.red),
+      );
+      _isDirty = false;
+      await _loadSaleData(_entryNo);
+    } catch (e) {
+      if (mounted) {
+        _showFastDialog(
+          title: "Delete Failed",
+          content: e.toString().replaceAll('Exception: ', ''),
+        );
       }
     } finally {
+      DbHelper.setBillingActive(false);
       _isDeleting = false;
       if (mounted) setState(() => _isLoading = false);
     }
@@ -5841,6 +6014,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         _originalInvoiceBatchQtys.clear();
         _originalLoadedInvoice = null;
         _loadedInvoiceUpdatedAt = "";
+        _entryTerminalId = "";
         _originalItemSnapshots.clear();
         _highlightEdits = false;
         _specialOrderQtys.clear();
@@ -5999,27 +6173,11 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
 
                     if (_isDeleted)
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                        color: const Color(0xFF7F1D1D),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.delete_forever_rounded, color: Colors.amberAccent, size: 20),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                "🗑️ DELETED ENTRY: Sales Invoice #$_entryNo is marked as DELETED and is Read-Only.",
-                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13, letterSpacing: 0.5),
-                              ),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                              decoration: BoxDecoration(color: const Color(0xFF450A0A), borderRadius: BorderRadius.circular(4), border: Border.all(color: Colors.amberAccent)),
-                              child: const Text("READ-ONLY", style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 11)),
-                            ),
-                          ],
-                        ),
+                      DeletedEntryStyle.deletedEntryBanner(
+                        label: 'Sales Invoice',
+                        entryNo: formatSaleDisplayNo(_entryNo),
+                        terminalId: _entryTerminalId,
+                        onEditRestore: _editSale,
                       ),
 
                     if (_isBlankRecord)
@@ -6117,7 +6275,6 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                   _isNotificationHubMinimized
                       ? _buildMinimizedNotificationBadge()
                       : _buildOrderDrawerPanel(),
-                if (_isLoading) Container(color: Colors.black12, child: const Center(child: CircularProgressIndicator())),
               ],
             ),
           ),
@@ -6216,12 +6373,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     return ListenableBuilder(
       listenable: ServerConfigService.instance,
       builder: (_, __) {
-        final bool isPureCloud = ServerConfigService.instance.isPureCloud;
-        final bool isConnected = ServerConfigService.instance.isConnected;
-        final bool canOperate = !isPureCloud || isConnected;
-        bool canSave = canOperate && !_isDeleted && !_isImported && !_isExistingEntry;
-        bool canEdit = canOperate && _isExistingEntry && !_isDeleted && !_isImported;
-        bool canDelete = canOperate && _isExistingEntry && !_isDeleted && !_isImported;
+        final bool canOperate = !ServerConfigService.instance.isOfflineModeSelected &&
+            ServerConfigService.instance.isConnected;
+        final bool canSave = canOperate && !_isDeleted && !_isImported && !_isExistingEntry;
+        final bool canEdit = canOperate && _isExistingEntry && !_isImported; // Deleted entries CAN be edited (NO PIN)
+        final bool canDelete = canOperate && _isExistingEntry && !_isDeleted && !_isImported;
+        final bool canPrint = !_isDeleted;
 
         final c = AppColors.of(context);
         return Container(
@@ -6270,13 +6427,10 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                   ),
                 ),
               ),
-              if (_isDeleted)
-                Container(
-                  margin: const EdgeInsets.only(left: 8),
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                  decoration: BoxDecoration(color: const Color(0xFF7F1D1D), borderRadius: BorderRadius.circular(4)),
-                  child: const Text("DELETED", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10)),
-                ),
+              if (_isDeleted) ...[
+                const SizedBox(width: 8),
+                DeletedEntryStyle.deletedBadge(compact: false),
+              ],
             ],
           ),
           Expanded(
@@ -6293,35 +6447,36 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                       "Save (F6)",
                       canSave ? const Color(0xFF4CAF50) : Colors.grey.shade400,
                       textColor: canSave ? null : Colors.grey.shade400,
-                      onTap: canSave
-                          ? () => _saveSale(isEdit: false)
-                          : (_isExistingEntry
-                              ? _editSale
-                              : (!isConnected
-                                  ? () async {
-                                      final recovered = await ServerConfigService.instance.checkConnectionNow();
-                                      if (recovered && mounted) {
-                                        _saveSale(isEdit: false);
-                                      } else if (mounted) {
-                                        ScaffoldMessenger.of(context).showSnackBar(
-                                          const SnackBar(
-                                            content: Text("Reconnecting to Cloud... please wait."),
-                                            duration: Duration(seconds: 1),
-                                          ),
-                                        );
-                                      }
-                                    }
-                                  : null)),
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (_isExistingEntry) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text("Existing entry open — click Edit to update, or F1 for New.")),
+                            );
+                          }
+                          return;
+                        }
+                        if (_isDeleted) return;
+                        _saveSale(isEdit: false);
+                      },
                     ),
                     _topActionBtn(
                       Icons.edit_document,
-                      "Edit",
+                      _isDeleted ? "Edit / Restore" : "Edit",
                       canEdit ? Colors.orange : Colors.grey.shade400,
                       textColor: canEdit ? null : Colors.grey.shade400,
-                      onTap: canEdit ? _editSale : () {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(content: Text(_isExistingEntry ? "No changes made to edit." : "Select an existing sale to edit."), duration: const Duration(seconds: 2)),
-                        );
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (!_isExistingEntry) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text("Select an existing sale to edit."), duration: Duration(seconds: 2)),
+                            );
+                          }
+                          return;
+                        }
+                        _editSale();
                       },
                     ),
                     _topActionBtn(
@@ -6331,16 +6486,30 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                       onTap: _showFindDialog,
                     ),
                     _topActionBtn(Icons.storefront_rounded, "Wholesale (F3)", const Color(0xFF3F51B5), onTap: _openWholesaleAvailability),
-                    _topActionBtn(Icons.print_rounded, "Print (F12)", const Color(0xFF607D8B), onTap: _isExistingEntry ? _printSale : _saveAndPrintBill),
+                    _topActionBtn(
+                      Icons.print_rounded,
+                      "Print (F12)",
+                      canPrint ? const Color(0xFF607D8B) : Colors.grey.shade400,
+                      textColor: canPrint ? null : Colors.grey.shade400,
+                      onTap: canPrint ? (_isExistingEntry ? _printSale : _saveAndPrintBill) : null,
+                    ),
                     _topActionBtn(
                       Icons.delete_forever_rounded,
                       "Del",
                       canDelete ? const Color(0xFFD32F2F) : Colors.grey.shade400,
                       textColor: canDelete ? null : Colors.grey.shade400,
-                      onTap: canDelete ? _deleteSale : () {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text("Load an existing sale invoice first to delete."), duration: Duration(seconds: 2)),
-                        );
+                      onTap: () async {
+                        if (!await PharmacyConvergenceHelper.guardOnlineMutation(context)) return;
+                        if (!_isExistingEntry) {
+                          if (mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text("Load an existing sale invoice first to delete."), duration: Duration(seconds: 2)),
+                            );
+                          }
+                          return;
+                        }
+                        if (_isDeleted) return;
+                        _deleteSale();
                       },
                     ),
                     const SyncHealthBadge(),
@@ -6353,7 +6522,13 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                       tooltip: "More Options",
                       onSelected: (val) {
                         if (val == 'pdf') _exportToPdf();
-                        if (val == 'whatsapp') _shareInvoiceWhatsApp();
+                        if (val == 'whatsapp') {
+                          if (_isDeleted) {
+                            _showFastDialog(title: "Locked", content: "Deleted entries cannot be shared. Click Edit to restore first.");
+                          } else {
+                            _shareInvoiceWhatsApp();
+                          }
+                        }
                         if (val == 'export') _exportToExcel();
                         if (val == 'copy') _copySalesGridToClipboard();
                         if (val == 'paste') _pasteSalesGridFromClipboard();
@@ -6361,23 +6536,25 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                         if (val == 'sync_settings') _showSyncSettingsDialog();
                       },
                       itemBuilder: (ctx) => [
-                        const PopupMenuItem(
+                        PopupMenuItem(
                           value: 'pdf',
+                          enabled: canPrint,
                           child: Row(
                             children: [
-                              Icon(Icons.picture_as_pdf_rounded, color: Color(0xFFE53935), size: 20),
-                              SizedBox(width: 10),
-                              Text("Export PDF", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                              Icon(Icons.picture_as_pdf_rounded, color: canPrint ? const Color(0xFFE53935) : Colors.grey, size: 20),
+                              const SizedBox(width: 10),
+                              Text("Export PDF", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: canPrint ? null : Colors.grey)),
                             ],
                           ),
                         ),
                         PopupMenuItem(
                           value: 'whatsapp',
+                          enabled: canPrint,
                           child: Row(
                             children: [
                               _buildWhatsAppLogo(size: 20),
                               const SizedBox(width: 10),
-                              const Text("Share WhatsApp", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+                              Text("Share WhatsApp", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: canPrint ? null : Colors.grey)),
                             ],
                           ),
                         ),
@@ -6761,13 +6938,22 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     }
     try {
       final p = Provider.of<PharmacyProvider>(context, listen: false);
-      final reorderList = await p.getReorderSuggestions();
+      final reorderList = await p.getReorderSuggestions().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => [],
+      );
       if (!mounted) return;
 
-      final rawSpecial = await p.fetchSpecialOrders();
+      final rawSpecial = await p.fetchSpecialOrders().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => [],
+      );
       if (!mounted) return;
 
-      final Map<String, ProductRanking> rankingsMap = await p.getProductRankingsMap();
+      final Map<String, ProductRanking> rankingsMap = await p.getProductRankingsMap().timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => <String, ProductRanking>{},
+      );
 
       // Existing maps to preserve user toggles & order quantities
       final Map<dynamic, bool> existingUrgentOrdered = {for (var i in _urgentOrders) i['id']: i['ordered'] ?? false};
@@ -6899,7 +7085,10 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       }
     } catch (e) {
       debugPrint("Error loading notification data: $e");
-      if (mounted) setState(() => _isLoadingNotifications = false);
+    } finally {
+      if (mounted && _isLoadingNotifications) {
+        setState(() => _isLoadingNotifications = false);
+      }
     }
   }
 
@@ -7997,7 +8186,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
                             SizedBox(
-                              width: 255,
+                              width: 265,
                               child: _headerColumn("Entry No:", Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -8009,7 +8198,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                                   ),
                                   const SizedBox(width: 3),
                                   Container(
-                                    width: 70, height: 26,
+                                    width: 66, height: 26,
                                     padding: const EdgeInsets.symmetric(horizontal: 2),
                                     alignment: Alignment.center,
                                     decoration: BoxDecoration(
@@ -8020,28 +8209,27 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                                       ),
                                       borderRadius: BorderRadius.circular(3),
                                     ),
-                                    child: _isNavigating
-                                        ? SizedBox(
-                                            width: 14,
-                                            height: 14,
-                                            child: CircularProgressIndicator(strokeWidth: 1.8, valueColor: AlwaysStoppedAnimation<Color>(Colors.blue.shade700)),
-                                          )
-                                        : TextField(
-                                            controller: _entryNoCtrl,
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: _isDeleted ? const Color(0xFF7F1D1D) : Colors.black87),
-                                            decoration: const InputDecoration(
-                                              border: InputBorder.none,
-                                              isDense: true,
-                                              contentPadding: EdgeInsets.zero,
-                                            ),
-                                            onSubmitted: (typedNo) {
-                                              final clean = typedNo.trim();
-                                              if (clean.isNotEmpty) {
-                                                _loadSaleData(clean);
-                                              }
-                                            },
-                                          ),
+                                    child: TextField(
+                                      controller: _entryNoCtrl,
+                                      textAlign: TextAlign.center,
+                                      style: DeletedEntryStyle.textStyle(
+                                        isDeleted: _isDeleted,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                        color: Colors.black87,
+                                      ),
+                                      decoration: const InputDecoration(
+                                        border: InputBorder.none,
+                                        isDense: true,
+                                        contentPadding: EdgeInsets.zero,
+                                      ),
+                                      onSubmitted: (typedNo) {
+                                        final clean = typedNo.trim();
+                                        if (clean.isNotEmpty) {
+                                          _loadSaleData(clean);
+                                        }
+                                      },
+                                    ),
                                   ),
                                   const SizedBox(width: 3),
                                   FluentNavButton(
@@ -8050,6 +8238,10 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                                     isBusy: _isNavigating,
                                     onTap: _isNavigating ? null : () => _navigateEntry('next'),
                                   ),
+                                  if (_entryTerminalId.trim().isNotEmpty) ...[
+                                    const SizedBox(width: 4),
+                                    DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted),
+                                  ],
                                 ],
                               )),
                             ),
@@ -9322,7 +9514,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
           controller: _verticalGridScrollCtrl,
           padding: EdgeInsets.zero,
           itemExtent: 30.0,
-          itemCount: _items.length + (_isDeleted ? 0 : 1),
+          itemCount: _items.length + 1,
           itemBuilder: (ctx, i) => RepaintBoundary(
             child: i < _items.length ? _buildRow(i, billQuantities) : _buildEmptyRow(i),
           ),
@@ -9417,18 +9609,20 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                 ? const Color(0xFFF0F7FF)
                 : (isH1 ? Colors.red.shade50 : (row % 2 == 0 ? Colors.white : const Color(0xFFF9FAFB))));
 
-        return Container(
+        return DeletedEntryStyle.strikethroughRow(
+          isDeleted: _isDeleted,
+          child: Container(
           key: ValueKey("s_row_${it.uuid}"),
           height: 30,
           decoration: BoxDecoration(
-            color: rowBg,
+            color: _isDeleted ? Colors.transparent : rowBg,
             border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
           ),
           child: Row(
             children: [
-              _cell(row, 0, _isDeleted ? "" : "${row + 1}", _colWidths[0]!, align: TextAlign.center, color: rowDefaultColor),
-              _cell(row, 1, _isDeleted ? "" : "$liveRemStock", _colWidths[1]!, align: TextAlign.center, fontWeight: FontWeight.bold, color: remColor),
-              _cell(row, 2, _isDeleted ? "" : it.product.name.toUpperCase(), _colWidths[2]!, isInput: true, fontWeight: FontWeight.bold, color: rowNameColor, cellBg: (isNewRow || isProdMod) ? _editHighlightBg : null, onChanged: (v) {
+              _cell(row, 0, "${row + 1}", _colWidths[0]!, align: TextAlign.center, color: rowDefaultColor),
+              _cell(row, 1, "$liveRemStock", _colWidths[1]!, align: TextAlign.center, fontWeight: FontWeight.bold, color: remColor),
+              _cell(row, 2, it.product.name.toUpperCase(), _colWidths[2]!, isInput: true, fontWeight: FontWeight.bold, color: rowNameColor, cellBg: (isNewRow || isProdMod) ? _editHighlightBg : null, onChanged: (v) {
                 // Instantly allocate an independent Product object to prevent cross-row mutation
                 it.product = Product(
                   id: "",
@@ -9451,48 +9645,48 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                 _getGridCtrl(row, 5).clear();
                 _startProductSearch(v);
               }),
-              _cell(row, 3, _isDeleted ? "" : it.product.rack.toUpperCase(), _colWidths[3]!, align: TextAlign.center, color: rowDefaultColor),
-              _cell(row, 4, _isDeleted ? "" : _cleanBatch(it.product.batch).toUpperCase(), _colWidths[4]!, isInput: true, color: rowExpiryColor, cellBg: (isNewRow || isBatchMod) ? _editHighlightBg : null, onChanged: (v) {
+              _cell(row, 3, it.product.rack.toUpperCase(), _colWidths[3]!, align: TextAlign.center, color: rowDefaultColor),
+              _cell(row, 4, _cleanBatch(it.product.batch).toUpperCase(), _colWidths[4]!, isInput: true, color: rowExpiryColor, cellBg: (isNewRow || isBatchMod) ? _editHighlightBg : null, onChanged: (v) {
                 it.product.batch = v;
                 _startBatchSearch(row, v);
               }),
-              _cell(row, 5, _isDeleted ? "" : it.product.expiry, _colWidths[5]!, isInput: true, align: TextAlign.center, color: rowExpiryColor, hint: "MM/YY", onChanged: (v) {
+              _cell(row, 5, it.product.expiry, _colWidths[5]!, isInput: true, align: TextAlign.center, color: rowExpiryColor, hint: "MM/YY", onChanged: (v) {
                 it.product.expiry = v;
               }),
-              _cell(row, 6, _isDeleted ? "" : it.packin.toString(), _colWidths[6]!, align: TextAlign.right, color: Colors.blueGrey, isLocked: true),
-              _cell(row, 7, _isDeleted ? "" : it.qty.toString(), _colWidths[7]!, isInput: true, align: TextAlign.right, color: rowDefaultColor, cellBg: (isNewRow || isQtyMod) ? _editHighlightBg : null, onChanged: (v) {
+              _cell(row, 6, it.packin.toString(), _colWidths[6]!, align: TextAlign.right, color: Colors.blueGrey, isLocked: true),
+              _cell(row, 7, it.qty.toString(), _colWidths[7]!, isInput: true, align: TextAlign.right, color: rowDefaultColor, cellBg: (isNewRow || isQtyMod) ? _editHighlightBg : null, onChanged: (v) {
                 it.qty = int.tryParse(v) ?? 0;
                 _calculateItem(row);
               }),
               _cell(row, 8, "", _colWidths[8]!, align: TextAlign.center, isLocked: true,
-                customLabel: _isDeleted ? const SizedBox.shrink() : RichText(
+                customLabel: RichText(
                   text: TextSpan(
-                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold, fontFamily: 'Roboto'),
+                    style: DeletedEntryStyle.textStyle(isDeleted: _isDeleted, fontSize: 13, fontWeight: FontWeight.bold),
                     children: [
                       TextSpan(
                         text: "${it.qty ~/ (it.packin > 0 ? it.packin : 1)}",
-                        style: TextStyle(color: (it.qty ~/ (it.packin > 0 ? it.packin : 1)) > 0 ? Colors.green.shade700 : Colors.blueGrey),
+                        style: TextStyle(color: _isDeleted ? DeletedEntryStyle.redText : ((it.qty ~/ (it.packin > 0 ? it.packin : 1)) > 0 ? Colors.green.shade700 : Colors.blueGrey)),
                       ),
-                      const TextSpan(text: " / ", style: TextStyle(color: Colors.blueGrey)),
+                      TextSpan(text: " / ", style: TextStyle(color: _isDeleted ? DeletedEntryStyle.redText : Colors.blueGrey)),
                       TextSpan(
                         text: "${it.qty % (it.packin > 0 ? it.packin : 1)}",
-                        style: TextStyle(color: (it.qty % (it.packin > 0 ? it.packin : 1)) > 0 ? Colors.red.shade700 : Colors.blueGrey),
+                        style: TextStyle(color: _isDeleted ? DeletedEntryStyle.redText : ((it.qty % (it.packin > 0 ? it.packin : 1)) > 0 ? Colors.red.shade700 : Colors.blueGrey)),
                       ),
                     ],
                   ),
                 ),
               ),
-              _cell(row, 9, _isDeleted ? "" : ((it.product.mrp >= it.mrp && it.product.mrp > it.mrp * 1.5) ? it.product.mrp : (it.mrp * (it.packin > 0 ? it.packin : 1))).toStringAsFixed(2), _colWidths[9]!, align: TextAlign.right, color: rowDefaultColor),
-              _cell(row, 10, _isDeleted ? "" : it.mrp.toStringAsFixed(2), _colWidths[10]!, align: TextAlign.right, color: rowDefaultColor),
-              _cell(row, 11, _isDeleted ? "" : it.discPercent.toStringAsFixed(2), _colWidths[11]!, isInput: true, align: TextAlign.right, color: rowDefaultColor, cellBg: (isNewRow || isDiscMod) ? _editHighlightBg : null, onChanged: (v) {
+              _cell(row, 9, ((it.product.mrp >= it.mrp && it.product.mrp > it.mrp * 1.5) ? it.product.mrp : (it.mrp * (it.packin > 0 ? it.packin : 1))).toStringAsFixed(2), _colWidths[9]!, align: TextAlign.right, color: rowDefaultColor),
+              _cell(row, 10, it.mrp.toStringAsFixed(2), _colWidths[10]!, align: TextAlign.right, color: rowDefaultColor),
+              _cell(row, 11, it.discPercent.toStringAsFixed(2), _colWidths[11]!, isInput: true, align: TextAlign.right, color: rowDefaultColor, cellBg: (isNewRow || isDiscMod) ? _editHighlightBg : null, onChanged: (v) {
                 it.discPercent = double.tryParse(v) ?? 0;
                 _calculateItem(row);
               }),
-              _cell(row, 12, _isDeleted ? "" : it.discAmt.toStringAsFixed(2), _colWidths[12]!, align: TextAlign.right, color: rowDefaultColor),
-              _cell(row, 13, _isDeleted ? "" : ((_gstType == 1 ? TaxCalculator.roundGstPercent(it.gstPercent) : 0.0) % 1 == 0 ? (_gstType == 1 ? TaxCalculator.roundGstPercent(it.gstPercent) : 0.0).toInt().toString() : (_gstType == 1 ? TaxCalculator.roundGstPercent(it.gstPercent) : 0.0).toStringAsFixed(1)), _colWidths[13]!, align: TextAlign.right, color: rowDefaultColor),
-              _cell(row, 14, _isDeleted ? "" : it.total.toStringAsFixed(2), _colWidths[14]!, align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blue.shade900),
-              _cell(row, 15, (_showProfitColumn && !_isDeleted) ? profit.toStringAsFixed(2) : "", _colWidths[15]!, align: TextAlign.right, color: profit >= 0 ? Colors.green.shade700 : Colors.red),
-              _isDeleted ? SizedBox(width: _colWidths[16]!) : Container(
+              _cell(row, 12, it.discAmt.toStringAsFixed(2), _colWidths[12]!, align: TextAlign.right, color: rowDefaultColor),
+              _cell(row, 13, ((_gstType == 1 ? TaxCalculator.roundGstPercent(it.gstPercent) : 0.0) % 1 == 0 ? (_gstType == 1 ? TaxCalculator.roundGstPercent(it.gstPercent) : 0.0).toInt().toString() : (_gstType == 1 ? TaxCalculator.roundGstPercent(it.gstPercent) : 0.0).toStringAsFixed(1)), _colWidths[13]!, align: TextAlign.right, color: rowDefaultColor),
+              _cell(row, 14, it.total.toStringAsFixed(2), _colWidths[14]!, align: TextAlign.right, fontWeight: FontWeight.bold, color: Colors.blue.shade900),
+              _cell(row, 15, _showProfitColumn ? profit.toStringAsFixed(2) : "", _colWidths[15]!, align: TextAlign.right, color: profit >= 0 ? Colors.green.shade700 : Colors.red),
+              Container(
                 width: _colWidths[16]!,
                 alignment: Alignment.center,
                 child: Row(
@@ -9517,6 +9711,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
               ),
             ],
           ),
+        ),
         );
       },
     );
@@ -9672,7 +9867,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         }
 
         const bool isEntryLocked = false;
-        bool isActuallyInput = isInput && !_isDeleted && !isEntryLocked && !isLocked;
+        bool isActuallyInput = isInput && !isEntryLocked && !isLocked;
         bool renderAsTextField = isActuallyInput;
 
         Color? bg;
@@ -9682,12 +9877,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
         bool isModifiedCell = (cellBg != null);
         bool hasProduct = row < _items.length && _items[row].product.name.trim().isNotEmpty;
-        bool isQtyZero = (!_isDeleted && hasProduct && col == 7 && (_items[row].qty <= 0 || ctrl.text.trim() == "0" || (double.tryParse(ctrl.text.trim()) ?? 0) <= 0));
+        bool isQtyZero = (hasProduct && col == 7 && (_items[row].qty <= 0 || ctrl.text.trim() == "0" || (double.tryParse(ctrl.text.trim()) ?? 0) <= 0));
 
         bool isHighlightedProduct = _highlightedRowIndices.contains(row);
 
         final provider = Provider.of<PharmacyProvider>(context, listen: false);
-        final ruleStyle = (row < _items.length && !_isDeleted) ? _evalSalesRuleStyle(provider, _items[row], col, val) : null;
+        final ruleStyle = (row < _items.length) ? _evalSalesRuleStyle(provider, _items[row], col, val) : null;
 
         if (_errorCells[row]?.contains(col) == true || isQtyZero) {
           bg = Colors.red.shade100;
@@ -9706,17 +9901,19 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         } else if (isLocked) {
           bg = const Color(0xFFF1F5F9);
         } else {
-          bg = (row % 2 == 0) ? Colors.white : const Color(0xFFF8FAFC);
+          bg = _isDeleted ? Colors.transparent : ((row % 2 == 0) ? Colors.white : const Color(0xFFF8FAFC));
           if (isFocused && isActuallyInput) {
             bg = const Color(0xFFEFF6FF);
           }
         }
 
-        Color textColor = (ruleStyle != null)
-            ? ruleStyle.text
-            : ((color == Colors.blueGrey || color == Colors.grey || color == null)
-                ? Colors.black
-                : color);
+        Color textColor = _isDeleted
+            ? DeletedEntryStyle.redText
+            : ((ruleStyle != null)
+                ? ruleStyle.text
+                : ((color == Colors.blueGrey || color == Colors.grey || color == null)
+                    ? Colors.black
+                    : color));
 
         Widget cellContent = renderAsTextField
             ? ErpGridTextField(
@@ -9841,7 +10038,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                   }
                 },
                 textCapitalization: (col == 5 || col == 11) ? TextCapitalization.none : TextCapitalization.characters,
-                style: TextStyle(fontSize: 14, fontWeight: fontWeight ?? FontWeight.bold, color: textColor),
+                style: DeletedEntryStyle.textStyle(
+                  isDeleted: _isDeleted,
+                  fontSize: 14,
+                  fontWeight: fontWeight ?? FontWeight.bold,
+                  color: textColor,
+                ),
                 decoration: InputDecoration(isDense: true, border: InputBorder.none, contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4), hintText: hint, hintStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.normal, color: Colors.grey)),
               )
             : Container(
@@ -9851,7 +10053,16 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: align == TextAlign.right ? CrossAxisAlignment.end : (align == TextAlign.center ? CrossAxisAlignment.center : CrossAxisAlignment.start),
                   children: [
-                    customLabel ?? Text(val.toUpperCase(), style: TextStyle(fontSize: 12.5, color: textColor, fontWeight: fontWeight ?? FontWeight.w700), overflow: TextOverflow.ellipsis),
+                    customLabel ?? Text(
+                      val.toUpperCase(),
+                      style: DeletedEntryStyle.textStyle(
+                        isDeleted: _isDeleted,
+                        fontSize: 12.5,
+                        color: textColor,
+                        fontWeight: fontWeight ?? FontWeight.w700,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
                     if (subValue != null && subValue.isNotEmpty)
                       Text(subValue, style: const TextStyle(fontSize: 10, color: Colors.blueGrey, fontWeight: FontWeight.bold)),
                   ],
@@ -10351,18 +10562,23 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     });
   }
 
-  Widget _buildFooter() => Container(height: 168, color: const Color(0xFFF1F5F9), padding: const EdgeInsets.all(6), child: Row(children: [
-    Expanded(flex: 2, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [_footerTitle("Recent Entries:", color: Colors.blue.shade800), _footerTableHdr([{'title': 'Entry No', 'flex': 2}, {'title': 'Total', 'flex': 2, 'align': Alignment.centerRight}]), Expanded(child: _buildRecentInvoicesList())] )),
-    const SizedBox(width: 8),
+  Widget _buildFooter() => Container(
+    height: 180, 
+    color: const Color(0xFFF1F5F9), 
+    padding: const EdgeInsets.all(6), 
+    child: Row(children: [
+      Expanded(flex: 2, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [_footerTitle("Recent Entries:", color: Colors.blue.shade800), _footerTableHdr([{'title': 'Entry No', 'flex': 2}, {'title': 'PC', 'flex': 2, 'align': Alignment.center}, {'title': 'Total', 'flex': 2, 'align': Alignment.centerRight}]), Expanded(child: _buildRecentInvoicesList())] )),
+      const SizedBox(width: 8),
 
-    Expanded(flex: 5, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [_footerTitle(_activeGenericName.isNotEmpty ? "Generic Availability Helper (${_activeGenericName.toUpperCase()}):" : "Generic Availability Helper:", color: Colors.blue.shade800), _footerTableHdr([{'title': 'Medicine Name', 'flex': 4}, {'title': 'Pack', 'flex': 1, 'align': Alignment.center}, {'title': 'Generic Name', 'flex': 4}, {'title': 'Strips/Loose', 'flex': 2, 'align': Alignment.center}, {'title': 'Stock', 'flex': 1, 'align': Alignment.centerRight}]), Expanded(child: _buildAlternativesList())])),
-    const SizedBox(width: 8),
+      Expanded(flex: 5, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [_footerTitle(_activeGenericName.isNotEmpty ? "Generic Availability Helper (${_activeGenericName.toUpperCase()}):" : "Generic Availability Helper:", color: Colors.blue.shade800), _footerTableHdr([{'title': 'Medicine Name', 'flex': 4}, {'title': 'Pack', 'flex': 1, 'align': Alignment.center}, {'title': 'Generic Name', 'flex': 4}, {'title': 'Strips/Loose', 'flex': 2, 'align': Alignment.center}, {'title': 'Stock', 'flex': 1, 'align': Alignment.centerRight}]), Expanded(child: _buildAlternativesList())])),
+      const SizedBox(width: 8),
 
-    Expanded(flex: 4, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [_footerTitle("Previous History", color: Colors.blue.shade800), _footerTableHdr([{'title': 'Date', 'flex': 2}, {'title': 'Inv', 'flex': 1}, {'title': 'Qty', 'flex': 1, 'align': Alignment.centerRight}, {'title': 'MRP', 'flex': 2, 'align': Alignment.centerRight}, {'title': 'Rate', 'flex': 2, 'align': Alignment.centerRight}, {'title': 'D%', 'flex': 1, 'align': Alignment.centerRight}]), Expanded(child: _buildProductHistoryList())])),
-    const SizedBox(width: 8),
+      Expanded(flex: 4, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [_footerTitle("Previous History", color: Colors.blue.shade800), _footerTableHdr([{'title': 'Date', 'flex': 2}, {'title': 'Inv', 'flex': 1}, {'title': 'Qty', 'flex': 1, 'align': Alignment.centerRight}, {'title': 'MRP', 'flex': 2, 'align': Alignment.centerRight}, {'title': 'Rate', 'flex': 2, 'align': Alignment.centerRight}, {'title': 'D%', 'flex': 1, 'align': Alignment.centerRight}]), Expanded(child: _buildProductHistoryList())])),
+      const SizedBox(width: 8),
 
-    _buildQuickActions()
-  ]));
+      _buildQuickActions()
+    ]),
+  );
 
   void _onGenericAltSelected(Product p) {
     int row = _focusedRowIndex;
@@ -10510,8 +10726,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
             height: 22,
             decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade100))),
             child: Row(children: [
-              Expanded(flex: 2, child: Padding(padding: const EdgeInsets.only(left: 4), child: Text(dateStr, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)))),
-              Expanded(flex: 1, child: Text(h['entry_no'].toString(), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))),
+              Expanded(flex: 2, child: Padding(padding: const EdgeInsets.only(left: 4), child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: Text(dateStr, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600))))),
+              Expanded(flex: 1, child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: Text(h['entry_no'].toString(), style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)))),
               Expanded(flex: 1, child: Container(alignment: Alignment.centerRight, child: Text(h['qty'].toString(), style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)))),
               Expanded(flex: 2, child: Container(alignment: Alignment.centerRight, child: Text(double.tryParse(h['mrp'].toString())?.toStringAsFixed(2) ?? "0.00", style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)))),
               Expanded(flex: 2, child: Container(alignment: Alignment.centerRight, child: Text(double.tryParse(h['s_rate'].toString())?.toStringAsFixed(2) ?? "0.00", style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Colors.blue)))),
@@ -10523,55 +10739,151 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     );
   }
 
-  Widget _footerTitle(String title, {Color color = Colors.blue}) => Padding(padding: const EdgeInsets.only(bottom: 4), child: Text(title, style: TextStyle(color: color, fontSize: 11.5, fontWeight: FontWeight.bold)));
+  Widget _footerTitle(String title, {Color color = Colors.blue}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: color, fontSize: 11.5, fontWeight: FontWeight.bold),
+            ),
+          ),
+          if (title.contains("Recent") || title.contains("Invoices")) ...[
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+              decoration: BoxDecoration(
+                color: Colors.green.shade50,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: Colors.green.shade400, width: 0.6),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 5,
+                    height: 5,
+                    decoration: const BoxDecoration(color: Colors.green, shape: BoxShape.circle),
+                  ),
+                  const SizedBox(width: 3),
+                  Text(
+                    "LIVE",
+                    style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.bold, color: Colors.green.shade800),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
   Widget _footerTableHdr(List<Map<String, dynamic>> cols) => Container(height: 20, color: const Color(0xFF424242), child: Row(children: cols.map((c) => Expanded(flex: c['flex'] ?? 1, child: Container(padding: const EdgeInsets.symmetric(horizontal: 4), alignment: c['align'] ?? Alignment.centerLeft, child: Text(c['title'], style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.bold))))).toList()));
 
   Widget _buildRecentInvoicesList() {
-    final p = Provider.of<PharmacyProvider>(context);
-    final Set<String> seenNos = {};
-    final sales = p.sales.where((s) => !s.isDeleted && seenNos.add(cleanEntryNo(s.entryNo))).take(15).toList();
+    return Selector<PharmacyProvider, List<SaleInvoice>>(
+      selector: (_, p) => p.sales,
+      builder: (context, salesList, child) {
+        final source = _recentSalesIncludingDeleted.isNotEmpty ? _recentSalesIncludingDeleted : salesList;
+        final Set<String> seenNos = {};
+        final sales = source.where((s) => seenNos.add(cleanEntryNo(s.entryNo))).take(25).toList();
 
-    if (sales.isEmpty) {
-      return Container(
-        decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade300), color: Colors.white),
-        alignment: Alignment.center,
-        child: const Text("No Recent Entries", style: TextStyle(color: Color(0xFF1E293B), fontSize: 12, fontWeight: FontWeight.bold))
-      );
-    }
-
-    return Container(
-      decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade300), color: Colors.white),
-      child: ListView.builder(
-        itemCount: sales.length,
-        itemBuilder: (ctx, i) {
-          final inv = sales[i];
-          final displayNo = formatSaleDisplayNo(inv.entryNo);
-          return InkWell(
-            onTap: () async {
-              if (_isExistingEntry && _isDirty) {
-                bool? discard = await _promptDiscardChanges();
-                if (discard != true) return;
-              }
-              _loadSaleData(inv.entryNo);
-            },
-            child: Container(
-              height: 22,
-              decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade100))),
-              child: Row(children: [
-                Expanded(flex: 2, child: Padding(padding: const EdgeInsets.only(left: 4), child: Text(displayNo, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)))),
-                Expanded(flex: 2, child: Container(padding: const EdgeInsets.only(right: 4), alignment: Alignment.centerRight, child: Text(inv.grandTotal.toStringAsFixed(2), style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: Colors.blue.shade800)))),
-              ]),
-            ),
+        if (sales.isEmpty) {
+          return Container(
+            decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade300), color: Colors.white),
+            alignment: Alignment.center,
+            child: const Text("No Recent Entries", style: TextStyle(color: Color(0xFF1E293B), fontSize: 12, fontWeight: FontWeight.bold))
           );
-        },
-      ),
+        }
+
+        return Container(
+          decoration: BoxDecoration(border: Border.all(color: Colors.grey.shade300), color: Colors.white),
+          child: ListView.builder(
+            itemCount: sales.length,
+            itemBuilder: (ctx, i) {
+              final inv = sales[i];
+              final displayNo = formatSaleDisplayNo(inv.entryNo);
+              return InkWell(
+                onTap: () async {
+                  if (_isExistingEntry && _isDirty) {
+                    bool? discard = await _promptDiscardChanges();
+                    if (discard != true) return;
+                  }
+                  _loadSaleData(inv.entryNo);
+                },
+                child: DeletedEntryStyle.strikethroughRow(
+                  isDeleted: inv.isDeleted,
+                  child: Container(
+                    height: 22,
+                    decoration: BoxDecoration(border: Border(bottom: BorderSide(color: Colors.grey.shade100))),
+                    child: Row(children: [
+                      Expanded(
+                        flex: 2,
+                        child: Padding(
+                          padding: const EdgeInsets.only(left: 4),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  displayNo,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: DeletedEntryStyle.textStyle(
+                                    isDeleted: inv.isDeleted,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: Colors.black87,
+                                  ),
+                                ),
+                              ),
+                              if (inv.isDeleted) ...[
+                                const SizedBox(width: 2),
+                                DeletedEntryStyle.deletedBadge(),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 2,
+                        child: Center(
+                          child: DeletedEntryStyle.terminalBadge(inv.terminalId, isDeleted: inv.isDeleted),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 2,
+                        child: Container(
+                          padding: const EdgeInsets.only(right: 4),
+                          alignment: Alignment.centerRight,
+                          child: Text(
+                            inv.grandTotal.toStringAsFixed(2),
+                            style: DeletedEntryStyle.textStyle(
+                              isDeleted: inv.isDeleted,
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.blue.shade800,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ]),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      },
     );
   }
 
 
   Widget _buildQuickActions() {
-    final bool readOnly = _isDeleted;
-
     return Container(
       width: 280,
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -10594,13 +10906,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                   child: Container(
                     height: 22,
                     decoration: BoxDecoration(
-                      color: readOnly ? Colors.grey.shade100 : Colors.white,
+                      color: Colors.white,
                       border: Border.all(color: Colors.blue.shade300, width: 1.5),
                       borderRadius: BorderRadius.circular(4)
                     ),
                     child: TextField(
                       controller: _rcvdAmtCtrl,
-                      readOnly: readOnly,
                       focusNode: _rcvdAmtFocus,
                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
                       inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.]'))],
@@ -10609,7 +10920,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                         _markDirty();
                         _calculateFooter();
                       },
-                      onSubmitted: readOnly ? null : (_) {
+                      onSubmitted: (_) {
                         _calculateFooter();
                         if (!_isRcvdAmtConfirmed) {
                           setState(() {
@@ -10699,7 +11010,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
   Widget _quickRow(String label, TextEditingController ctrl, {TextEditingController? pctCtrl, bool readOnly = false}) {
     const bool isLocked = false;
-    final bool isReadOnly = readOnly || _isDeleted || isLocked;
+    final bool isReadOnly = readOnly || isLocked;
 
     return Padding(
         padding: const EdgeInsets.only(bottom: 1),
@@ -10836,11 +11147,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         final seq = ++querySeq;
         isSearching.value = true;
         try {
-          final results = await provider.searchSalesInvoices(
+          final results = await PharmacyConvergenceHelper.searchSalesIncludingDeleted(
             patient: patientCtrl.text,
             doctor: doctorCtrl.text,
             mobile: mobileCtrl.text,
             billValue: billValueCtrl.text,
+            entryNo: entryNoCtrl.text,
           );
           if (!mounted || seq != querySeq) return;
           searchResults.value = results;
@@ -10892,7 +11204,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                     ],
                   ),
                   content: SizedBox(
-                width: 650,
+                width: 700,
                 child: SingleChildScrollView(
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -10931,6 +11243,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                             });
                           }
                         },
+                        onChanged: (_) => runQuery(),
                       ),
                       const SizedBox(height: 8),
                       _buildFindRow(
@@ -10972,11 +11285,12 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                               child: const Row(
                                 children: [
                                   SizedBox(width: 75, child: Text("Entry No", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                                  SizedBox(width: 60, child: Text("PC", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
                                   SizedBox(width: 85, child: Text("Date", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
                                   Expanded(flex: 2, child: Text("Patient", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
                                   Expanded(flex: 2, child: Text("Doctor", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
-                                  SizedBox(width: 95, child: Text("Mobile", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
-                                  SizedBox(width: 85, child: Text("Total", textAlign: TextAlign.right, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                                  SizedBox(width: 90, child: Text("Mobile", style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
+                                  SizedBox(width: 80, child: Text("Total", textAlign: TextAlign.right, style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold))),
                                 ],
                               ),
                             ),
@@ -10998,7 +11312,9 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                                         itemCount: list.length,
                                         itemBuilder: (ctx, i) {
                                           final row = list[i];
-                                          final String entryNo = row['entry_no']?.toString() ?? '';
+                                          final String entryNo = formatSaleDisplayNo(row['entry_no']?.toString() ?? '');
+                                          final String pcId = row['terminal_id']?.toString() ?? '';
+                                          final bool isRowDeleted = (row['is_deleted'] == 1 || row['is_deleted'] == true || row['is_deleted'] == '1');
                                           String dtStr = "";
                                           try {
                                             final dt = DateTime.tryParse(row['date']?.toString() ?? '');
@@ -11019,21 +11335,56 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                                                 }
                                               });
                                             },
-                                            child: Container(
-                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                                              decoration: BoxDecoration(
-                                                color: i % 2 == 0 ? Colors.white : Colors.blue.shade50.withValues(alpha: 0.4),
-                                                border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
-                                              ),
-                                              child: Row(
-                                                children: [
-                                                  SizedBox(width: 75, child: Text(entryNo, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.blue))),
-                                                  SizedBox(width: 85, child: Text(dtStr, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),
-                                                  Expanded(flex: 2, child: Text(patStr, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis)),
-                                                  Expanded(flex: 2, child: Text(docStr, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
-                                                  SizedBox(width: 95, child: Text(mobStr, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600))),
-                                                  SizedBox(width: 85, child: Text("₹${totalVal.toStringAsFixed(2)}", textAlign: TextAlign.right, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold))),
-                                                ],
+                                            child: DeletedEntryStyle.strikethroughRow(
+                                              isDeleted: isRowDeleted,
+                                              child: Container(
+                                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                                decoration: BoxDecoration(
+                                                  color: isRowDeleted
+                                                      ? Colors.transparent
+                                                      : (i % 2 == 0 ? Colors.white : Colors.blue.shade50.withValues(alpha: 0.4)),
+                                                  border: Border(bottom: BorderSide(color: Colors.grey.shade200, width: 0.5)),
+                                                ),
+                                                child: Row(
+                                                  children: [
+                                                    SizedBox(
+                                                      width: 75,
+                                                      child: Row(
+                                                        mainAxisSize: MainAxisSize.min,
+                                                        children: [
+                                                          Flexible(
+                                                            child: Text(
+                                                              entryNo,
+                                                              overflow: TextOverflow.ellipsis,
+                                                              style: DeletedEntryStyle.textStyle(
+                                                                isDeleted: isRowDeleted,
+                                                                fontSize: 12,
+                                                                fontWeight: FontWeight.bold,
+                                                                color: Colors.blue,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                          if (isRowDeleted) ...[
+                                                            const SizedBox(width: 2),
+                                                            DeletedEntryStyle.deletedBadge(),
+                                                          ],
+                                                        ],
+                                                      ),
+                                                    ),
+                                                    SizedBox(
+                                                      width: 60,
+                                                      child: Align(
+                                                        alignment: Alignment.centerLeft,
+                                                        child: DeletedEntryStyle.terminalBadge(pcId, isDeleted: isRowDeleted),
+                                                      ),
+                                                    ),
+                                                    SizedBox(width: 85, child: Text(dtStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600))),
+                                                    Expanded(flex: 2, child: Text(patStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis)),
+                                                    Expanded(flex: 2, child: Text(docStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis)),
+                                                    SizedBox(width: 90, child: Text(mobStr, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.w600))),
+                                                    SizedBox(width: 80, child: Text("₹${totalVal.toStringAsFixed(2)}", textAlign: TextAlign.right, style: DeletedEntryStyle.textStyle(isDeleted: isRowDeleted, fontSize: 12, fontWeight: FontWeight.bold))),
+                                                  ],
+                                                ),
                                               ),
                                             ),
                                           );
@@ -11346,19 +11697,19 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                   height: 380,
                   child: ListView(
                     children: const [
-                      _ShortcutRowWidget("F1", "Show Hotkeys Cheat-Sheet"),
-                      _ShortcutRowWidget("Shift + F1 / Ctrl + N", "New Invoice / Reset Form"),
-                      _ShortcutRowWidget("F2", "Focus Patient / Customer Name"),
+                      _ShortcutRowWidget("F1", "New Invoice / Reset Form"),
+                      _ShortcutRowWidget("Shift + F1 / Ctrl + F1", "Show Hotkeys Cheat-Sheet"),
+                      _ShortcutRowWidget("F2 / F7", "Focus Patient / Customer Name"),
                       _ShortcutRowWidget("F3", "Wholesale Stock Directory"),
                       _ShortcutRowWidget("F4", "Jump to Product Item Grid"),
-                      _ShortcutRowWidget("F5", "Substitute Generic Salt Finder"),
-                      _ShortcutRowWidget("F6", "Dynamic UPI Payment QR Checkout"),
-                      _ShortcutRowWidget("F7", "Fast Save & Thermal Invoice Print"),
+                      _ShortcutRowWidget("F5 / Shift + F2", "Substitute Generic Salt Finder"),
+                      _ShortcutRowWidget("F6 / F10", "Save Invoice (New Record)"),
                       _ShortcutRowWidget("F8", "Focus Cash Received Amount"),
                       _ShortcutRowWidget("F9", "Invoice PDF Preview & Export"),
-                      _ShortcutRowWidget("F10", "Save Invoice / Edit Record"),
                       _ShortcutRowWidget("F11", "Hold Billing Session & Switch Workspace"),
                       _ShortcutRowWidget("F12", "Express Save & Print Bill"),
+                      _ShortcutRowWidget("Ctrl + Q", "Dynamic UPI Payment QR Checkout"),
+                      _ShortcutRowWidget("Ctrl + D", "Quick Repeat Previous Bill (Clone Items)"),
                       _ShortcutRowWidget("Ctrl + 1", "Product Purchase History"),
                       _ShortcutRowWidget("Ctrl + 2", "Product Sales History"),
                       _ShortcutRowWidget("Ctrl + L", "Product Stock Movement Ledger"),
@@ -12244,9 +12595,34 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
   // =========================================================================
   // F2 SALES HISTORY DIALOG - Spawns as true floating Windows OS window (Matching YesPlus ERP)
   // =========================================================================
-  void _openHistoryWindow(String productName, bool isSales) {
+  String _getActiveProductId() {
+    final p = Provider.of<PharmacyProvider>(context, listen: false);
+    if (_searchList.value.isNotEmpty) {
+      final safeIdx = _searchIdx.value.clamp(0, _searchList.value.length - 1);
+      return _searchList.value[safeIdx].id;
+    }
+    int row = _focusedRowIndex;
+    if (row >= 0 && row < _items.length && _items[row].product.id.trim().isNotEmpty) {
+      return _items[row].product.id.trim();
+    }
+    final name = _getActiveProductName().trim();
+    if (name.isNotEmpty) {
+      final matches = p.searchProducts(name, includeGenerics: false);
+      if (matches.isNotEmpty) return matches.first.id;
+    }
+    return "";
+  }
+
+  void _openHistoryWindow(String productName, bool isSales, {String? productId}) {
     if (productName.trim().isEmpty) return;
-    spawnOSWindow(isSales ? "sales_history" : "purchase_history", productName.trim());
+    final resolvedId = (productId != null && productId.trim().isNotEmpty)
+        ? productId.trim()
+        : _getActiveProductId();
+    spawnOSWindow(
+      isSales ? "sales_history" : "purchase_history",
+      productName.trim(),
+      productId: resolvedId.isNotEmpty ? resolvedId : null,
+    );
   }
 
   Future<void> _showH1DrugWarningDialog(String productName, String schedule) async {

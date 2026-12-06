@@ -83,6 +83,15 @@ class DailySnapshotService extends ChangeNotifier {
         } catch (bErr) {
           debugPrint("[DailySnapshot] Nightly physical backup notice: $bErr");
         }
+
+        // Nightly SQLite Index & Storage Optimization
+        try {
+          final db = await DbHelper.instance.database;
+          await db.execute('PRAGMA optimize;');
+          debugPrint("[DailySnapshot] ⚡ PRAGMA optimize executed: SQLite query planners & indexes optimized.");
+        } catch (optErr) {
+          debugPrint("[DailySnapshot] PRAGMA optimize note: $optErr");
+        }
       } catch (e, stack) {
         debugPrint("[DailySnapshot] Error in midnight snapshot execution: $e\n$stack");
       }
@@ -96,8 +105,13 @@ class DailySnapshotService extends ChangeNotifier {
     return await generateAndPushSnapshot(date: DateTime.now());
   }
 
+  /// Generates full snapshot, writes to local SQLite, and optionally pushes to Supabase Cloud
+  Future<Map<String, dynamic>> generateLocalSnapshot({DateTime? date}) async {
+    return await generateAndPushSnapshot(date: date, pushToCloud: false);
+  }
+
   /// Generates full snapshot, writes to local SQLite, and pushes to Supabase Cloud
-  Future<Map<String, dynamic>> generateAndPushSnapshot({DateTime? date}) async {
+  Future<Map<String, dynamic>> generateAndPushSnapshot({DateTime? date, bool pushToCloud = true}) async {
     if (_isSnapshotting) {
       debugPrint("[DailySnapshot] Snapshot already in progress, returning latest.");
       return _latestSnapshot ?? {};
@@ -294,18 +308,19 @@ class DailySnapshotService extends ChangeNotifier {
 
       _latestSnapshot = snapshotMap;
 
-      // 7. Push to Supabase Cloud
-      final bool cloudPushed = await _pushSnapshotToCloud(snapshotMap);
-      if (cloudPushed) {
-        await db.update(
-          'daily_store_snapshots',
-          {'is_synced': 1, 'synced_at': DateTime.now().toIso8601String()},
-          where: 'id = ?',
-          whereArgs: [snapshotId],
-        );
+      // 7. Push to Supabase Cloud (only when explicitly requested)
+      if (pushToCloud) {
+        final bool cloudPushed = await _pushSnapshotToCloud(snapshotMap);
+        if (cloudPushed) {
+          await db.update(
+            'daily_store_snapshots',
+            {'is_synced': 1, 'synced_at': DateTime.now().toIso8601String()},
+            where: 'id = ?',
+            whereArgs: [snapshotId],
+          );
+        }
+        SyncEventBus.instance.notifyTableChanged('daily_store_snapshots');
       }
-
-      SyncEventBus.instance.notifyTableChanged('daily_store_snapshots');
       return snapshotMap;
     } catch (e, stack) {
       debugPrint("[DailySnapshot] Error generating snapshot: $e\n$stack");

@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/pharmacy_provider.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../providers/app_provider.dart';
 import '../../widgets/advanced_filter.dart';
 import '../../widgets/erp_tooltip.dart';
+import '../../widgets/pin_unlock_dialog.dart';
 import '../../utils/app_formatters.dart';
 import '../../utils/theme_constants.dart';
 import '../../utils/pack_unit_converter.dart';
@@ -216,8 +218,53 @@ class _StockListReportScreenState extends State<StockListReportScreen> {
     );
   }
 
-  void _confirmDeleteProduct(BuildContext context, Product product) {
-    showDialog(context: context, builder: (ctx) => AlertDialog(title: const Text("Delete Product?"), content: Text("Are you sure you want to delete '${product.name}'? This will remove it from inventory."), actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")), ElevatedButton(onPressed: () async { await Provider.of<PharmacyProvider>(context, listen: false).deleteProduct(product.id); if (ctx.mounted) { Navigator.pop(ctx); ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("'${product.name}' deleted."), backgroundColor: Colors.red)); } }, style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white), child: const Text("DELETE"))]));
+  Future<void> _confirmDeleteProduct(BuildContext context, Product product) async {
+    final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'delete_product_${product.id}')) {
+      return;
+    }
+    if (!context.mounted) return;
+
+    final isUnlocked = await PinUnlockDialog.show(
+      context,
+      provider,
+      title: "Authorize Product Deletion",
+      message: "Enter Master Security PIN to delete '${product.name}'.",
+    );
+    if (!isUnlocked || !context.mounted) return;
+
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Delete Product?"),
+        content: Text("Are you sure you want to delete '${product.name}'? This will remove it from inventory."),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text("CANCEL")),
+          ElevatedButton(
+            onPressed: () async {
+              try {
+                await PharmacyConvergenceHelper.deleteProductOnlineFirst(context, provider, product.id);
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text("'${product.name}' deleted."), backgroundColor: Colors.red),
+                  );
+                }
+              } catch (e) {
+                if (ctx.mounted) Navigator.pop(ctx);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(e.toString()), backgroundColor: Colors.red.shade800),
+                  );
+                }
+              }
+            },
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red, foregroundColor: Colors.white),
+            child: const Text("DELETE"),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildSummaryRow(List<Product> products) {

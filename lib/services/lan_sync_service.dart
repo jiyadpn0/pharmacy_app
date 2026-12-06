@@ -224,7 +224,7 @@ class LanSyncService {
     if (_processedEvents.length > 1000) {
       _processedEvents.remove(_processedEvents.first);
     }
-    unawaited(DbHelper.instance.markEventProcessed(cleanId, 'LAN_EVENT'));
+    unawaited(DbHelper.instance.markEventProcessed(cleanId, 'LAN_EVENT').catchError((_) {}));
     applyAction();
   }
 
@@ -246,7 +246,7 @@ class LanSyncService {
       if (_processedEvents.length > 1000) {
         _processedEvents.remove(_processedEvents.first);
       }
-      unawaited(DbHelper.instance.markEventProcessed(eventId, 'REALTIME_EVENT'));
+      unawaited(DbHelper.instance.markEventProcessed(eventId, 'REALTIME_EVENT').catchError((_) {}));
       validRows.add(row);
     }
     if (validRows.isNotEmpty) {

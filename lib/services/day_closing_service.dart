@@ -184,10 +184,10 @@ class DayClosingService {
         SELECT 
           COUNT(*) as total_invoices,
           SUM(grand_total) as total_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'cash' THEN grand_total ELSE 0 END) as cash_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'upi' OR LOWER(payment_mode) = 'online' THEN grand_total ELSE 0 END) as upi_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'card' THEN grand_total ELSE 0 END) as card_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'credit' THEN grand_total ELSE 0 END) as credit_sales
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'cash' THEN grand_total ELSE 0 END) as cash_sales,
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'upi' OR LOWER(COALESCE(customer_acc, payment_mode)) = 'online' THEN grand_total ELSE 0 END) as upi_sales,
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'card' THEN grand_total ELSE 0 END) as card_sales,
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'credit' OR is_paid = 0 THEN grand_total ELSE 0 END) as credit_sales
         FROM sales_invoices
         WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL)
       ''', [dateStr]);
@@ -211,16 +211,16 @@ class DayClosingService {
       final terminalRes = await db.rawQuery('''
         SELECT 
           COALESCE(NULLIF(TRIM(terminal_id), ''), 'POS-01') as terminal_id,
-          COALESCE(NULLIF(TRIM(done_by), ''), 'Cashier') as staff_name,
+          COALESCE(NULLIF(TRIM(agent), ''), 'Cashier') as staff_name,
           COUNT(*) as total_invoices,
           SUM(grand_total) as total_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'cash' THEN grand_total ELSE 0 END) as cash_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'upi' OR LOWER(payment_mode) = 'online' THEN grand_total ELSE 0 END) as upi_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'card' THEN grand_total ELSE 0 END) as card_sales,
-          SUM(CASE WHEN LOWER(payment_mode) = 'credit' THEN grand_total ELSE 0 END) as credit_sales
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'cash' THEN grand_total ELSE 0 END) as cash_sales,
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'upi' OR LOWER(COALESCE(customer_acc, payment_mode)) = 'online' THEN grand_total ELSE 0 END) as upi_sales,
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'card' THEN grand_total ELSE 0 END) as card_sales,
+          SUM(CASE WHEN LOWER(COALESCE(customer_acc, payment_mode)) = 'credit' OR is_paid = 0 THEN grand_total ELSE 0 END) as credit_sales
         FROM sales_invoices
         WHERE date(date) = ? AND (is_deleted = 0 OR is_deleted IS NULL)
-        GROUP BY COALESCE(NULLIF(TRIM(terminal_id), ''), 'POS-01'), COALESCE(NULLIF(TRIM(done_by), ''), 'Cashier')
+        GROUP BY COALESCE(NULLIF(TRIM(terminal_id), ''), 'POS-01'), COALESCE(NULLIF(TRIM(agent), ''), 'Cashier')
         ORDER BY terminal_id ASC
       ''', [dateStr]);
 
@@ -399,14 +399,14 @@ class DayClosingService {
       notes: notes,
     );
 
-    // 2. Persist to day_closing_records
+    // 3. Persist to day_closing_records
     await db.insert(
       'day_closing_records',
       finalSummary.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
 
-    // 3. Update cloud daily snapshot asynchronously
+    // 4. Update cloud daily snapshot asynchronously
     unawaited(() async {
       try {
         await DailySnapshotService.instance.generateAndPushSnapshot(date: date);

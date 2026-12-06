@@ -7,6 +7,7 @@ import 'package:excel/excel.dart' as ex;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import '../../providers/pharmacy_convergence_helper.dart';
 import '../../providers/pharmacy_provider.dart';
 import '../../utils/theme_constants.dart';
 import '../../services/buy_planning_service.dart';
@@ -238,6 +239,10 @@ class _ReorderAssistantScreenState extends State<ReorderAssistantScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text("All selected products have order quantity 0."), backgroundColor: Colors.orange),
       );
+      return;
+    }
+
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'reorder_save_po')) {
       return;
     }
 

@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:provider/provider.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
+import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/pharmacy_provider.dart';
+import '../utils/theme_constants.dart';
 
 class PdfVisualMapperDialog extends StatefulWidget {
   final String currentSupplier;
@@ -81,6 +83,12 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
   double _canvasScale = 1.25;
   bool _showFloatingTags = true;
 
+  final ScrollController _previewHorizCtrl = ScrollController();
+  final ScrollController _previewVertCtrl = ScrollController();
+
+  List<Map<String, String>>? _cachedExtractedRows;
+  String? _cachedExtractionSignature;
+
   final List<String> allHeadings = [
     'Product', 'Batch', 'Exp', 'Qty', 'Fqty', 'Packing',
     'Prate', 'Mrp', 'Product Code',
@@ -100,6 +108,13 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
         _pickAndParsePdf();
       }
     });
+  }
+
+  @override
+  void dispose() {
+    _previewHorizCtrl.dispose();
+    _previewVertCtrl.dispose();
+    super.dispose();
   }
 
   bool _isFieldDisabled(String field) {
@@ -185,11 +200,11 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
 
     try {
       final file = File(_selectedFilePath!);
-      if (!file.existsSync()) {
+      if (!await file.exists()) {
         throw "File does not exist: $_selectedFilePath";
       }
 
-      final bytes = file.readAsBytesSync();
+      final bytes = await file.readAsBytes();
       if (bytes.isEmpty) {
         throw "Downloaded PDF file is empty (0 bytes).";
       }
@@ -238,19 +253,13 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
         throw "No selectable text found in this PDF.";
       }
 
+      if (!mounted) return;
       setState(() {
         _pages = parsedPages;
+        _cachedExtractedRows = null;
+        _cachedExtractionSignature = null;
         _restoreSavedOrAutoLayout();
       });
-
-      if (widget.initialFilePath != null && !widget.isEditMode) {
-        final rows = _extractStructuredRows();
-        if (rows.isNotEmpty) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            _confirmAndSaveTemplate();
-          });
-        }
-      }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Error: $e"), backgroundColor: Colors.red));
@@ -460,8 +469,13 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
   List<Map<String, String>> _extractStructuredRows() {
     if (_pages.isEmpty || _fieldBoundaries.isEmpty) return [];
 
-    List<Map<String, String>> extractedRows = [];
     final sortedFields = _fieldBoundaries.values.toList()..sort((a, b) => a.left.compareTo(b.left));
+    final sig = '${_selectedFilePath ?? ''}|${_pages.length}|${_topBound.toStringAsFixed(2)}|${_bottomBound.toStringAsFixed(2)}|${sortedFields.map((b) => '${b.field}:${b.left.toStringAsFixed(2)}:${b.right.toStringAsFixed(2)}').join(',')}';
+    if (_cachedExtractionSignature == sig && _cachedExtractedRows != null) {
+      return _cachedExtractedRows!;
+    }
+
+    List<Map<String, String>> extractedRows = [];
 
     double parseVal(String? s) => double.tryParse((s ?? "").replaceAll(RegExp(r'[^0-9.]'), '')) ?? 0.0;
 
@@ -611,6 +625,8 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
       }
     }
 
+    _cachedExtractionSignature = sig;
+    _cachedExtractedRows = extractedRows;
     return extractedRows;
   }
 
@@ -760,6 +776,9 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
     );
 
     final provider = Provider.of<PharmacyProvider>(context, listen: false);
+    if (!await PharmacyConvergenceHelper.guardOnlineMutation(context, opKey: 'save_pdf_mapping')) {
+      return;
+    }
     if (widget.isEditMode && widget.mappingIndex != null) {
       await provider.updateImportMapping(widget.mappingIndex!, mapping);
     } else {
@@ -779,6 +798,7 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final c = AppColors.of(context);
     final page = _pages.isNotEmpty ? _pages[_currentPageIdx] : null;
     final extractedRows = _extractStructuredRows();
     final sortedFields = _fieldBoundaries.values.toList()..sort((a, b) => a.left.compareTo(b.left));
@@ -793,8 +813,12 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
         return KeyEventResult.ignored;
       },
       child: Dialog(
+      backgroundColor: c.cardBg,
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border),
+      ),
       child: Container(
         width: MediaQuery.of(context).size.width * 0.96,
         height: MediaQuery.of(context).size.height * 0.94,
@@ -810,11 +834,11 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
                   children: [
                     Text(
                       widget.isEditMode ? "Edit Visual PDF Template" : "Visual PDF Column Mapper",
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: c.primaryText),
                     ),
                     Text(
                       "Supplier: ${widget.currentSupplier.isEmpty ? 'Wholesaler' : widget.currentSupplier}",
-                      style: TextStyle(fontSize: 11, color: Colors.blueGrey.shade700),
+                      style: TextStyle(fontSize: 11, color: c.secondaryText),
                     ),
                   ],
                 ),
@@ -889,9 +913,9 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: Colors.grey.shade100,
+                color: c.headerBg,
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: Colors.grey.shade300),
+                border: Border.all(color: c.border),
               ),
               child: SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
@@ -913,10 +937,14 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
                             duration: const Duration(milliseconds: 150),
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                             decoration: BoxDecoration(
-                              color: isActive ? color : (isMapped ? color.withValues(alpha: 0.18) : (isDisabled ? Colors.grey.shade200 : Colors.white)),
+                              color: isActive
+                                  ? color
+                                  : (isMapped
+                                      ? color.withValues(alpha: 0.18)
+                                      : (isDisabled ? c.headerBg : c.surface)),
                               borderRadius: BorderRadius.circular(16),
                               border: Border.all(
-                                color: isDisabled ? Colors.grey.shade400 : color,
+                                color: isDisabled ? c.border : color,
                                 width: isActive ? 2.2 : 1.0,
                               ),
                               boxShadow: isActive ? [BoxShadow(color: color.withValues(alpha: 0.35), blurRadius: 4, offset: const Offset(0, 2))] : null,
@@ -932,8 +960,8 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
                                     fontSize: 11,
                                     fontWeight: FontWeight.bold,
                                     color: isDisabled
-                                        ? Colors.grey.shade600
-                                        : (isActive ? Colors.white : (isMapped ? color : Colors.black87)),
+                                        ? c.secondaryText
+                                        : (isActive ? Colors.white : (isMapped ? color : c.primaryText)),
                                   ),
                                 ),
                                 if (isMapped) ...[
@@ -980,9 +1008,9 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
                     flex: 6,
                     child: Container(
                       decoration: BoxDecoration(
-                        color: Colors.grey.shade300,
+                        color: c.isDark ? c.background : Colors.grey.shade300,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.grey.shade400),
+                        border: Border.all(color: c.border),
                       ),
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
@@ -1003,9 +1031,9 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
                     flex: 5,
                     child: Container(
                       decoration: BoxDecoration(
-                        color: Colors.white,
+                        color: c.surface,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.grey.shade300),
+                        border: Border.all(color: c.border),
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1013,79 +1041,80 @@ class _PdfVisualMapperDialogState extends State<PdfVisualMapperDialog> {
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                             decoration: BoxDecoration(
-                              color: Colors.blueGrey.shade50,
+                              color: c.tableHeaderBg,
                               borderRadius: const BorderRadius.vertical(top: Radius.circular(8)),
-                              border: Border(bottom: BorderSide(color: Colors.grey.shade300)),
+                              border: Border(bottom: BorderSide(color: c.border)),
                             ),
                             child: Row(
                               children: [
-                                const Icon(Icons.table_chart_rounded, size: 18, color: Colors.blueGrey),
+                                Icon(Icons.table_chart_rounded, size: 18, color: c.secondaryText),
                                 const SizedBox(width: 8),
-                                const Text("EXTRACTED PURCHASES PREVIEW", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                                Text("EXTRACTED PURCHASES PREVIEW", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: c.primaryText)),
                                 const Spacer(),
-                                Text("${extractedRows.length} Items Detected", style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: Colors.blue.shade900)),
+                                Text(
+                                  "${extractedRows.length} Items Detected",
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: c.isDark ? Colors.lightBlueAccent : Colors.blue.shade900,
+                                  ),
+                                ),
                               ],
                             ),
                           ),
                           Expanded(
                             child: _fieldBoundaries.isEmpty
-                                ? const Center(
+                                ? Center(
                               child: Text(
                                 "Click any heading above to map your first column.",
-                                style: TextStyle(color: Colors.grey, fontSize: 12),
+                                style: TextStyle(color: c.secondaryText, fontSize: 12),
                               ),
                             )
-                                : Builder(
-                                    builder: (context) {
-                                      final ScrollController horizCtrl = ScrollController();
-                                      final ScrollController vertCtrl = ScrollController();
-                                      return Scrollbar(
-                                        controller: horizCtrl,
+                                : Scrollbar(
+                                    controller: _previewHorizCtrl,
+                                    thumbVisibility: true,
+                                    thickness: 10,
+                                    radius: const Radius.circular(5),
+                                    child: SingleChildScrollView(
+                                      controller: _previewHorizCtrl,
+                                      scrollDirection: Axis.horizontal,
+                                      child: Scrollbar(
+                                        controller: _previewVertCtrl,
                                         thumbVisibility: true,
-                                        thickness: 10,
-                                        radius: const Radius.circular(5),
+                                        thickness: 8,
                                         child: SingleChildScrollView(
-                                          controller: horizCtrl,
-                                          scrollDirection: Axis.horizontal,
-                                          child: Scrollbar(
-                                            controller: vertCtrl,
-                                            thumbVisibility: true,
-                                            thickness: 8,
-                                            child: SingleChildScrollView(
-                                              controller: vertCtrl,
-                                              scrollDirection: Axis.vertical,
-                                              child: DataTable(
-                                  headingRowHeight: 32,
-                                  dataRowMinHeight: 24,
-                                  dataRowMaxHeight: 28,
-                                  horizontalMargin: 8,
-                                  columnSpacing: 12,
-                                  headingRowColor: WidgetStateProperty.all(Colors.grey.shade100),
-                                  columns: sortedFields.map((b) {
-                                    return DataColumn(
-                                      label: Text(
-                                        b.field.toUpperCase(),
-                                        style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: b.color),
+                                          controller: _previewVertCtrl,
+                                          scrollDirection: Axis.vertical,
+                                          child: DataTable(
+                                            headingRowHeight: 32,
+                                            dataRowMinHeight: 24,
+                                            dataRowMaxHeight: 28,
+                                            horizontalMargin: 8,
+                                            columnSpacing: 12,
+                                            headingRowColor: WidgetStateProperty.all(c.tableHeaderBg),
+                                            columns: sortedFields.map((b) {
+                                              return DataColumn(
+                                                label: Text(
+                                                  b.field.toUpperCase(),
+                                                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: b.color),
+                                                ),
+                                              );
+                                            }).toList(),
+                                            rows: extractedRows.map((r) {
+                                              return DataRow(
+                                                cells: sortedFields.map((b) {
+                                                  String val = r[b.field] ?? "";
+                                                  return DataCell(
+                                                    Text(val.isEmpty ? "-" : val, style: TextStyle(fontSize: 10, color: c.primaryText)),
+                                                  );
+                                                }).toList(),
+                                              );
+                                            }).toList(),
+                                          ),
+                                        ),
                                       ),
-                                    );
-                                  }).toList(),
-                                  rows: extractedRows.map((r) {
-                                    return DataRow(
-                                      cells: sortedFields.map((b) {
-                                        String val = r[b.field] ?? "";
-                                        return DataCell(
-                                          Text(val.isEmpty ? "-" : val, style: const TextStyle(fontSize: 10)),
-                                        );
-                                      }).toList(),
-                                    );
-                                  }).toList(),
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
-                    ),
+                                    ),
+                                  ),
                   ),
                         ],
                       ),
