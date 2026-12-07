@@ -46,8 +46,10 @@ class ServerConfigService extends ChangeNotifier {
   static const String _keyTerminalConfigured = 'terminal_id_configured';
   static const String _keyComputerName = 'computer_registered_name';
 
-  static const String _defaultSupabaseUrl = 'https://megmcfgqaosmqzvlirbt.supabase.co';
-  static const String _defaultSupabaseAnonKey = 'sb_publishable_wKR8f4Vlcd5R3o4QCCuA1w_ZsXlVLsS';
+  static const String _defaultSupabaseUrl = 'https://xspeibmvkpgdfjmexefd.supabase.co';
+  static const String _defaultSupabaseAnonKey = 'sb_publishable__F1xjOzhGFhK_LdwD_r-Tw_I161akMJ';
+  // Retired projects: any counter still saved on one of these is moved to the current default.
+  static const List<String> _retiredProjectRefs = ['megmcfgqaosmqzvlirbt', 'awnfbjvvvtdzcluekwjl'];
 
   bool _isServerModeEnabled = true;
   bool _isLanSyncEnabled = true;
@@ -477,7 +479,7 @@ class ServerConfigService extends ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       _supabaseUrl = cleanServerUrl(prefs.getString(_keySupabaseUrl) ?? _defaultSupabaseUrl);
       _supabaseAnonKey = prefs.getString(_keySupabaseAnonKey) ?? _defaultSupabaseAnonKey;
-      if (_supabaseUrl.isEmpty || _supabaseUrl.contains('megmcfgqaosmqzvlirbt')) {
+      if (_supabaseUrl.isEmpty || _retiredProjectRefs.any(_supabaseUrl.contains)) {
         _supabaseUrl = _defaultSupabaseUrl;
         _supabaseAnonKey = _defaultSupabaseAnonKey;
         await prefs.setString(_keySupabaseUrl, _supabaseUrl);

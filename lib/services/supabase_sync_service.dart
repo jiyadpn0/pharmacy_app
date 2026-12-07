@@ -8872,8 +8872,13 @@ BEGIN
   END IF;
 END $$;
 -- app_versions is read-only for clients: update-policy rows are written only by the owner.
-GRANT SELECT ON public.app_versions TO anon, authenticated;
-REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+DO $$
+BEGIN
+  IF to_regclass('public.app_versions') IS NOT NULL THEN
+    GRANT SELECT ON public.app_versions TO anon, authenticated;
+    REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+  END IF;
+END $$;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
 
