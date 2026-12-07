@@ -2266,7 +2266,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     }
 
     if (_footerDiscPctFocus.hasFocus) {
-      if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter || key == LogicalKeyboardKey.tab) {
+      // Only Enter saves; Tab must never post a purchase (it updates stock).
+      if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter) {
         if (!_isExistingEntry) {
           _promptSave();
         }
@@ -4618,6 +4619,41 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       );
 
       if (validSupplier.isEmpty) {
+        // Never create a supplier silently: a typo would split the supplier ledger.
+        final lower = supplierInput.toLowerCase();
+        final similar = p.suppliers
+            .where((s) => s.toLowerCase().contains(lower.substring(0, lower.length < 3 ? lower.length : 3)))
+            .take(5)
+            .toList();
+        if (!mounted) return;
+        final bool create = await showDialog<bool>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: const Text('Supplier not in your list'),
+                content: Text(
+                  '"$supplierInput" does not match any supplier.'
+                  '${similar.isEmpty ? '' : '\n\nDid you mean:\n• ${similar.join('\n• ')}'}'
+                  '\n\nCreate it as a NEW supplier?',
+                ),
+                actions: [
+                  TextButton(
+                    autofocus: true,
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('No, fix the name'),
+                  ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text('Yes, create new'),
+                  ),
+                ],
+              ),
+            ) ??
+            false;
+        if (!mounted) return;
+        if (!create) {
+          _supplierFocus.requestFocus();
+          return;
+        }
         p.addSupplier(supplierInput);
       }
 

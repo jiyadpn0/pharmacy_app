@@ -3959,6 +3959,11 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     }
   }
 
+  static bool _isPlaceholderPartyName(String name) {
+    final n = name.trim().toUpperCase();
+    return n.isEmpty || n == 'D1' || n == 'P1' || n == 'SELF / OTC' || n == 'SELF/OTC' || n == 'COUNTER CUSTOMER';
+  }
+
   void _promptSave({bool autoPrint = false}) async {
     if (_isSaving || _isLoading || _isDialogOpen) return;
     if (_isDeleted) {
@@ -3989,12 +3994,15 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       currentPatient = "Counter Customer";
       _patientCtrl.text = "Counter Customer";
     }
-    if (currentDoctor.isEmpty) {
-      final hasRegulated = _items.any((it) {
-        String s = it.product.schedule.toUpperCase();
-        return s.contains("H1") || s.contains("X") || s.contains("NARCOTIC");
-      });
+    final bool hasRegulatedItems = _items.any((it) {
+      String s = it.product.schedule.toUpperCase();
+      return s.contains("H1") || s.contains("X") || s.contains("NARCOTIC");
+    });
+    // Placeholder doctor names (D1, SELF / OTC) must never satisfy the statutory H1 check.
+    if (currentDoctor.isEmpty || (hasRegulatedItems && _isPlaceholderPartyName(currentDoctor))) {
+      final hasRegulated = hasRegulatedItems;
       if (hasRegulated) {
+        _doctorCtrl.clear();
         _doctorFocus.requestFocus();
         _showFastDialog(
           title: "Doctor Name Required",
@@ -4995,8 +5003,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         context: context,
         barrierDismissible: false,
         builder: (ctx) => ScheduleH1ComplianceDialog(
-          initialDoctorName: chosenDoctor,
-          initialPatientName: chosenPatient,
+          initialDoctorName: _isPlaceholderPartyName(chosenDoctor) ? '' : chosenDoctor,
+          initialPatientName: _isPlaceholderPartyName(chosenPatient) ? '' : chosenPatient,
           restrictedItemNames: restrictedNames,
         ),
       );
@@ -5006,7 +5014,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         return; // User cancelled statutory compliance entry
       }
 
-      if (complianceResult.doctorName.trim().isEmpty) {
+      if (complianceResult.doctorName.trim().isEmpty || _isPlaceholderPartyName(complianceResult.doctorName)) {
         _showFastDialog(
           title: "Validation Error",
           content: "Doctor Name is mandatory before saving.",
@@ -5014,7 +5022,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         return;
       }
 
-      if (complianceResult.patientName.trim().isEmpty) {
+      if (complianceResult.patientName.trim().isEmpty || _isPlaceholderPartyName(complianceResult.patientName)) {
         _showFastDialog(
           title: "Validation Error",
           content: "Patient Name is mandatory before saving.",
@@ -5175,7 +5183,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
     // --- Role-Based Discount Threshold Protection ---
     if (sub > 0 && discAmt > 0) {
       double discPct = (discAmt / sub) * 100.0;
-      if (discPct > 10.0 && p.securityToggles['require_pin_high_discount'] != false) {
+      if (discPct > 10.0 && p.securityToggles['require_pin_discount_threshold'] != false) {
         if (!p.isAdminSessionActive()) {
           _isSaving = false;
           if (mounted) setState(() {});
@@ -5562,10 +5570,26 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
       if (autoPrint) {
         unawaited(() async {
-          await PrinterService.directSilentThermalPrint(
-            invoice: savedInvoiceSnapshot,
-            companyProfile: p.companyProfile,
-          );
+          bool printed = false;
+          try {
+            printed = await PrinterService.directSilentThermalPrint(
+              invoice: savedInvoiceSnapshot,
+              companyProfile: p.companyProfile,
+            );
+          } catch (_) {}
+          // The bill is saved either way; make a failed print impossible to miss.
+          if (!printed && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  'Bill ${savedInvoiceSnapshot.entryNo} saved but NOT printed. Check the printer, then reprint from Sales Report.',
+                ),
+                backgroundColor: Colors.red.shade800,
+                behavior: SnackBarBehavior.floating,
+                duration: const Duration(seconds: 10),
+              ),
+            );
+          }
         }());
       }
     } catch (e) {

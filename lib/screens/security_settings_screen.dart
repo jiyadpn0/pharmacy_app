@@ -164,7 +164,7 @@ class _SecuritySettingsScreenState extends State<SecuritySettingsScreen> {
                       title: "Require PIN for Discounts Above Threshold",
                       subtitle: "Prompts for authorization if an employee attempts to give a discount higher than your set limit (e.g., > 10%).",
                       icon: Icons.percent_rounded,
-                      value: provider.securityToggles['require_pin_discount_threshold'] ?? false,
+                      value: provider.securityToggles['require_pin_discount_threshold'] ?? true,
                       onChanged: (val) => provider.updateSecurityToggle('require_pin_discount_threshold', val),
                       isDisabled: !hasPassword,
                     ),

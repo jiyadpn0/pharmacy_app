@@ -6,6 +6,7 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import '../providers/pharmacy_provider.dart';
+import '../widgets/pin_unlock_dialog.dart';
 import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/app_provider.dart';
 import '../database/db_helper.dart';
@@ -1426,6 +1427,15 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
     try {
       DbHelper.setBillingActive(true);
       final p = Provider.of<PharmacyProvider>(context, listen: false);
+      if (!isEdit && p.securityToggles['require_pin_purchase_return'] == true && !p.isAdminSessionActive()) {
+        final bool unlocked = await PinUnlockDialog.show(
+          context,
+          p,
+          title: "Auth Required",
+          message: "Enter Master Password to authorize this purchase return.",
+        );
+        if (!mounted || !unlocked) return;
+      }
 
       final supplierInput = _supplierCtrl.text.trim();
       if (supplierInput.isEmpty) {

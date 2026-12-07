@@ -17029,7 +17029,9 @@ class PharmacyProvider extends ChangeNotifier {
     securityToggles['require_pin_edit_today_sales'] = prefs.getBool('require_pin_edit_today_sales') ?? false;
     securityToggles['require_pin_delete_sales'] = prefs.getBool('require_pin_delete_sales') ?? false;
     securityToggles['require_pin_delete_purchases'] = prefs.getBool('require_pin_delete_purchases') ?? false;
-    securityToggles['require_pin_discount_threshold'] = prefs.getBool('require_pin_discount_threshold') ?? false;
+    securityToggles['require_pin_discount_threshold'] = prefs.getBool('require_pin_discount_threshold') ?? true;
+    securityToggles['require_pin_sales_return'] = prefs.getBool('require_pin_sales_return') ?? false;
+    securityToggles['require_pin_purchase_return'] = prefs.getBool('require_pin_purchase_return') ?? false;
     securityToggles['require_pin_stock_adjustments'] = prefs.getBool('require_pin_stock_adjustments') ?? false;
     securityToggles['require_pin_add_agent_stock_check'] = prefs.getBool('require_pin_add_agent_stock_check') ?? true;
     securityToggles['require_pin_admin_stock_adjustment'] = prefs.getBool('require_pin_admin_stock_adjustment') ?? true;

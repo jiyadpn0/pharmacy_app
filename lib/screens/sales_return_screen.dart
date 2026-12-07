@@ -21,6 +21,7 @@ import '../utils/search_debouncer.dart';
 import '../utils/tax_calculator.dart';
 import '../widgets/app_date_picker.dart';
 import '../widgets/deleted_entry_style.dart';
+import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/erp_tooltip.dart';
 import '../widgets/erp_grid_text_field.dart';
 import '../widgets/fluent_nav_button.dart';
@@ -1386,6 +1387,16 @@ class _SalesReturnScreenState extends State<SalesReturnScreen> implements Unsave
     _isSaving = true;
     if (mounted) setState(() {});
     final p = Provider.of<PharmacyProvider>(context, listen: false);
+
+    if (!isEdit && p.securityToggles['require_pin_sales_return'] == true && !p.isAdminSessionActive()) {
+      final bool unlocked = await PinUnlockDialog.show(
+        context,
+        p,
+        title: "Auth Required",
+        message: "Enter Master Password to authorize this sales return (refund).",
+      );
+      if (!mounted || !unlocked) return;
+    }
 
     try {
       DbHelper.setBillingActive(true);
