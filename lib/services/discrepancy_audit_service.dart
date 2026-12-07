@@ -195,7 +195,7 @@ class DiscrepancyAuditService {
       
       final headers = {
         'apikey': config.supabaseAnonKey.trim(),
-        'Authorization': 'Bearer ${config.supabaseAnonKey.trim()}',
+        'Authorization': 'Bearer ${config.bearerToken}',
         'Content-Type': 'application/json',
       };
 
@@ -1310,7 +1310,7 @@ class DiscrepancyAuditService {
       final uri = Uri.parse('$cleanUrl/rest/v1/$endpoint');
       final headers = {
         'apikey': config.supabaseAnonKey.trim(),
-        'Authorization': 'Bearer ${config.supabaseAnonKey.trim()}',
+        'Authorization': 'Bearer ${config.bearerToken}',
         'Content-Type': 'application/json',
         'Prefer': 'resolution=merge-duplicates, return=minimal',
       };

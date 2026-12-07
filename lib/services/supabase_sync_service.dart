@@ -3334,7 +3334,7 @@ class SupabaseSyncService extends ChangeNotifier {
       final uri = Uri.parse('$cleanUrl/rest/v1/sales_invoices?net_amount=eq.0&subtotal=eq.0&is_deleted=eq.0');
       final headers = {
         'apikey': config.supabaseAnonKey.trim(),
-        'Authorization': 'Bearer ${config.supabaseAnonKey.trim()}',
+        'Authorization': 'Bearer ${config.bearerToken}',
       };
       final res = await http.delete(uri, headers: headers).timeout(const Duration(seconds: 6));
       if (res.statusCode < 400) {
@@ -6007,7 +6007,7 @@ class SupabaseSyncService extends ChangeNotifier {
       var uri = Uri.parse('${config.supabaseUrl}/rest/v1/$endpoint?${branchParam}select=count$extraStr');
       var res = await http.get(uri, headers: {
         'apikey': config.supabaseAnonKey.trim(),
-        'Authorization': 'Bearer ${config.supabaseAnonKey.trim()}',
+        'Authorization': 'Bearer ${config.bearerToken}',
         'Prefer': 'count=exact',
       }).timeout(const Duration(seconds: 8));
 
@@ -6015,7 +6015,7 @@ class SupabaseSyncService extends ChangeNotifier {
         uri = Uri.parse('${config.supabaseUrl}/rest/v1/$endpoint?select=count$extraStr');
         res = await http.get(uri, headers: {
           'apikey': config.supabaseAnonKey.trim(),
-          'Authorization': 'Bearer ${config.supabaseAnonKey.trim()}',
+          'Authorization': 'Bearer ${config.bearerToken}',
           'Prefer': 'count=exact',
         }).timeout(const Duration(seconds: 8));
       }

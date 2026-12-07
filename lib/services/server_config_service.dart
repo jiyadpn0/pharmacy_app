@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'supabase_sync_service.dart';
 import 'supabase_realtime_service.dart';
+import 'supabase_auth_service.dart';
 import 'delta_sync_service.dart';
 import '../utils/app_logger.dart';
 
@@ -416,11 +417,17 @@ class ServerConfigService extends ChangeNotifier {
     _persistentClient = null;
   }
 
+  /// Bearer token for REST/RPC calls: the signed-in terminal's user JWT when
+  /// available, otherwise the publishable key (legacy behaviour, works only
+  /// while the database still allows the anon role).
+  String get bearerToken =>
+      SupabaseAuthService.instance.accessToken ?? _supabaseAnonKey.trim();
+
   /// Standard HTTP headers for Supabase REST API requests
   Map<String, String> get restHeaders {
     return {
       'apikey': _supabaseAnonKey.trim(),
-      'Authorization': 'Bearer ${_supabaseAnonKey.trim()}',
+      'Authorization': 'Bearer $bearerToken',
       'Content-Type': 'application/json',
       'Accept-Encoding': 'gzip, deflate',
     };
@@ -430,7 +437,7 @@ class ServerConfigService extends ChangeNotifier {
   Map<String, String> get restMutationHeaders {
     return {
       'apikey': _supabaseAnonKey.trim(),
-      'Authorization': 'Bearer ${_supabaseAnonKey.trim()}',
+      'Authorization': 'Bearer $bearerToken',
       'Content-Type': 'application/json',
       'Prefer': 'return=minimal,resolution=merge-duplicates',
       'Accept-Encoding': 'gzip, deflate',
@@ -481,6 +488,7 @@ class ServerConfigService extends ChangeNotifier {
         await prefs.setString(_keySupabaseAnonKey, _supabaseAnonKey);
       }
       _storeBranchId = prefs.getString(_keyStoreBranchId) ?? 'MAIN_STORE';
+      await SupabaseAuthService.instance.loadSaved();
       _machineUuid = prefs.getString(_keyMachineUuid) ?? '';
       if (_machineUuid.isEmpty) {
         _machineUuid = 'MACH_${DateTime.now().millisecondsSinceEpoch}_${(100000 + DateTime.now().microsecond % 900000)}';
@@ -888,6 +896,10 @@ class ServerConfigService extends ChangeNotifier {
         return true;
       }
 
+      // Sign this terminal in (no-op when no credentials are saved), so the
+      // ping and all later calls carry a per-branch user token.
+      await SupabaseAuthService.instance.ensureSignedIn();
+
       // Verify connection via quick REST ping
       final bool isAlive = await testConnection(cleanUrl, cleanKey);
       if (isAlive) {
@@ -968,7 +980,7 @@ class ServerConfigService extends ChangeNotifier {
 
     final headers = {
       'apikey': cleanKey,
-      'Authorization': 'Bearer $cleanKey',
+      'Authorization': 'Bearer ${SupabaseAuthService.instance.accessToken ?? cleanKey}',
     };
 
     // 1. Primary Health Check: Test the database REST endpoint directly

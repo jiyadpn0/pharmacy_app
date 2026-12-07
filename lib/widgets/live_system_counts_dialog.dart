@@ -45,7 +45,7 @@ class _LiveSystemCountsDialogState extends State<LiveSystemCountsDialog> {
 
       final headers = {
         'apikey': cleanKey,
-        'Authorization': 'Bearer $cleanKey',
+        'Authorization': 'Bearer ${config.bearerToken}',
       };
 
       final String branchId = config.storeBranchId.trim().isEmpty

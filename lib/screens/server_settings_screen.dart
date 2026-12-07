@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../database/db_helper.dart';
 import '../providers/pharmacy_provider.dart';
 import '../services/server_config_service.dart';
+import '../services/supabase_auth_service.dart';
 import '../services/supabase_sync_service.dart';
 import '../services/lan_sync_service.dart';
 import '../services/app_notification_service.dart';
@@ -304,6 +305,12 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
   final TextEditingController _keyCtrl = TextEditingController();
   final TextEditingController _branchCtrl = TextEditingController();
   final TextEditingController _terminalCtrl = TextEditingController();
+  final TextEditingController _authEmailCtrl = TextEditingController();
+  final TextEditingController _authPasswordCtrl = TextEditingController();
+  bool _obscureAuthPassword = true;
+  bool _isTestingSignIn = false;
+  String _signInMessage = '';
+  bool _signInSuccess = false;
 
   bool _isServerModeEnabled = false;
   bool _isLanSyncEnabled = true;
@@ -344,6 +351,7 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
     _keyCtrl.text = config.supabaseAnonKey;
     _branchCtrl.text = config.storeBranchId;
     _terminalCtrl.text = config.terminalId;
+    _authEmailCtrl.text = SupabaseAuthService.instance.email;
   }
 
   void _loadStoredConfig() {
@@ -373,6 +381,8 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
     _keyCtrl.dispose();
     _branchCtrl.dispose();
     _terminalCtrl.dispose();
+    _authEmailCtrl.dispose();
+    _authPasswordCtrl.dispose();
     super.dispose();
   }
 
@@ -414,7 +424,45 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
     }
   }
 
+  Future<void> _testSignIn() async {
+    final email = _authEmailCtrl.text.trim();
+    final password = _authPasswordCtrl.text.isNotEmpty
+        ? _authPasswordCtrl.text
+        : '';
+    if (email.isEmpty || (password.isEmpty && !SupabaseAuthService.instance.hasCredentials)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enter the terminal email and password first.')),
+      );
+      return;
+    }
+    setState(() {
+      _isTestingSignIn = true;
+      _signInMessage = 'Signing in...';
+      _signInSuccess = false;
+    });
+    // Uses the saved Supabase URL / API key (press SAVE & CONNECT first if you changed them).
+    final auth = SupabaseAuthService.instance;
+    final ok = password.isNotEmpty
+        ? await auth.signInWith(email, password)
+        : await auth.ensureSignedIn();
+    if (!mounted) return;
+    setState(() {
+      _isTestingSignIn = false;
+      _signInSuccess = ok;
+      _signInMessage = ok ? 'Signed in as ${auth.email}' : 'Sign-in failed: ${auth.lastError}';
+    });
+  }
+
   Future<void> saveAndConnect() async {
+    // Persist terminal sign-in credentials before connecting so the first
+    // connection already carries the per-branch token.
+    final authEmail = _authEmailCtrl.text.trim();
+    if (authEmail.isNotEmpty && _authPasswordCtrl.text.isNotEmpty) {
+      await SupabaseAuthService.instance.saveCredentials(authEmail, _authPasswordCtrl.text);
+    } else if (authEmail.isEmpty && SupabaseAuthService.instance.hasCredentials) {
+      await SupabaseAuthService.instance.signOut();
+    }
+    if (!mounted) return;
     final url = _urlCtrl.text.trim();
     final key = _keyCtrl.text.trim();
     final branch = _branchCtrl.text.trim();
@@ -548,7 +596,7 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
       final headers = {
         'apikey': config.supabaseAnonKey.trim(),
-        'Authorization': 'Bearer ${config.supabaseAnonKey.trim()}',
+        'Authorization': 'Bearer ${config.bearerToken}',
       };
 
       // 1. High-Performance Planner Count for Large Catalog (product_master)
@@ -1436,6 +1484,67 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                         filled: true,
                         fillColor: c.isDark ? Colors.grey.shade900 : Colors.grey.shade50,
                       ),
+                    ),
+
+                    const SizedBox(height: 16),
+
+                    // Terminal sign-in (Supabase Auth) - required once the cloud is locked down
+                    TextField(
+                      controller: _authEmailCtrl,
+                      decoration: InputDecoration(
+                        labelText: 'Terminal Sign-in Email (Supabase Auth)',
+                        hintText: 'main-store-counter@yourpharmacy.com',
+                        prefixIcon: const Icon(Icons.alternate_email_rounded),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                        filled: true,
+                        fillColor: c.isDark ? Colors.grey.shade900 : Colors.grey.shade50,
+                      ),
+                    ),
+
+                    const SizedBox(height: 16),
+
+                    TextField(
+                      controller: _authPasswordCtrl,
+                      obscureText: _obscureAuthPassword,
+                      decoration: InputDecoration(
+                        labelText: 'Terminal Sign-in Password',
+                        helperText: SupabaseAuthService.instance.hasCredentials
+                            ? 'A password is saved. Leave blank to keep it.'
+                            : 'Leave empty to use the shared API key only (legacy).',
+                        prefixIcon: const Icon(Icons.lock_rounded),
+                        suffixIcon: IconButton(
+                          icon: Icon(_obscureAuthPassword ? Icons.visibility_rounded : Icons.visibility_off_rounded),
+                          onPressed: () => setState(() => _obscureAuthPassword = !_obscureAuthPassword),
+                        ),
+                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+                        filled: true,
+                        fillColor: c.isDark ? Colors.grey.shade900 : Colors.grey.shade50,
+                      ),
+                    ),
+
+                    const SizedBox(height: 8),
+
+                    Row(
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: _isTestingSignIn ? null : _testSignIn,
+                          icon: _isTestingSignIn
+                              ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                              : const Icon(Icons.login_rounded, size: 18),
+                          label: const Text('Test Sign-in'),
+                        ),
+                        const SizedBox(width: 12),
+                        if (_signInMessage.isNotEmpty)
+                          Expanded(
+                            child: Text(
+                              _signInMessage,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _signInSuccess ? Colors.green.shade700 : Colors.red.shade700,
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
 
                     const SizedBox(height: 16),

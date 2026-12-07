@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../utils/app_logger.dart';
 import 'server_config_service.dart';
+import 'supabase_auth_service.dart';
 import 'delta_sync_service.dart';
 import 'supabase_sync_service.dart';
 import 'app_notification_service.dart';
@@ -254,6 +255,16 @@ class SupabaseRealtimeService {
     _recentlyPushedKeys.removeWhere((_, time) => now.difference(time).inSeconds >= 60);
   }
 
+  void _applyRealtimeAuth() {
+    final token = SupabaseAuthService.instance.accessToken;
+    if (!_isInitialized || token == null) return;
+    try {
+      Supabase.instance.client.realtime.setAuth(token);
+    } catch (e) {
+      debugPrint('SupabaseRealtimeService: setAuth failed: $e');
+    }
+  }
+
   Future<void> initialize() async {
     startHeartbeat();
 
@@ -274,6 +285,11 @@ class SupabaseRealtimeService {
         publishableKey: key,
       );
       _isInitialized = true;
+      // Realtime must carry the terminal's user JWT too, or per-branch RLS
+      // would filter every event out. Re-applied whenever the token refreshes.
+      SupabaseAuthService.instance.tokenNotifier.removeListener(_applyRealtimeAuth);
+      SupabaseAuthService.instance.tokenNotifier.addListener(_applyRealtimeAuth);
+      _applyRealtimeAuth();
       debugPrint('SupabaseRealtimeService: Successfully initialized Supabase Client.');
     } catch (e) {
       debugPrint('SupabaseRealtimeService init error: $e');
