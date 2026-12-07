@@ -2445,7 +2445,7 @@ class PharmacyConvergenceHelper {
       'sales_invoices',
       where: "financial_year = ? OR financial_year IS NULL OR financial_year = ''",
       whereArgs: [financialYear],
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
 
@@ -2504,7 +2504,7 @@ class PharmacyConvergenceHelper {
       'purchase_entries',
       where: "financial_year = ? OR financial_year IS NULL OR financial_year = ''",
       whereArgs: [financialYear],
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
 
@@ -2596,7 +2596,7 @@ class PharmacyConvergenceHelper {
       'sales_return_invoices',
       where: "financial_year = ? OR financial_year IS NULL OR financial_year = ''",
       whereArgs: [financialYear],
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
 
@@ -2696,7 +2696,7 @@ class PharmacyConvergenceHelper {
       'purchase_return_entries',
       where: "financial_year = ? OR financial_year IS NULL OR financial_year = ''",
       whereArgs: [financialYear],
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
 
@@ -2770,7 +2770,7 @@ class PharmacyConvergenceHelper {
       'stock_adjustments',
       where: "financial_year = ? OR financial_year IS NULL OR financial_year = ''",
       whereArgs: [financialYear],
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
 
@@ -2911,7 +2911,7 @@ class PharmacyConvergenceHelper {
       'sales_invoices',
       where: conditions.isEmpty ? null : conditions.join(' AND '),
       whereArgs: args.isEmpty ? null : args,
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
   }
@@ -2947,7 +2947,7 @@ class PharmacyConvergenceHelper {
       'purchase_entries',
       where: conditions.isEmpty ? null : conditions.join(' AND '),
       whereArgs: args.isEmpty ? null : args,
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
   }
@@ -3057,7 +3057,7 @@ class PharmacyConvergenceHelper {
       'stock_adjustments',
       where: conditions.isEmpty ? null : conditions.join(' AND '),
       whereArgs: args.isEmpty ? null : args,
-      orderBy: "CAST(CASE WHEN entry_no GLOB '[0-9]*' THEN entry_no ELSE '0' END AS INTEGER) DESC, date DESC",
+      orderBy: "CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER) DESC, date DESC",
       limit: limit,
     );
   }

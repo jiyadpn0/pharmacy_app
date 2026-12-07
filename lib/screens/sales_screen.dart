@@ -2563,7 +2563,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         Future.microtask(() async {
           try {
             final db = await DbHelper.instance.database;
-            final cleanQ = query.replaceAll("'", "''");
+            final cleanQ = query;
             final dbRows = await db.rawQuery(
               "SELECT * FROM product_master WHERE name LIKE ? OR name LIKE ? OR generic_name LIKE ? ORDER BY name ASC LIMIT 50",
               ['$cleanQ%', '%$cleanQ%', '%$cleanQ%'],
@@ -3387,8 +3387,13 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       }
     }
 
-    int sRatePaise = TaxCalculator.toPaise(item.sRate);
-    int grossPaise = sRatePaise * item.qty;
+    int grossPaise = TaxCalculator.lineGrossPaise(
+      unitRate: item.sRate,
+      qty: item.qty,
+      packing: item.packin,
+      packRate1: item.product.salePrice,
+      packRate2: item.product.mrp,
+    );
 
     // Discount Calculation in Paise
     if (item.discPercent > 0) {
@@ -3845,7 +3850,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
             final isolatedProd = _cloneProduct(prod);
 
             // Track original stock reserved by this invoice
-            _originalInvoiceBatchQtys[key] = (_originalInvoiceBatchQtys[key] ?? 0) + ((m['qty'] as num?)?.toInt() ?? 0);
+            _originalInvoiceBatchQtys[key] = (_originalInvoiceBatchQtys[key] ?? 0) + ((m['qty'] as num?)?.toInt() ?? 0) + ((m['f_qty'] as num?)?.toInt() ?? 0);
 
             _items.add(SaleItem(
               product: isolatedProd, // <--- Use the isolated copy
@@ -5076,7 +5081,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       if (resolvedProdId.isEmpty || it.product.batch.trim().isEmpty) continue;
       
       String key = "$resolvedProdId|${it.product.batch.trim().toUpperCase()}";
-      combinedBillBatchUsage[key] = (combinedBillBatchUsage[key] ?? 0) + it.qty;
+      combinedBillBatchUsage[key] = (combinedBillBatchUsage[key] ?? 0) + it.qty + it.fQty;
     }
 
     // --- PRE-SAVE BATCH STOCK INTEGRITY GATE ---
@@ -5117,7 +5122,9 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         if (res.isNotEmpty && res.first['cur_stock'] != null) {
           availableStock = (res.first['cur_stock'] as num).toInt();
         }
-      } catch (_) {}
+      } catch (e) {
+        AppLogger.instance.warn("STOCK_CHECK", "Live batch stock lookup failed, using in-memory value: $e");
+      }
 
       final int existingOrigQty = isEdit ? (_originalInvoiceBatchQtys["$pId|$batchNo"] ?? _originalInvoiceBatchQtys["${matchingProduct?.id}|$batchNo"] ?? 0) : 0;
       final int effectiveAvail = availableStock + existingOrigQty;

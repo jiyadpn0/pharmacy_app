@@ -666,7 +666,7 @@ class DbHelper {
           for (var fyRow in fyList) {
             String fy = fyRow['financial_year'] as String;
             final maxRes = await txn.rawQuery(
-              "SELECT MAX(CAST(entry_no AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
+              "SELECT MAX(CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER)) as max_no FROM $table WHERE financial_year = ? AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
               [fy],
             );
             int maxSeq = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;

@@ -52,9 +52,10 @@ def sale(cur, term, qty=1, key=None):
     return cur.fetchone()[0]
 
 
-def purchase(cur, term, qty=1, key=None):
+def purchase(cur, term, qty=1, key=None, inv=None):
+    # every purchase gets its own supplier invoice number unless one is given (same invoice is now rejected)
     pur = {"entry_no": "", "date": "2026-12-07", "financial_year": FY, "branch_id": "MAIN_STORE",
-           "terminal_id": term, "supplier_name": "TEST CONC SUP", "sup_inv_no": "T",
+           "terminal_id": term, "supplier_name": "TEST CONC SUP", "sup_inv_no": inv or f"T-{uuid.uuid4()}",
            "inv_total": 5 * qty, "grand_total": 5 * qty, "sub_total": 5 * qty}
     item = [{"product_id": PID, "product_name": "T", "batch": BATCH, "expiry": "12/30", "qty": qty,
              "f_qty": 0, "packin": 1, "p_rate": 5, "mrp": 10, "s_rate": 10, "gst_percent": 12, "total": 5 * qty}]

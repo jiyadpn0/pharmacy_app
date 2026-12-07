@@ -936,7 +936,14 @@ class _SalesReturnScreenState extends State<SalesReturnScreen> implements Unsave
     if (row >= _items.length) return;
     final it = _items[row];
 
-    double gross = it.sRate * it.qty;
+    final int grossPaise = TaxCalculator.lineGrossPaise(
+      unitRate: it.sRate,
+      qty: it.qty,
+      packing: it.packin,
+      packRate1: it.product.salePrice,
+      packRate2: it.product.mrp,
+    );
+    double gross = grossPaise / 100.0;
     it.discAmt = TaxCalculator.round(gross * (it.discPercent / 100));
     double netInclusive = gross - it.discAmt;
 
@@ -1452,14 +1459,31 @@ class _SalesReturnScreenState extends State<SalesReturnScreen> implements Unsave
             _calculateItem(i);
 
             int maxSoldQty = origMatches.fold(0, (sum, o) => sum + o.qty);
+            // Subtract what earlier returns of this same invoice already took back.
+            int alreadyReturned = 0;
+            try {
+              final db = await DbHelper.instance.database;
+              final String own = cleanEntryNo(_entryNo);
+              final rows = await db.rawQuery(
+                'SELECT COALESCE(SUM(ri.quantity), 0) AS q FROM sales_return_items ri '
+                'JOIN sales_return_invoices rh ON rh.entry_no = ri.return_no '
+                'WHERE rh.original_invoice_no = ? AND IFNULL(rh.is_deleted, 0) = 0 '
+                'AND rh.entry_no <> ? AND rh.entry_no NOT LIKE ? '
+                'AND ri.product_id = ? AND LOWER(TRIM(ri.batch_number)) = LOWER(TRIM(?))',
+                [_salesInvCtrl.text.trim(), isEdit ? own : '', isEdit ? '%_$own' : '', it.product.id, it.product.batch],
+              );
+              alreadyReturned = (rows.first['q'] as num?)?.toInt() ?? 0;
+            } catch (_) {}
+            maxSoldQty -= alreadyReturned;
             if (it.qty > maxSoldQty) {
-              errors.add("Row ${i + 1} (${it.product.name}): Return Qty (${it.qty}) exceeds original billed quantity ($maxSoldQty).");
+              errors.add("Row ${i + 1} (${it.product.name}): Return Qty (${it.qty}) exceeds what can still be returned on this invoice ($maxSoldQty left; $alreadyReturned already returned).");
               _markRowError(i);
             }
           }
         }
       }
 
+      if (!mounted) return;
       if (errors.isNotEmpty) {
         setState(() {});
         AppDialogs.showFastDialog(context: context, title: "Validation Error", content: errors.join("\n"));

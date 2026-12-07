@@ -79,6 +79,33 @@ class TaxCalculator {
   /// Converts rupees (double) to integer paise cleanly
   static int toPaise(double rupees) => (rupees * 100).round();
 
+  /// Gross value of a line in paise, priced from the PACK rate so the per-unit rate is
+  /// never rounded to a paisa before it is multiplied by the quantity
+  /// (70.00 / 15 tablets x 50 = 233.33, not 4.67 x 50 = 233.50).
+  /// [unitRate] is the per-unit rate shown on the line. If it is just the 2-decimal
+  /// rounding of a master pack rate ([packRate1] / [packRate2] divided by [packing]),
+  /// the exact master rate is used; any other (manually entered) rate is used as typed.
+  static int lineGrossPaise({
+    required double unitRate,
+    required int qty,
+    required int packing,
+    double packRate1 = 0,
+    double packRate2 = 0,
+  }) {
+    final int pack = packing > 0 ? packing : 1;
+    double rate = unitRate;
+    for (final double packRate in [packRate1, packRate2]) {
+      if (packRate > 0) {
+        final double exact = packRate / pack;
+        if ((unitRate - exact).abs() <= 0.005) {
+          rate = exact;
+          break;
+        }
+      }
+    }
+    return (rate * qty * 100).round();
+  }
+
   /// Converts paise to rupees string with fixed 2 decimal places
   static String toRupeesString(int paise) => (paise / 100.0).toStringAsFixed(2);
 
