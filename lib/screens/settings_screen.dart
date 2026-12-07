@@ -39,6 +39,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
   late TextEditingController _gstCtrl;
   late TextEditingController _dlCtrl;
   late TextEditingController _taglineCtrl;
+  late TextEditingController _upiVpaCtrl;
+  late TextEditingController _upiPayeeCtrl;
   late TextEditingController _githubRepoCtrl;
   late TextEditingController _githubTokenCtrl;
   int _minExpiryMonths = 6;
@@ -74,6 +76,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
     _gstCtrl = TextEditingController(text: profile.gstIn);
     _dlCtrl = TextEditingController(text: profile.dlNumber);
     _taglineCtrl = TextEditingController(text: profile.tagline);
+    _upiVpaCtrl = TextEditingController(text: profile.upiVpaId);
+    _upiPayeeCtrl = TextEditingController(text: profile.upiPayeeName);
     _githubRepoCtrl = TextEditingController(text: "jiyadpn0/pharmacy_app");
     _githubTokenCtrl = TextEditingController();
     _loadGitHubRepoSetting();
@@ -105,6 +109,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
     _gstCtrl.dispose();
     _dlCtrl.dispose();
     _taglineCtrl.dispose();
+    _upiVpaCtrl.dispose();
+    _upiPayeeCtrl.dispose();
     _githubRepoCtrl.dispose();
     _githubTokenCtrl.dispose();
     super.dispose();
@@ -284,6 +290,10 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
           _buildTextField("Full Address", _addressCtrl, maxLines: 3),
           const SizedBox(height: 24),
           _buildTextField("Invoice Tagline / Slogan", _taglineCtrl),
+          const SizedBox(height: 24),
+          _buildTextField("UPI ID for bill QR (e.g. yourshop@okaxis) - leave blank to print no QR", _upiVpaCtrl),
+          const SizedBox(height: 24),
+          _buildTextField("UPI Payee Name (shown when paying)", _upiPayeeCtrl),
         ]),
         const SizedBox(height: 32),
         _buildSectionHeader("Legal & Tax", "Mandatory information for government compliance."),
@@ -1897,6 +1907,9 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
       gstIn: _gstCtrl.text.trim(),
       dlNumber: _dlCtrl.text.trim(),
       tagline: _taglineCtrl.text.trim(),
+      email: provider.companyProfile.email,
+      upiVpaId: _upiVpaCtrl.text.trim(),
+      upiPayeeName: _upiPayeeCtrl.text.trim(),
     );
     await provider.saveCompanyProfile(updatedProfile);
 

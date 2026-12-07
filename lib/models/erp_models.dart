@@ -49,15 +49,16 @@ class CompanyProfile {
   String upiPayeeName;
 
   CompanyProfile({
-    this.name = "SAHAKAR MEDICALS & SURGICALS",
-    this.address = "KALPETTA TOWN, WAYANAD",
-    this.phone = "+91 0000000000",
-    this.email = "sahakar@gmail.com",
-    this.gstIn = "32AAAAA0000A1Z5",
-    this.dlNumber = "DL/123/2024",
-    this.tagline = "Professional Pharmacy Care",
-    this.upiVpaId = "sahakarmedicals@upi",
-    this.upiPayeeName = "Sahakar Medicals",
+    // Blank on purpose: placeholder tax/licence/payment details must never print on a bill.
+    this.name = "",
+    this.address = "",
+    this.phone = "",
+    this.email = "",
+    this.gstIn = "",
+    this.dlNumber = "",
+    this.tagline = "",
+    this.upiVpaId = "",
+    this.upiPayeeName = "",
   });
 
   Map<String, dynamic> toMap() {
@@ -78,15 +79,15 @@ class CompanyProfile {
 
   factory CompanyProfile.fromMap(Map<String, dynamic> map) {
     return CompanyProfile(
-      name: map['name']?.toString() ?? 'SAHAKAR MEDICALS & SURGICALS',
-      address: map['address']?.toString() ?? 'KALPETTA TOWN, WAYANAD',
-      phone: map['phone']?.toString() ?? '+91 0000000000',
-      email: map['email']?.toString() ?? 'sahakar@gmail.com',
-      gstIn: map['gst_in']?.toString() ?? map['gstIn']?.toString() ?? '32AAAAA0000A1Z5',
-      dlNumber: map['dl_number']?.toString() ?? map['dlNumber']?.toString() ?? 'DL/123/2024',
-      tagline: map['tagline']?.toString() ?? 'Professional Pharmacy Care',
-      upiVpaId: map['upi_vpa_id']?.toString() ?? map['upiVpaId']?.toString() ?? 'sahakarmedicals@upi',
-      upiPayeeName: map['upi_payee_name']?.toString() ?? map['upiPayeeName']?.toString() ?? 'Sahakar Medicals',
+      name: map['name']?.toString() ?? '',
+      address: map['address']?.toString() ?? '',
+      phone: map['phone']?.toString() ?? '',
+      email: map['email']?.toString() ?? '',
+      gstIn: map['gst_in']?.toString() ?? map['gstIn']?.toString() ?? '',
+      dlNumber: map['dl_number']?.toString() ?? map['dlNumber']?.toString() ?? '',
+      tagline: map['tagline']?.toString() ?? '',
+      upiVpaId: map['upi_vpa_id']?.toString() ?? map['upiVpaId']?.toString() ?? '',
+      upiPayeeName: map['upi_payee_name']?.toString() ?? map['upiPayeeName']?.toString() ?? '',
     );
   }
 

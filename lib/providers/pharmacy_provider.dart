@@ -1504,13 +1504,15 @@ class PharmacyProvider extends ChangeNotifier {
   Future<void> loadCompanyProfile() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      companyProfile.name = prefs.getString('cp_name') ?? "SAHAKAR MEDICALS & SURGICALS";
-      companyProfile.address = prefs.getString('cp_address') ?? "KALPETTA TOWN, WAYANAD";
-      companyProfile.phone = prefs.getString('cp_phone') ?? "+91 0000000000";
-      companyProfile.email = prefs.getString('cp_email') ?? "sahakar@gmail.com";
-      companyProfile.gstIn = prefs.getString('cp_gst') ?? "32AAAAA0000A1Z5";
-      companyProfile.dlNumber = prefs.getString('cp_dl') ?? "DL/123/2024";
-      companyProfile.tagline = prefs.getString('cp_tagline') ?? "Professional Pharmacy Care";
+      companyProfile.name = prefs.getString('cp_name') ?? "";
+      companyProfile.address = prefs.getString('cp_address') ?? "";
+      companyProfile.phone = prefs.getString('cp_phone') ?? "";
+      companyProfile.email = prefs.getString('cp_email') ?? "";
+      companyProfile.gstIn = prefs.getString('cp_gst') ?? "";
+      companyProfile.dlNumber = prefs.getString('cp_dl') ?? "";
+      companyProfile.tagline = prefs.getString('cp_tagline') ?? "";
+      companyProfile.upiVpaId = prefs.getString('cp_upi_vpa') ?? "";
+      companyProfile.upiPayeeName = prefs.getString('cp_upi_payee') ?? "";
       notifyListeners();
     } catch (e) {
       debugPrint("Error loading company profile: $e");
@@ -1527,6 +1529,8 @@ class PharmacyProvider extends ChangeNotifier {
       await prefs.setString('cp_gst', profile.gstIn);
       await prefs.setString('cp_dl', profile.dlNumber);
       await prefs.setString('cp_tagline', profile.tagline);
+      await prefs.setString('cp_upi_vpa', profile.upiVpaId);
+      await prefs.setString('cp_upi_payee', profile.upiPayeeName);
 
       // Update in-memory profile
       companyProfile.name = profile.name;
@@ -1536,6 +1540,8 @@ class PharmacyProvider extends ChangeNotifier {
       companyProfile.gstIn = profile.gstIn;
       companyProfile.dlNumber = profile.dlNumber;
       companyProfile.tagline = profile.tagline;
+      companyProfile.upiVpaId = profile.upiVpaId;
+      companyProfile.upiPayeeName = profile.upiPayeeName;
 
       notifyListeners();
     } catch (e) {

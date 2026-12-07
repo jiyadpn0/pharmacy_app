@@ -124,7 +124,8 @@ BEGIN
       EXECUTE format(
         'CREATE POLICY authenticated_only ON public.%I
            FOR ALL TO authenticated
-           USING (true) WITH CHECK (true)', t.tbl);
+           USING (public.current_branch_id() IS NOT NULL)
+           WITH CHECK (public.current_branch_id() IS NOT NULL)', t.tbl);
     END IF;
   END LOOP;
 END $$;
@@ -132,18 +133,28 @@ END $$;
 -- Remove the anonymous role's access completely
 REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM anon;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon;
+-- Functions are executable by PUBLIC by default, and anon inherits PUBLIC, so revoke from PUBLIC too.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
 REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM anon;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM anon;
 
 -- Make sure signed-in users keep what the app needs
 GRANT USAGE ON SCHEMA public TO authenticated;
 GRANT ALL ON ALL TABLES    IN SCHEMA public TO authenticated;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated;
-GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
 
 -- Update-policy table: everyone may read it (update check), nobody but the owner may write it
-GRANT SELECT ON public.app_versions TO anon;
-REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+DO $$
+BEGIN
+  IF to_regclass('public.app_versions') IS NOT NULL THEN
+    EXECUTE 'DROP POLICY IF EXISTS "app_versions read only" ON public.app_versions';
+    EXECUTE 'CREATE POLICY "app_versions read only" ON public.app_versions FOR SELECT TO anon, authenticated USING (true)';
+    EXECUTE 'GRANT SELECT ON public.app_versions TO anon';
+    EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated';
+  END IF;
+END $$;
 
 -- Lockdown marker: the app's embedded setup script and the setup_*.sql bootstrap scripts
 -- check for this table and refuse to re-create "Allow All Access" / GRANT ALL to anon.

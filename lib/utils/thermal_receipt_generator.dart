@@ -130,7 +130,9 @@ class ThermalReceiptGenerator {
 
               // Dynamic UPI QR Code on Thermal Receipt
               () {
-                final cleanVpa = company.upiVpaId.isNotEmpty ? company.upiVpaId : "sahakarmedicals@upi";
+                // Never print a payment QR for anyone else's account: no UPI ID set = no QR.
+                if (company.upiVpaId.trim().isEmpty) return pw.SizedBox();
+                final cleanVpa = company.upiVpaId.trim();
                 final payeeName = company.upiPayeeName.isNotEmpty ? company.upiPayeeName : company.name;
                 final amt = invoice.grandTotal.toStringAsFixed(2);
                 final ref = Uri.encodeComponent("Bill-${invoice.entryNo}");

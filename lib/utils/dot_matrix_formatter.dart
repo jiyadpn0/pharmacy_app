@@ -44,8 +44,8 @@ class DotMatrixFormatter {
   static String generateInvoiceText({
     required SaleInvoice invoice,
     int columns = 80,
-    String storeName = "SAHAKAR MEDICALS & SURGICALS",
-    String storeAddress = "KALPETTA TOWN, WAYANAD",
+    String storeName = "",
+    String storeAddress = "",
     String headerTitle = "TAX INVOICE / CASH MEMO",
   }) {
     StringBuffer buffer = StringBuffer();

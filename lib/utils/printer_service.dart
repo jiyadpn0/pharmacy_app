@@ -20,8 +20,8 @@ class PrinterService {
   static Future<void> printDotMatrix({
     required SaleInvoice invoice,
     int columns = 80,
-    String storeName = "SAHAKAR MEDICALS & SURGICALS",
-    String storeAddress = "KALPETTA TOWN, WAYANAD",
+    String storeName = "",
+    String storeAddress = "",
     String headerTitle = "TAX INVOICE / CASH MEMO",
     String? printerIpOrPort, 
   }) async {
@@ -185,8 +185,8 @@ class PrinterService {
   static void printDotMatrixBackground({
     required SaleInvoice invoice,
     int columns = 80,
-    String storeName = "SAHAKAR MEDICALS & SURGICALS",
-    String storeAddress = "KALPETTA TOWN, WAYANAD",
+    String storeName = "",
+    String storeAddress = "",
     String headerTitle = "TAX INVOICE / CASH MEMO",
     String? printerIpOrPort,
   }) {
@@ -224,7 +224,7 @@ class PrinterService {
     required String expiry,
     required double mrp,
     required String barcode,
-    String storeName = "SAHAKAR MEDICALS",
+    String storeName = "",
   }) async {
     final pdf = pw.Document();
     const pageFormat = PdfPageFormat(38 * PdfPageFormat.mm, 25 * PdfPageFormat.mm, marginAll: 1 * PdfPageFormat.mm);
@@ -330,8 +330,8 @@ class PrinterService {
                 printDotMatrix(
                   invoice: invoice,
                   columns: dotMatrixColumns,
-                  storeName: companyProfile.name.isNotEmpty ? companyProfile.name : "SAHAKAR MEDICALS & SURGICALS",
-                  storeAddress: companyProfile.address.isNotEmpty ? companyProfile.address : "KALPETTA TOWN, WAYANAD",
+                  storeName: companyProfile.name,
+                  storeAddress: companyProfile.address,
                 );
               },
             ),
@@ -663,8 +663,8 @@ Future<void> printWithCurrentProfile({
     await PrinterService.printDotMatrix(
       invoice: invoice,
       columns: cols,
-      storeName: companyProfile.name.isNotEmpty ? companyProfile.name : "SAHAKAR MEDICALS & SURGICALS",
-      storeAddress: companyProfile.address.isNotEmpty ? companyProfile.address : "KALPETTA TOWN, WAYANAD",
+      storeName: companyProfile.name,
+      storeAddress: companyProfile.address,
     );
     return;
   }

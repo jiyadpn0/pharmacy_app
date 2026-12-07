@@ -5571,6 +5571,19 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       if (autoPrint) {
         unawaited(() async {
           bool printed = false;
+          if (p.companyProfile.name.trim().isEmpty) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: const Text('Bill saved but NOT printed: enter your Pharmacy Name, GSTIN and licence in Settings > Store Profile first.'),
+                  backgroundColor: Colors.red.shade800,
+                  behavior: SnackBarBehavior.floating,
+                  duration: const Duration(seconds: 12),
+                ),
+              );
+            }
+            return;
+          }
           try {
             printed = await PrinterService.directSilentThermalPrint(
               invoice: savedInvoiceSnapshot,
@@ -11790,8 +11803,15 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
       return;
     }
 
-    final company = CompanyProfile();
-    final upiVpa = company.upiVpaId.isNotEmpty ? company.upiVpaId : "sahakarmedicals@upi";
+    final company = Provider.of<PharmacyProvider>(context, listen: false).companyProfile;
+    if (company.upiVpaId.trim().isEmpty) {
+      _showFastDialog(
+        title: "UPI ID Not Set",
+        content: "Enter your shop's UPI ID in Settings > Store Profile before using UPI QR payments.",
+      );
+      return;
+    }
+    final upiVpa = company.upiVpaId.trim();
     final payeeName = company.upiPayeeName.isNotEmpty ? company.upiPayeeName : company.name;
     final invNo = _entryNo.isNotEmpty ? _entryNo : "NEW";
 
