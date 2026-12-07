@@ -2,7 +2,7 @@
 ; Inno Setup 6+ Production Installer Script
 
 #define MyAppName "Sahakar Pharmacy ERP"
-#define MyAppVersion "4.6.1"
+#define MyAppVersion "4.6.2"
 #define MyAppPublisher "Sahakar Healthcare Systems"
 #define MyAppURL "https://github.com/jiyadpn0/pharmacy_app"
 #define MyAppExeName "pharmacy_app.exe"
