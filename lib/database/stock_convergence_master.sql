@@ -1140,19 +1140,19 @@ BEGIN
         GROUP BY product_id, batch_norm
         HAVING SUM(delta) > 0
     LOOP
-        SELECT COALESCE(v_item->>'expiry', v_item->>'expiry_date', ''),
-               TRIM(COALESCE(v_item->>'batch', v_item->>'batch_number', v_delta_rec.batch_norm)),
-               COALESCE(NULLIF(v_item->>'p_rate', '')::NUMERIC, NULLIF(v_item->>'purchase_rate', '')::NUMERIC, 0.0),
-               COALESCE(NULLIF(v_item->>'l_cost', '')::NUMERIC, NULLIF(v_item->>'landing_cost', '')::NUMERIC, 0.0),
-               COALESCE(NULLIF(v_item->>'mrp', '')::NUMERIC, 0.0),
-               COALESCE(NULLIF(v_item->>'s_rate', '')::NUMERIC, NULLIF(v_item->>'selling_rate', '')::NUMERIC, 0.0),
-               COALESCE(NULLIF(v_item->>'gst_percent', '')::NUMERIC, 12.0),
-               COALESCE(NULLIF(v_item->>'packin', '')::INT, NULLIF(v_item->>'packing', '')::INT, 1),
-               TRIM(COALESCE(v_item->>'supplier', p_purchase->>'supplier_name', ''))
+        SELECT COALESCE(ji.value->>'expiry', ji.value->>'expiry_date', ''),
+               TRIM(COALESCE(ji.value->>'batch', ji.value->>'batch_number', v_delta_rec.batch_norm)),
+               COALESCE(NULLIF(ji.value->>'p_rate', '')::NUMERIC, NULLIF(ji.value->>'purchase_rate', '')::NUMERIC, 0.0),
+               COALESCE(NULLIF(ji.value->>'l_cost', '')::NUMERIC, NULLIF(ji.value->>'landing_cost', '')::NUMERIC, 0.0),
+               COALESCE(NULLIF(ji.value->>'mrp', '')::NUMERIC, 0.0),
+               COALESCE(NULLIF(ji.value->>'s_rate', '')::NUMERIC, NULLIF(ji.value->>'selling_rate', '')::NUMERIC, 0.0),
+               COALESCE(NULLIF(ji.value->>'gst_percent', '')::NUMERIC, 12.0),
+               COALESCE(NULLIF(ji.value->>'packin', '')::INT, NULLIF(ji.value->>'packing', '')::INT, 1),
+               TRIM(COALESCE(ji.value->>'supplier', p_purchase->>'supplier_name', ''))
         INTO v_exp_date, v_batch_no, v_p_rate, v_l_cost, v_mrp, v_s_rate, v_gst_pct, v_packing, v_supplier
-        FROM jsonb_array_elements(p_items) AS v_item
-        WHERE TRIM(COALESCE(v_item->>'product_id', v_item->>'id', '')) = v_delta_rec.product_id
-          AND LOWER(TRIM(COALESCE(v_item->>'batch', v_item->>'batch_number', ''))) = v_delta_rec.batch_norm
+        FROM jsonb_array_elements(p_items) AS ji
+        WHERE TRIM(COALESCE(ji.value->>'product_id', ji.value->>'id', '')) = v_delta_rec.product_id
+          AND LOWER(TRIM(COALESCE(ji.value->>'batch', ji.value->>'batch_number', ''))) = v_delta_rec.batch_norm
         LIMIT 1;
 
         SELECT id INTO v_existing_batch_id
@@ -1511,12 +1511,12 @@ BEGIN
         GROUP BY product_id, batch_norm
         HAVING SUM(delta) > 0
     LOOP
-        SELECT TRIM(COALESCE(v_item->>'batch_number', v_item->>'batch', v_delta_rec.batch_norm)),
-               TRIM(COALESCE(v_item->>'expiry_date', v_item->>'expiry', ''))
+        SELECT TRIM(COALESCE(ji.value->>'batch_number', ji.value->>'batch', v_delta_rec.batch_norm)),
+               TRIM(COALESCE(ji.value->>'expiry_date', ji.value->>'expiry', ''))
         INTO v_batch_no, v_exp_date
-        FROM jsonb_array_elements(p_items) AS v_item
-        WHERE TRIM(COALESCE(v_item->>'product_id', '')) = v_delta_rec.product_id
-          AND LOWER(TRIM(COALESCE(v_item->>'batch_number', v_item->>'batch', ''))) = v_delta_rec.batch_norm
+        FROM jsonb_array_elements(p_items) AS ji
+        WHERE TRIM(COALESCE(ji.value->>'product_id', '')) = v_delta_rec.product_id
+          AND LOWER(TRIM(COALESCE(ji.value->>'batch_number', ji.value->>'batch', ''))) = v_delta_rec.batch_norm
         LIMIT 1;
 
         SELECT id INTO v_existing_batch_id
@@ -2225,11 +2225,11 @@ BEGIN
         GROUP BY product_id, batch_norm
         HAVING SUM(delta) > 0
     LOOP
-        SELECT TRIM(COALESCE(v_item->>'batch_number', v_item->>'batch', v_delta_rec.batch_norm))
+        SELECT TRIM(COALESCE(ji.value->>'batch_number', ji.value->>'batch', v_delta_rec.batch_norm))
         INTO v_batch_no
-        FROM jsonb_array_elements(p_items) AS v_item
-        WHERE TRIM(COALESCE(v_item->>'product_id', '')) = v_delta_rec.product_id
-          AND LOWER(TRIM(COALESCE(v_item->>'batch_number', v_item->>'batch', ''))) = v_delta_rec.batch_norm
+        FROM jsonb_array_elements(p_items) AS ji
+        WHERE TRIM(COALESCE(ji.value->>'product_id', '')) = v_delta_rec.product_id
+          AND LOWER(TRIM(COALESCE(ji.value->>'batch_number', ji.value->>'batch', ''))) = v_delta_rec.batch_norm
         LIMIT 1;
 
         SELECT id INTO v_existing_batch_id
