@@ -241,7 +241,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
             ),
           ),
           const SizedBox(height: 16),
-          _actionBtn("SAVE ALL CHANGES", Icons.check_circle_rounded, AppColors.success, onTap: _saveSettings),
+          _actionBtn("SAVE ALL CHANGES", Icons.check_circle_rounded, AppColors.successStrong, onTap: _saveSettings),
         ],
       ),
     );

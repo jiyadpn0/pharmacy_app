@@ -37,7 +37,7 @@ class AppThemeColors {
     surface: Colors.white,
     primaryText: Colors.black, // Solid pure black
     secondaryText: Color(0xFF0F172A), // High-contrast Navy/Slate 900
-    border: Color(0xFF94A3B8), // Crisp Slate 400 border
+    border: Color(0xFF8190A7), // 3.2:1 on white (WCAG control-outline minimum is 3:1)
     cardBg: Colors.white,
     headerBg: Color(0xFFF8FAFC),
     sidebarBg: Color(0xFFF1F5F9),
@@ -53,7 +53,7 @@ class AppThemeColors {
     surface: Color(0xFF1E293B),
     primaryText: Color(0xFFFFFFFF), // Pure crisp white
     secondaryText: Color(0xFFCBD5E1), // High-contrast Slate 300
-    border: Color(0xFF475569), // Crisp Slate 600
+    border: Color(0xFF64748B), // 3.8:1 on the dark background
     cardBg: Color(0xFF1E293B),
     headerBg: Color(0xFF0F172A),
     sidebarBg: Color(0xFF0F172A),
@@ -84,6 +84,23 @@ class AppColors {
   // Sidebar/Toolbar Colors
   static const Color sidebarBg = Color(0xFFF1F5F9);
   static const Color toolbarBg = Colors.white;
+
+  // Strong variants: 4.5:1 or better on white, safe for text and for buttons with white labels.
+  static const Color successStrong = Color(0xFF047857);
+  static const Color dangerStrong = Color(0xFFDC2626);
+  static const Color warningStrong = Color(0xFFB45309);
+  static const Color infoStrong = Color(0xFF2563EB);
+
+  /// Readable status colour for TEXT: the strong variant on light screens, the bright
+  /// original on dark screens (where the bright shades already have good contrast).
+  static Color statusText(BuildContext context, Color bright) {
+    if (Theme.of(context).brightness == Brightness.dark) return bright;
+    if (bright == success) return successStrong;
+    if (bright == danger) return dangerStrong;
+    if (bright == warning) return warningStrong;
+    if (bright == info) return infoStrong;
+    return bright;
+  }
 
   // Dynamic Theme helper
   static AppThemeColors of(BuildContext context) {

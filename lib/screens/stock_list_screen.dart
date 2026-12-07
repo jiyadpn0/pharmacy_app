@@ -416,7 +416,7 @@ class _StockListScreenState extends State<StockListScreen> {
           const Spacer(),
           _summaryStat("ACTIVE ITEMS", total.toString(), Colors.blue),
           const SizedBox(width: 32),
-          _summaryStat("LOW STOCK", lowStockCount.toString(), AppColors.danger),
+          _summaryStat("LOW STOCK", lowStockCount.toString(), AppColors.statusText(context, AppColors.danger)),
         ],
       ),
     );
@@ -548,7 +548,7 @@ class _StockListScreenState extends State<StockListScreen> {
                               _Cell(p.subCategory, width: _colWidths[4]!),
                               _Cell(p.patent, width: _colWidths[5]!),
                               _Cell("${p.gstPercent.toStringAsFixed(0)}%", width: _colWidths[6]!, align: TextAlign.right),
-                              _Cell("${p.stock} units", width: _colWidths[7]!, align: TextAlign.right, color: lowStock ? AppColors.danger : AppColors.success, fontWeight: FontWeight.w900),
+                              _Cell("${p.stock} units", width: _colWidths[7]!, align: TextAlign.right, color: AppColors.statusText(context, lowStock ? AppColors.danger : AppColors.success), fontWeight: FontWeight.w900),
                               _Cell(p.purchaseRate.toStringAsFixed(2), width: _colWidths[8]!, align: TextAlign.right),
                               _Cell(p.salePrice.toStringAsFixed(2), width: _colWidths[9]!, align: TextAlign.right, fontWeight: FontWeight.bold),
                               _Cell(p.mrp.toStringAsFixed(2), width: _colWidths[10]!, align: TextAlign.right, color: AppColors.secondary, fontWeight: FontWeight.w900),

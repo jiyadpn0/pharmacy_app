@@ -602,7 +602,7 @@ class _ExpiryCheckScreenState extends State<ExpiryCheckScreen> {
                                   _Cell(p.rack, width: _colWidths['rack']!, color: AppColors.accent, fontWeight: FontWeight.w900),
                                   _Cell(p.category, width: _colWidths['category']!),
                                   _Cell("${p.stock} units", width: _colWidths['stock']!, align: TextAlign.right, fontWeight: FontWeight.w900),
-                                  _Cell(p.expiry, width: _colWidths['expiry']!, align: TextAlign.center, color: isCritical ? AppColors.danger : AppColors.warning, fontWeight: FontWeight.w900),
+                                  _Cell(p.expiry, width: _colWidths['expiry']!, align: TextAlign.center, color: AppColors.statusText(context, isCritical ? AppColors.danger : AppColors.warning), fontWeight: FontWeight.w900),
                                   if (showLastMoved)
                                     _Cell(p.lastMovedDate ?? "No Activity", width: _colWidths['lastMoved']!, align: TextAlign.center, color: Colors.indigo.shade800, fontWeight: FontWeight.bold),
                                 ],

@@ -294,15 +294,7 @@ class DbHelper {
           debugPrint("Automated daily database backup created & verified: $backupPath");
         }
 
-        // Retain last 7 daily backup files
-        final allEntities = await backupDir.list().toList();
-        final backups = allEntities.whereType<File>().where((f) => f.path.endsWith('.db')).toList();
-        if (backups.length > 7) {
-          backups.sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
-          for (int i = 0; i < backups.length - 7; i++) {
-            await backups[i].delete();
-          }
-        }
+        await pruneAutomaticBackups(backupDir);
       }
     } catch (e) {
       debugPrint("Error creating auto database backup: $e");
@@ -310,6 +302,46 @@ class DbHelper {
   }
 
   /// Automatically creates a timestamped database backup on application close using atomic WAL-safe snapshots.
+  /// Tiered retention for the app's OWN automatic backups only (backup_*.db and
+  /// pharmacy_backup_*.db): keep the newest 10, the newest one of each of the last
+  /// 30 days, and the newest one of each of the last 12 months. Files with other
+  /// names (for example manual "pre_repair_*.db" safety copies) are never deleted.
+  @visibleForTesting
+  static Future<void> pruneAutomaticBackups(Directory backupDir, {DateTime? now}) async {
+    try {
+      final today = now ?? DateTime.now();
+      final files = (await backupDir.list().toList()).whereType<File>().where((f) {
+        final name = f.uri.pathSegments.last;
+        return name.endsWith('.db') && (name.startsWith('backup_') || name.startsWith('pharmacy_backup_'));
+      }).toList();
+      files.sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync())); // newest first
+      final keep = <String>{};
+      for (final f in files.take(10)) {
+        keep.add(f.path);
+      }
+      final seenDays = <String>{};
+      final seenMonths = <String>{};
+      for (final f in files) {
+        final m = f.lastModifiedSync();
+        final ageDays = today.difference(m).inDays;
+        final dayKey = '${m.year}-${m.month}-${m.day}';
+        final monthKey = '${m.year}-${m.month}';
+        if (ageDays <= 30 && seenDays.add(dayKey)) keep.add(f.path);
+        if (ageDays <= 365 && seenMonths.add(monthKey)) keep.add(f.path);
+      }
+      for (final f in files) {
+        if (keep.contains(f.path)) continue;
+        await f.delete();
+        for (final ext in const ['-wal', '-shm', '-journal']) {
+          final side = File('${f.path}$ext');
+          if (await side.exists()) await side.delete();
+        }
+      }
+    } catch (e) {
+      debugPrint('Backup pruning note: $e');
+    }
+  }
+
   Future<void> autoBackupOnClose() async {
     try {
       if (kIsWeb) return;
@@ -346,15 +378,7 @@ class DbHelper {
         debugPrint("Auto-backup on close created & verified: $backupPath");
       }
 
-      // Retain last 14 revisions/days of backups
-      final allEntities = await backupDir.list().toList();
-      final backups = allEntities.whereType<File>().where((f) => f.path.endsWith('.db')).toList();
-      backups.sort((a, b) => a.lastModifiedSync().compareTo(b.lastModifiedSync()));
-      if (backups.length > 14) {
-        for (int i = 0; i < backups.length - 14; i++) {
-          await backups[i].delete();
-        }
-      }
+      await pruneAutomaticBackups(backupDir);
     } catch (e) {
       debugPrint("Error creating auto backup on close: $e");
     }
