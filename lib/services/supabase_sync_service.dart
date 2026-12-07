@@ -6540,11 +6540,16 @@ class SupabaseSyncService extends ChangeNotifier {
 
                 final existing = await txn.query(
                   'sales_invoices',
-                  columns: ['is_synced', 'is_deleted'],
+                  columns: ['entry_no', 'is_synced', 'is_deleted'],
                   where: 'entry_no = ? OR entry_no = ? OR invoice_no = ? OR invoice_no = ? OR entry_no LIKE ? OR invoice_no LIKE ?',
                   whereArgs: [entryNo, cleanNo, entryNo, cleanNo, "%_$cleanNo", "%_$cleanNo"],
                   limit: 1,
                 );
+                // Reuse the key the bill is already stored under so the pull updates it
+                // in place instead of creating a second copy (e.g. '2' and '2026-27_2').
+                final String storeKey = existing.isNotEmpty
+                    ? (existing.first['entry_no']?.toString() ?? entryNo)
+                    : entryNo;
                 if (existing.isNotEmpty) {
                   final int isSynced = _toInt(existing.first['is_synced'], 1);
                   final int isDeletedLocally = _toInt(existing.first['is_deleted'], 0);
@@ -6560,8 +6565,8 @@ class SupabaseSyncService extends ChangeNotifier {
                 final docRegVal = (item['doctor_reg_no'] ?? item['doc_reg_no'] ?? item['reg_no'] ?? '').toString().trim();
 
                 await txn.insert('sales_invoices', {
-                  'entry_no': entryNo,
-                  'invoice_no': item['invoice_no']?.toString() ?? entryNo,
+                  'entry_no': storeKey,
+                  'invoice_no': item['invoice_no']?.toString() ?? storeKey,
                   'date': dateStr,
                   'customer_name': item['customer_name']?.toString() ?? item['patient']?.toString() ?? '',
                   'patient': item['patient']?.toString() ?? item['customer_name']?.toString() ?? '',
