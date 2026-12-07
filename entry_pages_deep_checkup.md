@@ -406,3 +406,75 @@ Chosen option: **continue numbering across years.** Header tables are keyed by `
 - App: the local "next number" guess (`_peekNextNo`) and the remote lookup (`fetchRemoteNextEntryNo`) no longer filter by financial year.
 - Test (rolled back, no real data touched): first call for FY 2027-28 gave 5 (after bill 4), then 2026-27 gave 6; purchases gave 18 after 17. Counters confirmed back at sales 4, purchases 17.
 - Not yet fixed from Part 3: the other items in the Part 3 audit.
+
+---
+
+# Part 4: Cross-cutting verification (read-only; no Dart files edited)
+
+Files read: `pharmacy_provider.dart`, `pharmacy_realtime_sync_helper.dart`, `db_helper.dart`, `supabase_sync_service.dart` (targeted reading of the save paths, the realtime handler, the stock rebuild and the index list, not every line of these very large files).
+
+## 4.1 Single source of truth for stock — FAIL (two stock columns)
+
+- `product_master` has **no stock column**. Displayed stock is `SUM(stock_batches.current_stock)` (db_helper 300, 1825, 2012; provider 3424, 3480, 13761). The column the app reads and writes locally is `current_stock`.
+- The cloud functions read and write **`current_quantity`** (stock_convergence_master.sql 470-613, 948). The check constraint `chk_stock_non_negative` is on `current_quantity` only.
+- Locally, `current_quantity` is filled **once** at startup (db_helper 781) and from cloud pulls. No local save, edit or delete updates it (saveSale 9279, savePurchase 9689/9696/9840 all change `current_stock` only). So `SUM(current_quantity)` locally goes stale straight after the first local entry. Pull mapping (supabase_sync_service 2680, 6243) copies one column into the other, so a pull can overwrite the other column.
+- A local rebuild (`recalculateStockFromLedgerDirect`, run after every realtime event) recomputes `current_stock` from purchases, sales, returns, adjustments and write-offs. This is a good safety net, but:
+  - it counts sales `qty` only, not `f_qty` (free units), so free units given on a sale are never taken off stock by the rebuild;
+  - it never writes `current_quantity`;
+  - I did not confirm that it is atomic (it uses a batch; I did not check whether that batch is inside one transaction).
+- RAM: `_products[].stock` and `_productMaster[].stock` are adjusted by hand after commit (saveSale 9348-9358). These can drift from the database until the next reload.
+
+Verdict: the displayed stock and the cloud agree only because the rebuild and pulls keep patching them. They are not one source of truth. Decision needed from the owner: drop one column, or keep `current_quantity` updated in every local write.
+
+## 4.2 Multi-terminal numbering and realtime — PARTIAL
+
+- For a NEW sale the number comes from the cloud atomic allocator (`allocateRemoteAtomicSequence`, 2.5 s timeout, saveSale ~9040). Two PCs cannot get the same number from it. With the continuous-numbering fix it also survives the year change.
+- There is no handling of `23505` or `sales_invoices_pkey` in the provider or sync service. It is not needed on the cloud path, because the functions use `ON CONFLICT (entry_no) DO UPDATE` and an idempotency key (a repeat of the same save returns the same result).
+- PC 2's on-screen number: realtime event → 220 ms debounce → rebuild stock → `loadRecentDocumentsFromDb` → `SyncEventBus`. The sales screen then calls `_checkAndRefreshEntryNo()` **only when the screen is empty and not edited** (sales_screen ~528). A PC mid-bill keeps its old preview number, but the save still takes a fresh cloud number, so this is cosmetic.
+- The debounce re-arms itself every 220 ms while `DbHelper.isBillingActive`, so a busy counter delays its own refresh until billing ends. This is by design, but it means a counter doing back-to-back bills may not show the other PC's bills for a while.
+- RISK (not verified end-to-end): if the cloud call times out, the app falls back to a local number (`_generateNextNoWithFY`). That number can equal one the cloud has since issued; on sync the cloud upsert would **overwrite** the other bill. A purely offline PC is in the same position. Needs a test on the push path.
+- The local unique index is on `(financial_year, entry_no)` (db_helper 813-821) while the table key is `entry_no` alone. Harmless now that numbers continue across years.
+
+## 4.3 Transactions and RAM — PARTIAL PASS (sampled)
+
+- 63 uses of `executeSerializedTransaction` in the provider. `saveSale` (9052) and `savePurchase` (9582) run all header, item, stock and ledger writes inside it, and the RAM lists (`_sales.insert`, stock adjustments) are changed after the commit, with a "POST-COMMIT" section (9335+). This is correct.
+- Not individually checked: the delete functions, the damage/adjustment/payment saves and the realtime batch writer beyond what Part 3 recorded. Part 3 already noted that `addSupplierPayment` is a plain local insert and `deleteSupplierPayment` a hard delete.
+- Stock numbers in RAM are adjusted by arithmetic after commit rather than re-read, so a failed or partial write elsewhere would show a wrong figure until the next reload.
+
+## 4.4 Indexes — PASS with minor issues
+
+Good coverage on `stock_batches`, `sales_items`, `purchase_items` and `product_master` (name, nocase name, generic, barcode, HSN, schedule, product+batch, product+stock, expiry).
+
+- Missing: an index on `sales_return_invoices(original_invoice_no)`. The repeat-return check added in Part 1 filters on it. Fine for a small shop, slower as returns grow.
+- Missing: indexes on `sales_return_items(product_id)`, `stock_adjustment_items(product_id)` and `stock_write_offs(product_id)` (used by the stock rebuild and by product history).
+- Queries compare `batch_number = ? COLLATE NOCASE`, but the `(product_id, batch_number)` indexes use the default collation, so only the `product_id` part of the index is used. Cheap, since one product has few batches.
+- Many indexes are created two or three times under different names (for example `sales_items(invoice_no)`, `purchase_items(entry_no)`, `stock_batches(product_id, batch_number)`). They cost a little on every save and can be pruned.
+
+## Master Entry-Page Scorecard
+
+| # | Entry page | Stock source of truth | Numbering across PCs | Transaction + RAM after commit | Indexes | Overall |
+|---|---|---|---|---|---|---|
+| 1 | Sales | FAIL (two columns; free qty not in rebuild) | PASS online / RISK offline | PASS | PASS | **FAIL** until the stock column decision |
+| 2 | Sales Return | FAIL (same) | PASS online | PASS (checked in Part 1) | PASS, add `original_invoice_no` index | **FAIL** |
+| 3 | Purchase | FAIL (same) | PASS online / RISK offline | PASS | PASS | **FAIL** |
+| 4 | Purchase Return | FAIL (same) | PASS online | Not fully checked | PASS | **FAIL** |
+| 5 | Damage / write-off | FAIL (same) | PASS online | Not fully checked | Add `product_id` index | **FAIL** |
+| 6 | Stock Adjustment | FAIL (same) | PASS online | Not fully checked | Add `product_id` index | **FAIL** |
+| 7 | Payment | n/a (no stock) | RISK: local-first, hard delete (Part 3) | FAIL (Part 3) | PASS | **FAIL** |
+
+The cloud side (atomic functions, allocator, idempotency, concurrency tests) passes for all entry types. Every FAIL above is in the local app.
+
+## Recommended order of fixes
+1. Decide the stock column: keep `current_stock` as the only local column and map it to the cloud's `current_quantity` on push/pull, or update both in every local write.
+2. Make the stock rebuild count `f_qty` on sales and make it atomic.
+3. Test the offline-number fallback against the cloud upsert, then block or renumber on conflict.
+4. Payment entry: soft delete and cloud-first save (Part 3).
+5. Add the four indexes above and remove the duplicate ones.
+
+## Part 4 fix 1 — two stock columns: FIXED (local `current_quantity` now always equals `current_stock`)
+
+Decision: keep `current_stock` as the app's column; the cloud keeps `current_quantity`.
+- `db_helper.dart` (`_ensurePerformanceIndexes`): existing rows where the two differ are corrected at startup, and two SQLite triggers (`trg_sb_mirror_qty_upd`, `trg_sb_mirror_qty_ins`) copy every change of `current_stock` into `current_quantity`. No save, edit, delete, rebuild or pull code needed to change.
+- Tested the SQL on a scratch database: insert 50, sell 7 → both columns 43. `flutter analyze` clean on `db_helper.dart`.
+- Takes effect when the app is next started with this build (not in the installed 4.6.2 package until it is rebuilt).
+- Still open (fix 2): the stock rebuild ignores free units (`f_qty`) on sales and is not confirmed atomic.

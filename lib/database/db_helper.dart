@@ -778,7 +778,25 @@ class DbHelper {
       await ensureColumnExists(db, 'stock_batches', 'branch_id', "TEXT DEFAULT 'MAIN_STORE'");
       await ensureColumnExists(db, 'stock_batches', 'current_quantity', "INTEGER DEFAULT 0");
       try {
-        await db.execute("UPDATE stock_batches SET current_quantity = current_stock WHERE (current_quantity = 0 OR current_quantity IS NULL) AND current_stock != 0;");
+        // current_stock is the app's column; current_quantity is the cloud's name.
+        // Keep them identical: fix existing rows, then mirror every future write.
+        await db.execute("UPDATE stock_batches SET current_quantity = current_stock WHERE IFNULL(current_quantity, -1) != IFNULL(current_stock, 0);");
+        await db.execute('DROP TRIGGER IF EXISTS trg_sb_mirror_qty_upd;');
+        await db.execute('DROP TRIGGER IF EXISTS trg_sb_mirror_qty_ins;');
+        await db.execute('''
+          CREATE TRIGGER trg_sb_mirror_qty_upd AFTER UPDATE OF current_stock ON stock_batches
+          WHEN IFNULL(NEW.current_quantity, -1) != IFNULL(NEW.current_stock, 0)
+          BEGIN
+            UPDATE stock_batches SET current_quantity = IFNULL(NEW.current_stock, 0) WHERE rowid = NEW.rowid;
+          END;
+        ''');
+        await db.execute('''
+          CREATE TRIGGER trg_sb_mirror_qty_ins AFTER INSERT ON stock_batches
+          WHEN IFNULL(NEW.current_quantity, -1) != IFNULL(NEW.current_stock, 0)
+          BEGIN
+            UPDATE stock_batches SET current_quantity = IFNULL(NEW.current_stock, 0) WHERE rowid = NEW.rowid;
+          END;
+        ''');
       } catch (_) {}
 
       await ensureColumnExists(db, 'sales_invoices', 'branch_id', "TEXT DEFAULT 'MAIN_STORE'");
