@@ -485,3 +485,12 @@ Decision: keep `current_stock` as the app's column; the cloud keeps `current_qua
 - Sales lines now count `qty + f_qty`, matching the cloud function and purchases. Cloud has no sale lines with free units today (checked: 0) and the sales screen has no field that sets them, so this is protection for later.
 - Open (dormant): local `saveSale` still stores no `f_qty` and deducts only `qty` (also its edit/revert paths). Harmless while no sale line carries free units; to be changed together with a UI field if free units on sales are ever wanted.
 - `flutter analyze` clean on `supabase_sync_service.dart` and `pharmacy_provider.dart`. No automated test covers this function.
+
+## Part 4 fix 3 — local-number fallback (the "offline bill number can overwrite" risk) — CHECKED, ONE PATH FIXED
+
+Result of tracing every save path:
+- Sales, purchase, sales return, purchase return, stock adjustment and write-off screens all go through `PharmacyConvergenceHelper.saveOrEdit…`: the server assigns the number and **nothing is saved locally when the server cannot be reached** ("You're in offline"). The local number guess is never used to save, so the overwrite risk does not exist on these screens. The cloud sale and adjustment functions also ignore a client-sent number for a new entry and allocate their own.
+- The one path that still saved locally with a locally guessed number was **Stock Checking** (`stock_checking_screen.dart`, "adjust through stock checking"). The cloud then gave the adjustment a different number, so the same adjustment could exist twice locally after the next pull (stock counted twice).
+- Fix: that screen now calls `saveOrEditStockAdjustment` (server-first), with the financial year set. On failure the existing error snackbar shows and the checked items are not moved.
+- Remaining local-first callers: `saveSale` for special-order records (no items, no stock effect) and the REST fallback `_pushSaleInvoiceRestFallback` (only reached when both cloud functions are unavailable; it merges on entry_no). Not changed.
+- `flutter analyze` clean on `stock_checking_screen.dart`. Not run in the app: needs one real stock-check save with the cloud connected.

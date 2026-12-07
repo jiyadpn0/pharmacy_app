@@ -2430,9 +2430,18 @@ class _AdminAdjustmentPanelState extends State<AdminAdjustmentPanel> {
           reason: "ADJUSTED THROUGH STOCK CHECKING",
           items: adjustmentItems,
           grandTotal: adjustmentItems.fold(0.0, (sum, i) => sum + (i.total)),
+          financialYear: pharma.selectedFinancialYear,
         );
 
-        await pharma.saveStockAdjustment(adj);
+        // Server-first, like the Stock Adjustment screen: the server assigns the number,
+        // and nothing is saved on this PC if the server cannot be reached.
+        if (!mounted) return;
+        await PharmacyConvergenceHelper.saveOrEditStockAdjustment(
+          context,
+          pharma,
+          adj,
+          isEditMode: false,
+        );
         PharmacyConvergenceHelper.notifyBulkImportCompleted(
           pharma,
           categories: {'batches', 'prescriptions_adjustments'},
