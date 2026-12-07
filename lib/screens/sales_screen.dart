@@ -4992,6 +4992,23 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
         return;
       }
 
+      // Zero-rate guard (standard billing rule): a new bill cannot carry a priced line at nil rate.
+      // Without this the line was silently billed as Rs 1.00. Set the rate on the product or the line.
+      if (!_isExistingEntry) {
+        final zeroRate = validItems.where((it) => it.qty > 0 && it.sRate <= 0 && it.total <= 1.0).toList();
+        if (zeroRate.isNotEmpty) {
+          _isSaving = false;
+          if (mounted) setState(() {});
+          final names = zeroRate.map((it) => it.product.name).take(5).join(', ');
+          AppLogger.instance.warn("VALIDATION_FAILED", "Save stopped: zero selling rate on $names");
+          _showFastDialog(
+            title: "Selling Rate Missing",
+            content: "These items have no selling rate: $names.\n\nEnter a rate on the line (or set the product's sale price) before saving.",
+          );
+          return;
+        }
+      }
+
       AppLogger.instance.info("VALIDATION_PASSED", "Sale Pre-save Validation Passed — Items: ${validItems.length}, Total: ₹${_netTotalCtrl.text}");
 
     // --- Statutory Schedule H1 / Schedule X / Narcotic Compliance Guard ---

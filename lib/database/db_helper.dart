@@ -862,6 +862,12 @@ class DbHelper {
       await execSafe('CREATE INDEX IF NOT EXISTS idx_sb_lookup_stock ON stock_batches(product_id, batch_number, current_stock);');
       await execSafe('CREATE INDEX IF NOT EXISTS idx_accounts_name ON accounts(name);');
       await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_items_prod_batch ON sales_items(product_id, batch_number);');
+      // Lookups by original invoice (repeat-return check) and by product on the small item tables
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_ret_orig_inv ON sales_return_invoices(original_invoice_no);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_sales_ret_items_pid ON sales_return_items(product_id);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_ret_items_pid ON purchase_return_items(product_id);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_adj_items_pid ON stock_adjustment_items(product_id);');
+      await execSafe('CREATE INDEX IF NOT EXISTS idx_wo_pid ON stock_write_offs(product_id);');
       await execSafe('CREATE INDEX IF NOT EXISTS idx_pur_items_prod_batch ON purchase_items(product_id, batch);');
 
       // High-performance Date Range & History Lookup Indexes for Analysis & Entry Pages

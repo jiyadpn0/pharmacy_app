@@ -668,6 +668,42 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     });
   }
 
+  /// Month/year from "MM/YY", "MM/YYYY" or "YYYY-MM[-DD]"; null when it cannot be read (no warning then).
+  int? _expiryMonthKey(String raw) {
+    final t = raw.trim();
+    var m = RegExp(r'^(\d{4})-(\d{1,2})').firstMatch(t);
+    if (m != null) return int.parse(m.group(1)!) * 100 + int.parse(m.group(2)!);
+    m = RegExp(r'^(\d{1,2})[/-](\d{2}|\d{4})$').firstMatch(t);
+    if (m != null) {
+      final y = int.parse(m.group(2)!);
+      return (y < 100 ? 2000 + y : y) * 100 + int.parse(m.group(1)!);
+    }
+    return null;
+  }
+
+  Future<String?> _findBatchExpiryClash(List<PurchaseItem> items) async {
+    try {
+      final db = await DbHelper.instance.database;
+      for (final it in items) {
+        final batch = it.batch.trim();
+        final newKey = _expiryMonthKey(it.expiry);
+        if (it.id.isEmpty || batch.isEmpty || newKey == null) continue;
+        final rows = await db.rawQuery(
+          'SELECT DISTINCT expiry_date FROM stock_batches WHERE product_id = ? AND LOWER(TRIM(batch_number)) = ? AND IFNULL(current_stock, 0) > 0',
+          [it.id, batch.toLowerCase()],
+        );
+        for (final r in rows) {
+          final oldRaw = r['expiry_date']?.toString() ?? '';
+          final oldKey = _expiryMonthKey(oldRaw);
+          if (oldKey != null && oldKey != newKey) {
+            return "${it.productName} batch $batch is already in stock with expiry $oldRaw, but this bill says ${it.expiry}.\n\nOne batch number should have one expiry. Check the strip, or save anyway if this really is a different lot.";
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> _saveColumnWidths() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -5204,6 +5240,23 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         )).toList(),
         grandTotal: _grandTotalNotifier.value,
       );
+
+      // Same product + batch number must carry the same expiry (a batch is one manufacturer lot).
+      // Warn on a new entry when stock already holds this batch with a different expiry month.
+      if (!isEdit) {
+        final clash = await _findBatchExpiryClash(entry.items);
+        if (!mounted) return;
+        if (clash != null) {
+          final goOn = await AppDialogs.showConfirmDialog(
+            context: context,
+            title: "Batch Expiry Mismatch",
+            content: clash,
+            yesLabel: "SAVE ANYWAY",
+            noLabel: "GO BACK",
+          );
+          if (goOn != true) return;
+        }
+      }
 
       if (!mounted) return;
       if (mounted) {

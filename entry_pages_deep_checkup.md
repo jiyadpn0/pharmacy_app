@@ -502,3 +502,11 @@ In `pharmacy_provider.dart` (`addSupplierPayment` … `updatePatientPayment`):
 - **Balance arithmetic** on `suppliers.current_balance` / `patients.current_balance` (10 statements) is now `ROUND(..., 2)`, so repeated payments cannot leave 0.0000001 residue.
 - Still open: payments are saved on the PC first and pushed afterwards (not server-first like the entry pages). The balance is a running total changed on each PC, so two PCs paying the same supplier at once rely on the sync to reconcile it. A cloud function for payments would be the full fix.
 - `flutter analyze` clean on `pharmacy_provider.dart`. Not exercised in the app.
+
+## Part 4 fix 5 — standard billing rules (decided without asking; analyzed, not run in the app)
+
+- **Indexes** (`db_helper.dart`): added `sales_return_invoices(original_invoice_no)` and `product_id` indexes on `sales_return_items`, `purchase_return_items`, `stock_adjustment_items`, `stock_write_offs`. The duplicate indexes were left alone: other startup code recreates them under their own names, so dropping them would only churn.
+- **Zero selling rate** (`sales_screen.dart`, save validation): a NEW bill can no longer be saved with a line at nil rate (previously it was silently billed at Rs 1.00). The dialog names the items. Existing bills opened for edit are not blocked.
+- **Same batch, different expiry** (`purchase_screen.dart`): on a NEW purchase, if stock already holds that product+batch with a different expiry month, a warning offers "Go back" or "Save anyway". Formats it cannot read (not MM/YY, MM/YYYY or YYYY-MM) give no warning. Edits are not checked, so typo corrections still work.
+- **Duplicate supplier invoice**: kept as a hard block (enforced on the server).
+- **Sales free units**: left as is until a field to enter them exists.
