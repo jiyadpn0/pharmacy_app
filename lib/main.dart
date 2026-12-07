@@ -522,43 +522,49 @@ class ERPWindowListener extends WindowListener {
     if (AppCloseHandler.isClosing) return;
     AppCloseHandler.isClosing = true;
 
-    try {
-      // Stop periodic sync, maintenance, and realtime subscriptions before backing up & closing
-      DeltaSyncService.instance.stopPeriodicSync();
-      DatabaseMaintenanceService.instance.stopPeriodicMaintenance();
-      SupabaseRealtimeService.instance.disposeAll();
-      LanSyncService.instance.dispose();
+    // Safety net: whatever happens below (locked database, slow backup, hung
+    // service), the process must end so the taskbar X always closes the app.
+    Timer(const Duration(seconds: 45), () => exit(0));
 
-      // Perform a final fast maintenance cycle (WAL compaction and outbox pruning)
+    try {
+      // Hide at once so the user sees the app close, then finish housekeeping.
       try {
-        await DatabaseMaintenanceService.instance.performMaintenance(
-          truncateWal: true,
-          runOptimize: true,
-          pruneHousekeeping: true,
-        );
+        await windowManager.hide();
+      } catch (e) {
+        debugPrint("Error hiding window on close: $e");
+      }
+
+      try {
+        DeltaSyncService.instance.stopPeriodicSync();
+        DatabaseMaintenanceService.instance.stopPeriodicMaintenance();
+        SupabaseRealtimeService.instance.disposeAll();
+        LanSyncService.instance.dispose();
+      } catch (e) {
+        debugPrint("Close shutdown note: $e");
+      }
+
+      // Final fast maintenance (WAL compaction); skipped if the database is busy
+      // (for example another counter window shares the same file).
+      try {
+        await DatabaseMaintenanceService.instance
+            .performMaintenance(truncateWal: true, runOptimize: true, pruneHousekeeping: true)
+            .timeout(const Duration(seconds: 8));
       } catch (e) {
         debugPrint("Close maintenance note: $e");
       }
 
-      bool isPreventClose = await windowManager.isPreventClose();
-      if (isPreventClose) {
-        try {
-          await windowManager.hide();
-        } catch (e) {
-          debugPrint("Error hiding window on close: $e");
-        }
-
-        try {
-          await DbHelper.instance.autoBackupOnClose();
-        } catch (e) {
-          debugPrint("Auto backup on close error: $e");
-        }
-
-        await windowManager.destroy();
+      try {
+        await DbHelper.instance.autoBackupOnClose().timeout(const Duration(seconds: 25));
+      } catch (e) {
+        debugPrint("Auto backup on close error: $e");
       }
     } catch (e) {
       debugPrint("Window close error: $e");
-      await windowManager.destroy();
+    } finally {
+      try {
+        await windowManager.destroy();
+      } catch (_) {}
+      exit(0);
     }
   }
 

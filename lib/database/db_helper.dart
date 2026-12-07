@@ -326,6 +326,17 @@ class DbHelper {
       }
 
       final now = DateTime.now();
+      // Closing the app must stay fast: a full verified snapshot of a large database
+      // can take many seconds, so skip it when a recent backup already exists.
+      try {
+        final recent = await backupDir.list().toList();
+        for (final e in recent) {
+          if (e is File && e.path.endsWith('.db') && now.difference(e.lastModifiedSync()).inMinutes < 30) {
+            debugPrint("Auto-backup on close skipped: a backup from the last 30 minutes exists.");
+            return;
+          }
+        }
+      } catch (_) {}
       final timestampStr = "${now.year}_${now.month.toString().padLeft(2, '0')}_${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}";
       final backupPath = join(backupDir.path, 'backup_$timestampStr.db');
       final backupFile = File(backupPath);
