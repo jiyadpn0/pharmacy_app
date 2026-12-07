@@ -2638,24 +2638,22 @@ class PharmacyProvider extends ChangeNotifier {
 
     final res = await db.query(
       'voucher_sequences',
-      columns: ['last_sequence'],
-      where: 'voucher_type = ? AND financial_year = ?',
-      whereArgs: [voucherKey, fy],
+      columns: ['MAX(last_sequence) AS last_sequence'],
+      where: 'voucher_type = ? AND last_sequence < 1000000',
+      whereArgs: [voucherKey],
     );
 
+    // Numbers continue across financial years (entry_no is the key), so the
+    // counter is the highest across all years, not just the selected one.
     int lastSeq = 0;
     if (res.isNotEmpty) {
       lastSeq = (res.first['last_sequence'] as int? ?? 0);
-      if (lastSeq >= 1000000) {
-        lastSeq = 0;
-      }
     }
 
     int maxInDb = 0;
     try {
       final maxRes = await db.rawQuery(
-        "SELECT MAX(CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER)) as max_no FROM $table WHERE (financial_year = ? OR financial_year IS NULL OR financial_year = '') AND entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
-        [fy],
+        "SELECT MAX(CAST(CASE WHEN entry_no NOT GLOB '*[^0-9]*' THEN entry_no WHEN entry_no GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]_[0-9]*' THEN SUBSTR(entry_no, INSTR(entry_no, '_') + 1) ELSE '0' END AS INTEGER)) as max_no FROM $table WHERE entry_no GLOB '[0-9]*' AND IFNULL(is_deleted, 0) = 0",
       );
       maxInDb = (maxRes.first['max_no'] as num?)?.toInt() ?? 0;
     } catch (_) {}
@@ -2666,8 +2664,7 @@ class PharmacyProvider extends ChangeNotifier {
       final dbRows = await db.query(
         table,
         columns: [column],
-        where: '(financial_year = ? OR financial_year IS NULL OR financial_year = '') AND IFNULL(is_deleted, 0) = 0',
-        whereArgs: [fy],
+        where: 'IFNULL(is_deleted, 0) = 0',
         orderBy: 'rowid DESC',
         limit: 100,
       );

@@ -273,3 +273,136 @@ _dupSupInvNotifier.value = _computeDuplicateSupInv();   // reuse the loop from b
 | Existing data | The cloud already holds 3 supplier + invoice combinations with several purchases each (`BY PHARMA / INV1`, `FERNS HOSPITAL SUPPLIES / VNFI`, `STARLEX ... / JIYAD`), probably from earlier testing. They are left alone and can still be edited without changing the invoice number. |
 | Test script | `tools/concurrency_check.py` now gives each purchase its own invoice number, because reusing one is now rejected. |
 | 2.1, 1.1, 2.4, 2.5, 3.1-3.3, 3.8, 5.1 and the low items | NOT CHANGED. |
+
+---
+---
+
+# Part 3 - Damage Entry, Stock Adjustment, Payment Entry (read-only)
+
+Files: `lib/screens/damage_entry_screen.dart`, `lib/screens/stock_adjustment_batch_screen.dart`, `lib/screens/payment_entry_screen.dart`, plus the save code they call (`saveOrEditStockAdjustment` in `pharmacy_convergence_helper.dart`, `fn_process_stock_adjustment_atomic` in `stock_convergence_master.sql`, `addSupplierPayment` in `pharmacy_provider.dart`).
+No Dart file was changed. I read the code, the live cloud constraints and function source, and nothing else.
+
+Evidence labels: **Confirmed** = checked against the live cloud database or data. **From reading** = traced in code only. Nothing was profiled.
+
+## Cross-cutting finding found while tracing the sequences (affects every entry type)
+
+| # | Finding | Where | Sev | Evidence |
+|---|---|---|---|---|
+| X.1 | **The first entry of a new financial year can overwrite last year's entry #1.** Entry numbers restart at 1 for each financial year (`voucher_sequences` has one counter per type and year), but every header table has `PRIMARY KEY (entry_no)` with no year in it, and all five save functions do `ON CONFLICT (entry_no) DO UPDATE`. On 1 April 2027 the first new sales bill is number 1 again; it would overwrite the 2026-27 bill #1 header, and the function then deletes that number's items and re-applies stock without reversing the old bill. The same happens for purchases, returns and adjustments. The old `2026-27_N` local keys were an earlier workaround for this. | `public.allocate_entry_sequence` (live), `stock_convergence_master.sql:2146` (`ON CONFLICT (entry_no)`), same pattern in all 5 `fn_process_*_atomic` functions | **High** (due 1 April 2027) | **Confirmed**: constraints read from the live database (`stock_adjustments_pkey PRIMARY KEY (entry_no)`, same for the other 4), ON CONFLICT targets read from the live function source, counter is per year. I did NOT run it, because the test would overwrite a real bill. |
+
+Fix options (needs your decision, because it touches every table and every sync path):
+1. **Recommended:** make the key `(financial_year, entry_no)` on the 5 header tables and the item tables' `invoice_no / return_no / adjustment_no` links, and change each function to `ON CONFLICT (financial_year, entry_no)`. Big change; needs a dry run on a copy.
+2. **Smaller and safer before April 2027:** do not restart numbering. Make `allocate_entry_sequence` continue from the highest number ever used (ignore the year):
+```sql
+-- allocate_entry_sequence: use one counter for all years
+-- replace  WHERE voucher_type = p_table AND financial_year = p_fy   with   WHERE voucher_type = p_table
+-- and      WHERE financial_year = %L                                 with   (no year filter)
+```
+Numbers then keep growing across years, there is no collision, and nothing else has to change. Bills show a larger number in the new year, which some shops dislike for printed invoices.
+
+## 1. Unit and batch deduction
+
+How it works: **a damage entry is saved as a stock adjustment with negative quantities** (`damage_entry_screen.dart:518`, `saveOrEditStockAdjustment`), through `fn_process_stock_adjustment_atomic`. It does not use `fn_process_stock_write_off_atomic`; only `damage_expiry_screen.dart:123` does. Quantities are in atomic units (tablets); there is no pack/loose entry on these screens. The cloud function nets the signed quantity per product + batch, refuses a net deduction that would take the batch below zero (`INSUFFICIENT_STOCK`), and spreads the deduction over matching batch rows by expiry. The local code uses the same signed net delta (`pharmacy_convergence_helper.dart:1815-1904`).
+
+| # | Finding | Where | Sev | Evidence |
+|---|---|---|---|---|
+| 1.1 | Negative batch stock is not possible: cloud pre-check (`stock_convergence_master.sql` adjustment function, "Pre-flight check") and a client check against shelf stock. | `damage_entry_screen.dart:493-504` | OK | From reading. |
+| 1.2 | **A stock adjustment applies the difference it saw on screen, not the counted figure.** The variance is `physical - system stock` where system stock is the copy loaded when the row was picked (`selectedBatch.stock`). If another PC sells 5 units after the row is picked and before Save, the cloud applies the old variance on top of the new stock, so the result is not the counted physical quantity. | `stock_adjustment_batch_screen.dart:491-497` | Medium | From reading. |
+| 1.3 | **The adjustment screen does not stop the same batch being entered on two rows, and does not add the rows together.** Each row's variance is worked out against the same system stock. Example: stock 100, row 1 counted 90 (variance -10), row 2 counted 80 (variance -20). The cloud nets them to -30 and the stock becomes 70, which is neither count. The damage screen does aggregate duplicates (`damage_entry_screen.dart:472-474`). | `stock_adjustment_batch_screen.dart:471-511`, `1535-1546` | **High** | From reading; the cloud side nets the rows exactly as described. |
+| 1.4 | A positive adjustment (or a restored return) on a batch that no longer exists creates a bare batch row with expiry `--/--` and no rates or pack size. The adjustment screen only lets you pick existing batches, so this is rare. | `stock_convergence_master.sql:2251-2259` (adjustment), `1874-1880` (purchase return) | Low | From reading. |
+| 1.5 | Damage quantity is taken as `abs()`, so typing `-5` writes off 5. | `damage_entry_screen.dart:450`, `510` | Low | From reading. |
+
+Fix for 1.3 (aggregate duplicate batch rows before working out variance, and block conflicting counts):
+```dart
+// stock_adjustment_batch_screen.dart, before the item loop at :471
+final seen = <String, int>{};
+for (final row in _rows) {
+  if (row.selectedBatch == null || row.physicalCtrl.text.isEmpty) continue;
+  final key = '${row.selectedBatch!.id}|${row.selectedBatch!.batch.trim().toLowerCase()}';
+  seen[key] = (seen[key] ?? 0) + 1;
+}
+if (seen.values.any((n) => n > 1)) {
+  _showDialog('Duplicate Batch', 'The same product batch is entered on more than one row. Keep one row per batch.');
+  return;
+}
+```
+Fix for 1.2: compare against the live cloud stock right before saving, and ask the user to recount if it changed:
+```dart
+// before building adjustmentItems: re-read stock for each row's batch and compare with row.selectedBatch.stock
+```
+
+## 2. Multi-row and reversal integrity
+
+| # | Finding | Where | Sev | Evidence |
+|---|---|---|---|---|
+| 2.1 | Edit restores the exact old quantity per batch with the correct sign: the cloud adds `-old_qty` for each old item, so old damage (negative) comes back and old surplus (positive) is taken off. The local code does the same. | `stock_convergence_master.sql` adjustment function "old items" loop; `pharmacy_convergence_helper.dart:1818-1832` | OK | From reading. |
+| 2.2 | The damage screen adds back the previous quantities before its stock check on an edit (`prevActiveQtyByBatch`), and only for an active entry. | `damage_entry_screen.dart:478-504` | OK | From reading. |
+| 2.3 | The delete function is `fn_void_stock_adjustment_atomic`; I did not trace its restore here. | `stock_convergence_master.sql:3042` | Not checked | - |
+| 2.4 | **Sign convention differs between the two screens.** Damage entries save a negative quantity with a POSITIVE value (`total: totalPaise / 100.0`, loss). Stock adjustments save a signed value (`variance * unitCost`, negative for shrinkage). A report that adds up `total` across both gets mixed signs. | `damage_entry_screen.dart:518-520` vs `stock_adjustment_batch_screen.dart:505-507` | Medium | From reading. |
+| 2.5 | Damage saves `purchaseRate: row.product!.purchaseRate` (pack rate), but the value is worked out from landing cost first. Adjustment saves the landing cost as `purchaseRate`. | `damage_entry_screen.dart:519`, `stock_adjustment_batch_screen.dart:506` | Low | From reading. |
+| 2.6 | Damage and adjustments share one number series (`stock_adjustments`), so a damage entry takes the next adjustment number. | `damage_entry_screen.dart:599` | Low | From reading. |
+
+Fix for 2.4: store damage values as negative: `total: -totalPaise / 100.0` and `grandTotal: -grandTotalPaise / 100.0`, and check any report that sums them.
+
+## 3. Voucher and ledger precision
+
+| # | Finding | Where | Sev | Evidence |
+|---|---|---|---|---|
+| 3.1 | Damage valuation is exact integer paise: unit cost is `toPaise(cost) / pack` rounded, then `× qty`. | `damage_entry_screen.dart:513-522`, `1655-1664` | OK | From reading. |
+| 3.2 | **Adjustment valuation is plain decimals**, unrounded `landingCost / pack × variance`, then summed. | `stock_adjustment_batch_screen.dart:32-49`, `501`, `507`, `614` | Medium | From reading. |
+| 3.3 | If a product has no cost, damage is valued at its MRP (selling price), which overstates the loss. | `damage_entry_screen.dart:1660-1662` | Low | From reading. |
+| 3.4 | **Supplier payment amounts are stored exactly as typed**, with no rounding to 2 decimals (`100.456` is kept). | `payment_entry_screen.dart:703`, `846` | Medium | From reading. |
+| 3.5 | The supplier balance on the payment screen is added up in decimals from in-memory lists (purchases + payments + credit notes + returns). The screen has no check for deleted rows; whether the lists contain deleted rows I could not tell. A second balance, `suppliers.current_balance`, is changed by running `+/-` on each save. The two can disagree. | `payment_entry_screen.dart:63-93`, `pharmacy_provider.dart:14553` | Medium | From reading; not run. |
+| 3.6 | The supplier list shows balances rounded to whole rupees (`toStringAsFixed(0)`), so a balance of ₹0.40 shows as 0. | `payment_entry_screen.dart:326` | Low | From reading. |
+
+Fix for 3.4: `final double amt = TaxCalculator.round(double.tryParse(amountCtrl.text.trim()) ?? 0.0);` and use `amt` at `:703` and `:846`.
+Fix for 3.2: use the same paise helper as the damage screen (`_getLooseUnitCostPaise`) in `_getGrandTotal()` and at `:501-507`.
+
+## 4. Voucher numbers and double submit
+
+| # | Finding | Where | Sev | Evidence |
+|---|---|---|---|---|
+| 4.1 | Damage and adjustment: new numbers come from the cloud at save time, so two PCs cannot collide. The save is blocked while `_isSaving` is set (`:417`, `:431`) and reset in `finally`. | `damage_entry_screen.dart:417-429`, `stock_adjustment_batch_screen.dart:431-443` | OK | From reading; adjustment numbering **Confirmed** by the concurrency test. |
+| 4.2 | `_isSaving` is set to false while the PIN window is open and set back afterwards. A second Save during that window is blocked by the dialog itself, so this is only a small gap. | `stock_adjustment_batch_screen.dart:452-465` | Low | From reading. |
+| 4.3 | **Payments get no running number.** The payment id is `PAY-<terminal prefix>_<milliseconds>`, made when the dialog opens. It is unique per PC in practice, but it is not a numbered voucher and sorts by time. | `payment_entry_screen.dart:545` | Low | From reading. |
+| 4.4 | Double-clicking Save Payment: the in-progress flag is set only after two awaits (confirm dialog and the online check), so a second click can start a second save with the same id. The database key stops a second payment from being stored, but the failed second save throws with no `catch`, so nothing is shown. When the flag is set, a click shows "Invalid Payment Amount", which is the wrong message. | `payment_entry_screen.dart:629`, `689-696`, `719-721`, `pharmacy_provider.dart:14550` | Low | From reading. |
+| 4.5 | **Supplier payments are saved on this PC first** (`pharmacy_provider.dart:14531-14590`): no cloud function, no idempotency key, and the supplier balance is changed by a local running total. Two PCs paying the same supplier each change their own local balance and sync later. This is different from sales, purchases and returns, which save through the cloud first. | `pharmacy_provider.dart:14531-14590` | Medium | From reading; not tested across two PCs. |
+| 4.6 | **Deleting a payment is a hard delete** with no soft-delete flag and no entry in a deletion queue that I could see. The cloud copy may still exist and come back on the next pull. | `pharmacy_provider.dart:14608` | Medium | From reading; needs a live test before relying on it. |
+
+Fix for 4.4: set the flag first, then do the awaits:
+```dart
+// payment_entry_screen.dart:629 - split the two cases
+if (isSaving) return;
+if (amt <= 0) { /* existing invalid-amount dialog */ return; }
+// and call setDialogState(() => isSaving = true) before the confirm/online-check awaits, resetting it on every early return
+```
+Fix for 4.6: soft-delete (`is_deleted = 1`, `updated_at`) and exclude deleted rows in the balance code, as the invoice screens do.
+
+## 5. Speed and screen-lifecycle safety
+
+| # | Finding | Where | Sev | Evidence |
+|---|---|---|---|---|
+| 5.1 | Date pickers and dialogs check `mounted` / `ctx.mounted` after every await in the payment screen. The damage and adjustment screens check `mounted` after their awaits and before dialogs. | `payment_entry_screen.dart:581`, `685`, `695`, `717-720`; `damage_entry_screen.dart:427`, `575`, `589`, `619` | OK | From reading. |
+| 5.2 | The damage and adjustment screens have no date picker; the date is typed text, and a mistyped date is silently replaced by today (`DateFormat('dd/MM/yyyy').tryParse(...) ?? DateTime.now()`). | `damage_entry_screen.dart:611`, `stock_adjustment_batch_screen.dart:610` | Low | From reading. |
+| 5.3 | The payment screen's `build()` uses `Provider.of<PharmacyProvider>(context)` with listening on, so any provider change rebuilds the whole screen, and it repeats the balance loop inside `build()` while the supplier list is empty. | `payment_entry_screen.dart:131-160` | Low | From reading. |
+| 5.4 | Damage and adjustment saves wait for the cloud call (about a second) with the form locked, then reset. No heavy loops on the UI thread were seen. | - | OK | From reading; not profiled. |
+
+---
+
+## Part 3 suggested order
+1. X.1 financial-year overwrite (needs your decision; must be done before 1 April 2027).
+2. 1.3 duplicate batch rows on the adjustment screen.
+3. 4.6 / 4.5 payment delete and local-first saves (needs a live test on two PCs).
+4. 3.4 payment rounding, 3.2 adjustment rounding, 2.4 sign convention.
+5. 1.2, 4.4, and the low items.
+
+---
+
+## Part 3 follow-up: finding X.1 (entry numbers restarting each financial year) — FIXED
+
+Chosen option: **continue numbering across years.** Header tables are keyed by `entry_no` alone, so a restart on 1 April would have overwritten last year's entry #1.
+
+- Cloud: `allocate_entry_sequence` now takes the highest counter across all years and the highest numeric `entry_no` in the table (deleted rows included), plus 1, under a per-table advisory lock. Script: `lib/database/fix_continuous_numbering.sql` (run after the other fix files on any new project).
+- App: the local "next number" guess (`_peekNextNo`) and the remote lookup (`fetchRemoteNextEntryNo`) no longer filter by financial year.
+- Test (rolled back, no real data touched): first call for FY 2027-28 gave 5 (after bill 4), then 2026-27 gave 6; purchases gave 18 after 17. Counters confirmed back at sales 4, purchases 17.
+- Not yet fixed from Part 3: the other items in the Part 3 audit.

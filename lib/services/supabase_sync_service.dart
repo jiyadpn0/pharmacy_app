@@ -1380,7 +1380,10 @@ class SupabaseSyncService extends ChangeNotifier {
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
       
       final column = (table == 'prescriptions' || table == 'stock_write_offs') ? 'id' : 'entry_no';
-      String query = '$cleanUrl/rest/v1/$table?select=$column&financial_year=eq.${Uri.encodeComponent(fy)}';
+      // entry_no continues across financial years, so only id-keyed tables are year-filtered.
+      String query = column == 'entry_no'
+          ? '$cleanUrl/rest/v1/$table?select=$column'
+          : '$cleanUrl/rest/v1/$table?select=$column&financial_year=eq.${Uri.encodeComponent(fy)}';
       if (prefix != null && prefix.trim().isNotEmpty) {
         final cleanPrefix = prefix.trim();
         query += '&$column=like.${Uri.encodeComponent('%$cleanPrefix%')}';
