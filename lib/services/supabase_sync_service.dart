@@ -902,8 +902,18 @@ class SupabaseSyncService extends ChangeNotifier {
   }
 
   /// Direct SQL stock recalculation from purchase and sales ledgers when PharmacyProvider reference is omitted
+  /// Reads the documents and rewrites stock in ONE serialized write transaction, so a bill
+  /// saved while this runs can never be overwritten by numbers read before it was saved.
   static Future<void> recalculateStockFromLedgerDirect(sql.Database db) async {
     try {
+      await DbHelper.instance.runWriteTransaction((txn) => _recalculateStockInTxn(txn));
+    } catch (e) {
+      debugPrint("_recalculateStockFromLedgerDirect error: $e");
+    }
+  }
+
+  static Future<void> _recalculateStockInTxn(sql.DatabaseExecutor db) async {
+    {
       final List<Map<String, dynamic>> purRows = await db.rawQuery('''
         SELECT 
           pi.product_id,
@@ -934,7 +944,7 @@ class SupabaseSyncService extends ChangeNotifier {
           si.product_id,
           si.product_name,
           LOWER(TRIM(si.batch_number)) as clean_batch,
-          SUM(IFNULL(si.qty, 0)) as sale_qty
+          SUM(IFNULL(si.qty, 0) + IFNULL(si.f_qty, 0)) as sale_qty
         FROM sales_items si
         JOIN sales_invoices s ON (si.invoice_no = s.entry_no OR CAST(si.invoice_no AS TEXT) = CAST(s.entry_no AS TEXT) OR LOWER(TRIM(si.invoice_no)) = LOWER(TRIM(s.entry_no)))
         WHERE IFNULL(s.is_deleted, 0) = 0 AND IFNULL(si.is_deleted, 0) = 0
@@ -1059,34 +1069,17 @@ class SupabaseSyncService extends ChangeNotifier {
         LEFT JOIN product_master pm ON sb.product_id = pm.id
       ''');
 
-      // Chunk updates inside serialized FIFO write queue so SQLite never locks against concurrent saves
-      const int batchChunkSize = 500;
-      for (int i = 0; i < allBatches.length; i += batchChunkSize) {
-        final chunk = allBatches.sublist(i, (i + batchChunkSize > allBatches.length) ? allBatches.length : i + batchChunkSize);
-        await DbHelper.instance.runWriteTransaction((txn) async {
-          final batch = txn.batch();
-          for (var bRow in chunk) {
-            int rowId = (bRow['rowid'] as num).toInt();
-            String pId = bRow['product_id']?.toString() ?? '';
-            String pName = (bRow['master_name']?.toString() ?? '').trim().toLowerCase();
-            String bNo = (bRow['batch_number']?.toString() ?? '').trim().toLowerCase();
-            String keyId = "$pId|$bNo";
-            String keyName = "$pName|$bNo";
-
-            int? trueStock = calculatedStockMap[keyId] ?? nameBatchStockMap[keyName];
-
-            if (trueStock != null) {
-              batch.rawUpdate('UPDATE stock_batches SET current_stock = ? WHERE rowid = ?', [trueStock, rowId]);
-            } else {
-              batch.rawUpdate('UPDATE stock_batches SET current_stock = 0 WHERE rowid = ?', [rowId]);
-            }
-          }
-          await batch.commit(noResult: true);
-        });
-        await Future.delayed(const Duration(milliseconds: 2));
+      // Single batch inside the caller's transaction: all rows change together or not at all.
+      final batch = db.batch();
+      for (var bRow in allBatches) {
+        int rowId = (bRow['rowid'] as num).toInt();
+        String pId = bRow['product_id']?.toString() ?? '';
+        String pName = (bRow['master_name']?.toString() ?? '').trim().toLowerCase();
+        String bNo = (bRow['batch_number']?.toString() ?? '').trim().toLowerCase();
+        int? trueStock = calculatedStockMap["$pId|$bNo"] ?? nameBatchStockMap["$pName|$bNo"];
+        batch.rawUpdate('UPDATE stock_batches SET current_stock = ? WHERE rowid = ?', [trueStock ?? 0, rowId]);
       }
-    } catch (e) {
-      debugPrint("_recalculateStockFromLedgerDirect error: $e");
+      await batch.commit(noResult: true);
     }
   }
 

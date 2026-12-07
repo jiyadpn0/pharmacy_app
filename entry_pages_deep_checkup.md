@@ -478,3 +478,10 @@ Decision: keep `current_stock` as the app's column; the cloud keeps `current_qua
 - Tested the SQL on a scratch database: insert 50, sell 7 → both columns 43. `flutter analyze` clean on `db_helper.dart`.
 - Takes effect when the app is next started with this build (not in the installed 4.6.2 package until it is rebuilt).
 - Still open (fix 2): the stock rebuild ignores free units (`f_qty`) on sales and is not confirmed atomic.
+
+## Part 4 fix 2 — stock rebuild (`recalculateStockFromLedgerDirect`) — CHANGED (not yet run against a real database)
+
+- It now reads the documents and writes the stock in **one serialized write transaction** (before: reads outside, then writes in chunks of 500). A bill saved while it ran could be overwritten with stale numbers, and a failure part-way left some rows rebuilt and others not.
+- Sales lines now count `qty + f_qty`, matching the cloud function and purchases. Cloud has no sale lines with free units today (checked: 0) and the sales screen has no field that sets them, so this is protection for later.
+- Open (dormant): local `saveSale` still stores no `f_qty` and deducts only `qty` (also its edit/revert paths). Harmless while no sale line carries free units; to be changed together with a UI field if free units on sales are ever wanted.
+- `flutter analyze` clean on `supabase_sync_service.dart` and `pharmacy_provider.dart`. No automated test covers this function.
