@@ -1,5 +1,5 @@
 ﻿===================================================================
- Sahakar Pharmacy ERP v4.6.1 - Windows Deployment & User Guide
+ Sahakar Pharmacy ERP v4.6.2 - Windows Deployment & User Guide
 ===================================================================
 
 REQUIREMENTS:
@@ -11,11 +11,11 @@ REQUIREMENTS:
 
 INSTALLATION OPTIONS:
 Option A (Installer Setup):
-  Run 'PharmacyERP_v4.6.1_Setup.exe' and follow the setup wizard.
+  Run 'PharmacyERP_v4.6.2_Setup.exe' and follow the setup wizard.
   This installs desktop shortcuts and program menu entries.
 
 Option B (Portable / USB Counter Mode):
-  Extract 'PharmacyERP_v4.6.1_Portable.zip' to your desired drive (e.g., 'C:\SahakarERP\').
+  Extract 'PharmacyERP_v4.6.2_Portable.zip' to your desired drive (e.g., 'C:\SahakarERP\').
   Run 'pharmacy_app.exe' directly.
 
 DATA INTEGRITY & SAFETY:
