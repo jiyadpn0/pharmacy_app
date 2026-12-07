@@ -9035,13 +9035,11 @@ class PharmacyProvider extends ChangeNotifier {
       // If entry number is not yet finalized or already claimed, request atomic allocation from Supabase
       if (!isEditMode && ServerConfigService.instance.isConnected) {
         try {
-          final isCleanNum = RegExp(r'^\d+$').hasMatch(finalEntryNo.trim());
-          final taken = await isEntryTaken('sales_invoices', finalEntryNo);
-          if (!isCleanNum || taken || finalEntryNo.isEmpty || finalEntryNo == "AUTO") {
-            final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence('sales_invoices', fy);
-            if (allocated != null && allocated > 0) {
-              finalEntryNo = allocated.toString();
-            }
+          // Always take the number from Supabase's atomic counter for a NEW sale.
+          // The number shown on screen is only a preview; two PCs can show the same one.
+          final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence('sales_invoices', fy);
+          if (allocated != null && allocated > 0) {
+            finalEntryNo = allocated.toString();
           }
         } catch (e) {
           debugPrint('saveSale pre-save cloud atomic sequence lock check: $e');
@@ -9566,15 +9564,12 @@ class PharmacyProvider extends ChangeNotifier {
       // If entry number is not yet finalized or already claimed, request atomic allocation from Supabase
       if (!isEditMode && ServerConfigService.instance.isConnected) {
         try {
-          final isCleanNum = RegExp(r'^\d+$').hasMatch(finalEntryNo.trim());
-          final taken = await isEntryTaken('purchase_entries', finalEntryNo);
-          if (!isCleanNum || taken || finalEntryNo.isEmpty || finalEntryNo == "AUTO") {
-            final allocated = await SupabaseSyncService.instance
-                .allocateRemoteAtomicSequence('purchase_entries', fy)
-                .timeout(const Duration(seconds: 3), onTimeout: () => null);
-            if (allocated != null && allocated > 0) {
-              finalEntryNo = allocated.toString();
-            }
+          // Always take the number from Supabase's atomic counter for a NEW purchase.
+          final allocated = await SupabaseSyncService.instance
+              .allocateRemoteAtomicSequence('purchase_entries', fy)
+              .timeout(const Duration(seconds: 3), onTimeout: () => null);
+          if (allocated != null && allocated > 0) {
+            finalEntryNo = allocated.toString();
           }
         } catch (e) {
           debugPrint('savePurchase pre-save cloud atomic sequence lock check: $e');

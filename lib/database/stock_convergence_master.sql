@@ -450,7 +450,7 @@ BEGIN
             );
         END IF;
     ELSE
-        IF v_entry_no = '' OR v_existing_found THEN
+        IF NOT v_is_edit THEN
             v_entry_no := public.allocate_entry_sequence('sales_invoices', v_fy)::TEXT;
             v_existing_found := false;
         END IF;
@@ -886,7 +886,7 @@ BEGIN
             );
         END IF;
     ELSE
-        IF v_entry_no = '' OR v_existing_found THEN
+        IF NOT v_is_edit THEN
             v_entry_no := public.allocate_entry_sequence('purchase_entries', v_fy)::TEXT;
             v_existing_found := false;
         END IF;
@@ -1323,7 +1323,7 @@ BEGIN
             );
         END IF;
     ELSE
-        IF v_entry_no = '' OR v_existing_found THEN
+        IF NOT v_is_edit THEN
             v_entry_no := public.allocate_entry_sequence('sales_return_invoices', v_fy)::TEXT;
             v_existing_found := false;
         END IF;
@@ -1683,7 +1683,7 @@ BEGIN
             );
         END IF;
     ELSE
-        IF v_entry_no = '' OR v_existing_found THEN
+        IF NOT v_is_edit THEN
             v_entry_no := public.allocate_entry_sequence('purchase_return_entries', v_fy)::TEXT;
             v_existing_found := false;
         END IF;
@@ -2057,7 +2057,7 @@ BEGIN
             );
         END IF;
     ELSE
-        IF v_entry_no = '' OR v_entry_no = 'AUTO' OR v_existing_found THEN
+        IF NOT v_is_edit THEN
             v_entry_no := public.allocate_entry_sequence('stock_adjustments', v_fy)::TEXT;
             v_existing_found := false;
         END IF;

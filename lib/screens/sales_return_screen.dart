@@ -9,7 +9,6 @@ import '../providers/pharmacy_provider.dart';
 import '../providers/pharmacy_convergence_helper.dart';
 import '../database/db_helper.dart';
 import '../services/server_config_service.dart';
-import '../services/supabase_sync_service.dart';
 import '../services/pure_cloud_service.dart';
 import '../services/whatsapp_service.dart';
 import '../services/blocking_dependency_service.dart';
@@ -1536,15 +1535,7 @@ class _SalesReturnScreenState extends State<SalesReturnScreen> implements Unsave
         String requested = cleanEntryNo(_entryNo);
         try {
           p.releaseEntryNo(requested);
-          if (ServerConfigService.instance.isConnected) {
-            final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
-              'sales_return_invoices',
-              p.selectedFinancialYear,
-            );
-            if (allocated != null && allocated > 0) {
-              requested = allocated.toString();
-            }
-          }
+          // The server assigns the final number atomically at save time (no client pre-allocation).
           final bool taken = await p.isEntryTaken('sales_return_invoices', requested);
           if (taken || requested.isEmpty || requested == "AUTO") {
             requested = await p.resolveGuaranteedNextEntryNo('sales_return_invoices', requested.isNotEmpty ? requested : "1", checkCloud: false);

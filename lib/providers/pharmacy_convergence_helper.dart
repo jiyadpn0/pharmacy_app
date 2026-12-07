@@ -433,7 +433,9 @@ class PharmacyConvergenceHelper {
       final branchId = config.storeBranchId;
       final terminalId = config.terminalId;
       final fy = sale.financialYear.isNotEmpty ? sale.financialYear : pharmacy.selectedFinancialYear;
-      final reqEntryNo = isEditMode ? _cleanIntEntry(sale.entryNo) : _cleanIntEntry(sale.entryNo);
+      // New sale: send NO number. The server assigns it atomically (row-locked counter),
+      // so two PCs saving at the same time can never receive the same entry number.
+      final reqEntryNo = isEditMode ? _cleanIntEntry(sale.entryNo) : '';
 
       final idempKey = StockOutboxService.generateIdempotencyKey(
         branchId: branchId,
@@ -520,6 +522,9 @@ class PharmacyConvergenceHelper {
       }
 
       final String finalEntryNo = _cleanIntEntry(rpcRes['entry_no']?.toString() ?? reqEntryNo);
+      if (finalEntryNo.isEmpty) {
+        throw Exception('Server did not return an entry number. Nothing was saved locally; please retry.');
+      }
       final String serverUpdatedAt = rpcRes['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String();
       final bool restoredFromDeleted = rpcRes['restored_from_deleted'] == true;
 
@@ -764,7 +769,8 @@ class PharmacyConvergenceHelper {
       final branchId = config.storeBranchId;
       final terminalId = config.terminalId;
       final fy = purchase.financialYear.isNotEmpty ? purchase.financialYear : pharmacy.selectedFinancialYear;
-      final reqEntryNo = _cleanIntEntry(purchase.entryNo);
+      // New purchase: server assigns the number atomically (see saveOrEditSale).
+      final reqEntryNo = isEditMode ? _cleanIntEntry(purchase.entryNo) : '';
 
       final idempKey = StockOutboxService.generateIdempotencyKey(
         branchId: branchId,
@@ -873,6 +879,9 @@ class PharmacyConvergenceHelper {
       }
 
       final String finalEntryNo = _cleanIntEntry(rpcRes['entry_no']?.toString() ?? reqEntryNo);
+      if (finalEntryNo.isEmpty) {
+        throw Exception('Server did not return an entry number. Nothing was saved locally; please retry.');
+      }
       final String serverUpdatedAt = rpcRes['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String();
       final bool restoredFromDeleted = rpcRes['restored_from_deleted'] == true;
 
@@ -1152,7 +1161,7 @@ class PharmacyConvergenceHelper {
       final fy = ret.financialYear.isNotEmpty ? ret.financialYear : pharmacy.selectedFinancialYear;
       final reqEntryNo = isEditMode
           ? await _resolveStoredEntryNo('sales_return_invoices', ret.entryNo)
-          : _cleanIntEntry(ret.entryNo);
+          : ''; // new entry: server assigns the number atomically
 
       final idempKey = StockOutboxService.generateIdempotencyKey(
         branchId: branchId,
@@ -1229,6 +1238,9 @@ class PharmacyConvergenceHelper {
       }
 
       final String finalEntryNo = _cleanIntEntry(rpcRes['entry_no']?.toString() ?? reqEntryNo);
+      if (finalEntryNo.isEmpty) {
+        throw Exception('Server did not return an entry number. Nothing was saved locally; please retry.');
+      }
       final String serverUpdatedAt = rpcRes['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String();
       final bool restoredFromDeleted = rpcRes['restored_from_deleted'] == true;
 
@@ -1439,7 +1451,7 @@ class PharmacyConvergenceHelper {
       final fy = ret.financialYear.isNotEmpty ? ret.financialYear : pharmacy.selectedFinancialYear;
       final reqEntryNo = isEditMode
           ? await _resolveStoredEntryNo('purchase_return_entries', ret.entryNo)
-          : _cleanIntEntry(ret.entryNo);
+          : ''; // new entry: server assigns the number atomically
 
       final idempKey = StockOutboxService.generateIdempotencyKey(
         branchId: branchId,
@@ -1515,6 +1527,9 @@ class PharmacyConvergenceHelper {
       }
 
       final String finalEntryNo = _cleanIntEntry(rpcRes['entry_no']?.toString() ?? reqEntryNo);
+      if (finalEntryNo.isEmpty) {
+        throw Exception('Server did not return an entry number. Nothing was saved locally; please retry.');
+      }
       final String serverUpdatedAt = rpcRes['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String();
       final bool restoredFromDeleted = rpcRes['restored_from_deleted'] == true;
 
@@ -1718,7 +1733,7 @@ class PharmacyConvergenceHelper {
       final fy = adj.financialYear.isNotEmpty ? adj.financialYear : pharmacy.selectedFinancialYear;
       final reqEntryNo = isEditMode
           ? await _resolveStoredEntryNo('stock_adjustments', adj.entryNo)
-          : _cleanIntEntry(adj.entryNo);
+          : ''; // new entry: server assigns the number atomically
 
       final idempKey = StockOutboxService.generateIdempotencyKey(
         branchId: branchId,
@@ -1777,6 +1792,9 @@ class PharmacyConvergenceHelper {
       }
 
       final String finalEntryNo = _cleanIntEntry(rpcRes['entry_no']?.toString() ?? reqEntryNo);
+      if (finalEntryNo.isEmpty) {
+        throw Exception('Server did not return an entry number. Nothing was saved locally; please retry.');
+      }
       final String serverUpdatedAt = rpcRes['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String();
       final bool restoredFromDeleted = rpcRes['restored_from_deleted'] == true;
 

@@ -11,8 +11,6 @@ import '../../providers/pharmacy_provider.dart';
 import '../../providers/pharmacy_convergence_helper.dart';
 import '../../services/blocking_dependency_service.dart';
 import '../../services/expiry_alert_service.dart';
-import '../../services/server_config_service.dart';
-import '../../services/supabase_sync_service.dart';
 import '../../database/db_helper.dart';
 
 class SupplierExpiryReturnScreen extends StatefulWidget {
@@ -179,15 +177,7 @@ class _SupplierExpiryReturnScreenState extends State<SupplierExpiryReturnScreen>
       if (!mounted) return;
       String nextEntryNo = '';
       try {
-        if (ServerConfigService.instance.isConnected) {
-          final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
-            'purchase_return_entries',
-            pharmacyProv.selectedFinancialYear,
-          );
-          if (allocated != null && allocated > 0) {
-            nextEntryNo = allocated.toString();
-          }
-        }
+        // The server assigns the final number atomically at save time (no client pre-allocation).
       } catch (_) {}
       if (nextEntryNo.isEmpty) {
         nextEntryNo = await pharmacyProv.getNextPurchaseReturnEntryNo();

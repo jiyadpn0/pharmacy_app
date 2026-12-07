@@ -5,7 +5,6 @@ import '../providers/pharmacy_provider.dart';
 import '../providers/pharmacy_convergence_helper.dart';
 import '../services/blocking_dependency_service.dart';
 import '../services/server_config_service.dart';
-import '../services/supabase_sync_service.dart';
 import '../utils/app_formatters.dart';
 import '../utils/theme_constants.dart';
 import '../widgets/app_strict_autocomplete.dart';
@@ -159,15 +158,7 @@ class _QuickAdjustDialogState extends State<QuickAdjustDialog> {
 
       String nextNo = "";
       try {
-        if (ServerConfigService.instance.isConnected) {
-          final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
-            'stock_adjustments',
-            provider.selectedFinancialYear,
-          );
-          if (allocated != null && allocated > 0) {
-            nextNo = allocated.toString();
-          }
-        }
+        // The server assigns the final number atomically at save time (no client pre-allocation).
       } catch (_) {}
       if (nextNo.isEmpty) {
         nextNo = await provider.getNextAdjustmentNo();

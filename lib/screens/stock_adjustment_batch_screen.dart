@@ -6,7 +6,6 @@ import '../providers/pharmacy_provider.dart';
 import '../providers/pharmacy_convergence_helper.dart';
 import '../database/db_helper.dart';
 import '../services/server_config_service.dart';
-import '../services/supabase_sync_service.dart';
 import '../services/pure_cloud_service.dart';
 import '../services/blocking_dependency_service.dart';
 import '../utils/app_dialogs.dart';
@@ -593,15 +592,7 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
       if (!isEdit) {
         String requested = cleanEntryNo(_entryNoCtrl.text);
         try {
-          if (ServerConfigService.instance.isConnected) {
-            final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
-              'stock_adjustments',
-              provider.selectedFinancialYear,
-            );
-            if (allocated != null && allocated > 0) {
-              requested = allocated.toString();
-            }
-          }
+          // The server assigns the final number atomically at save time (no client pre-allocation).
           final bool taken = await provider.isEntryTaken('stock_adjustments', requested);
           if (taken || requested.isEmpty || requested == "AUTO") {
             requested = await provider.resolveGuaranteedNextEntryNo('stock_adjustments', requested.isNotEmpty ? requested : "1", checkCloud: false);

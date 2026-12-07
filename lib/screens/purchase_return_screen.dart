@@ -10,7 +10,6 @@ import '../providers/pharmacy_convergence_helper.dart';
 import '../providers/app_provider.dart';
 import '../database/db_helper.dart';
 import '../services/server_config_service.dart';
-import '../services/supabase_sync_service.dart';
 import '../services/pure_cloud_service.dart';
 import '../services/product_history_cache.dart';
 import '../services/blocking_dependency_service.dart';
@@ -1572,15 +1571,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
         String requested = cleanEntryNo(_entryNo);
         try {
           p.releaseEntryNo(requested);
-          if (ServerConfigService.instance.isConnected) {
-            final allocated = await SupabaseSyncService.instance.allocateRemoteAtomicSequence(
-              'purchase_return_entries',
-              p.selectedFinancialYear,
-            );
-            if (allocated != null && allocated > 0) {
-              requested = allocated.toString();
-            }
-          }
+          // The server assigns the final number atomically at save time (no client pre-allocation).
           final bool taken = await p.isEntryTaken('purchase_return_entries', requested);
           if (taken || requested.isEmpty || requested == "AUTO") {
             requested = await p.resolveGuaranteedNextEntryNo('purchase_return_entries', requested.isNotEmpty ? requested : "1", checkCloud: false);
