@@ -30,6 +30,8 @@ DECLARE
     v_def    TEXT;
     v_count  INT;
     v_n      INT;
+    v_old    TEXT;
+    v_new    TEXT;
 BEGIN
     -- The counter function must exist
     IF NOT EXISTS (
@@ -77,11 +79,9 @@ BEGIN
 
         -- ---------------- SALES ----------------
         ('fn_process_sale_atomic',
-         $q$    v_is_deleted INT;
-BEGIN$q$,
-         $q$    v_is_deleted INT;
-    v_is_edit BOOLEAN;
-BEGIN$q$),
+         $q$v_is_deleted INT;$q$,
+         $q$v_is_deleted INT;
+    v_is_edit BOOLEAN;$q$),
 
         ('fn_process_sale_atomic',
          $q$    v_is_deleted := COALESCE(NULLIF(p_invoice->>'is_deleted', '')::INT, 0);$q$,
@@ -105,11 +105,9 @@ BEGIN$q$),
 
         -- ---------------- SALES RETURNS ----------------
         ('fn_process_sales_return_atomic',
-         $q$    v_reversal_qty INT;
-BEGIN$q$,
-         $q$    v_reversal_qty INT;
-    v_is_edit BOOLEAN;
-BEGIN$q$),
+         $q$v_reversal_qty INT;$q$,
+         $q$v_reversal_qty INT;
+    v_is_edit BOOLEAN;$q$),
 
         ('fn_process_sales_return_atomic',
          $q$    v_user_id := TRIM(COALESCE(p_return->>'done_by', 'Cashier'));$q$,
@@ -123,11 +121,9 @@ BEGIN$q$),
 
         -- ---------------- PURCHASE RETURNS ----------------
         ('fn_process_purchase_return_atomic',
-         $q$    v_reversal_qty INT;
-BEGIN$q$,
-         $q$    v_reversal_qty INT;
-    v_is_edit BOOLEAN;
-BEGIN$q$),
+         $q$v_reversal_qty INT;$q$,
+         $q$v_reversal_qty INT;
+    v_is_edit BOOLEAN;$q$),
 
         ('fn_process_purchase_return_atomic',
          $q$    v_user_id := TRIM(COALESCE(p_return->>'done_by', 'Admin'));$q$,
@@ -141,11 +137,9 @@ BEGIN$q$),
 
         -- ---------------- STOCK ADJUSTMENTS ----------------
         ('fn_process_stock_adjustment_atomic',
-         $q$    v_response JSONB;
-BEGIN$q$,
-         $q$    v_response JSONB;
-    v_is_edit BOOLEAN;
-BEGIN$q$),
+         $q$v_response JSONB;$q$,
+         $q$v_response JSONB;
+    v_is_edit BOOLEAN;$q$),
 
         ('fn_process_stock_adjustment_atomic',
          $q$    v_user_id := TRIM(COALESCE(p_adjustment->>'done_by', 'Admin'));$q$,
@@ -162,12 +156,15 @@ BEGIN$q$),
         SELECT def INTO v_def FROM _fn_defs WHERE fn = r.fn;
         IF NOT FOUND THEN CONTINUE; END IF;   -- already patched
 
-        v_count := (length(v_def) - length(replace(v_def, r.old_txt, ''))) / length(r.old_txt);
+        -- Normalise Windows line endings so anchors match the stored function text.
+        v_old := replace(r.old_txt, chr(13) || chr(10), chr(10));
+        v_new := replace(r.new_txt, chr(13) || chr(10), chr(10));
+        v_count := (length(v_def) - length(replace(v_def, v_old, ''))) / length(v_old);
         IF v_count <> 1 THEN
             RAISE EXCEPTION '% : expected code was found % times (need exactly 1). Nothing was changed. Send this function to support.', r.fn, v_count;
         END IF;
 
-        UPDATE _fn_defs SET def = replace(def, r.old_txt, r.new_txt) WHERE fn = r.fn;
+        UPDATE _fn_defs SET def = replace(def, v_old, v_new) WHERE fn = r.fn;
     END LOOP;
 
     -- Install the patched functions
