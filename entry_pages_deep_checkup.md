@@ -494,3 +494,11 @@ Result of tracing every save path:
 - Fix: that screen now calls `saveOrEditStockAdjustment` (server-first), with the financial year set. On failure the existing error snackbar shows and the checked items are not moved.
 - Remaining local-first callers: `saveSale` for special-order records (no items, no stock effect) and the REST fallback `_pushSaleInvoiceRestFallback` (only reached when both cloud functions are unavailable; it merges on entry_no). Not changed.
 - `flutter analyze` clean on `stock_checking_screen.dart`. Not run in the app: needs one real stock-check save with the cloud connected.
+
+## Part 4 fix 4 — Payment entry (Part 3 items: hard delete, rounding) — CHANGED (not run in the app)
+
+In `pharmacy_provider.dart` (`addSupplierPayment` … `updatePatientPayment`):
+- **Delete is now a soft delete** for supplier and patient payments (`is_deleted = 1`, marked unsynced, updated_at stamped). Before, the row was removed on this PC only, so the cloud copy stayed and came back on the next pull, and the balance was refunded here only. The delete lookup now ignores already-deleted rows, so a second click cannot refund the balance twice. All readers (loaders, ledgers, reports, counts) already filter `is_deleted`.
+- **Balance arithmetic** on `suppliers.current_balance` / `patients.current_balance` (10 statements) is now `ROUND(..., 2)`, so repeated payments cannot leave 0.0000001 residue.
+- Still open: payments are saved on the PC first and pushed afterwards (not server-first like the entry pages). The balance is a running total changed on each PC, so two PCs paying the same supplier at once rely on the sync to reconcile it. A cloud function for payments would be the full fix.
+- `flutter analyze` clean on `pharmacy_provider.dart`. Not exercised in the app.

@@ -14548,7 +14548,7 @@ class PharmacyProvider extends ChangeNotifier {
 
         // Reduce supplier outstanding balance
         final int updatedRows = await txn.rawUpdate(
-            'UPDATE suppliers SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
+            'UPDATE suppliers SET current_balance = ROUND(current_balance - ?, 2) WHERE name = ? COLLATE NOCASE',
             [payment.amount, payment.supplierName]
         );
 
@@ -14595,17 +14595,23 @@ class PharmacyProvider extends ChangeNotifier {
         final rows = await txn.query(
           'supplier_payments',
           columns: ['supplier_name', 'amount'],
-          where: 'id = ?',
+          where: 'id = ? AND IFNULL(is_deleted, 0) = 0',
           whereArgs: [paymentId],
           limit: 1,
         );
         if (rows.isEmpty) return;
         final supName = rows.first['supplier_name']?.toString() ?? '';
         final amount = (rows.first['amount'] as num?)?.toDouble() ?? 0.0;
-        await txn.delete('supplier_payments', where: 'id = ?', whereArgs: [paymentId]);
+        // Soft delete: keeps the row so the delete syncs to other PCs instead of the payment coming back.
+        await txn.update(
+          'supplier_payments',
+          await DbHelper.stampSyncMetadata(txn, 'supplier_payments', {'is_deleted': 1}, branchId: ServerConfigService.instance.storeBranchId),
+          where: 'id = ?',
+          whereArgs: [paymentId],
+        );
         if (supName.isNotEmpty && amount != 0) {
           await txn.rawUpdate(
-            'UPDATE suppliers SET current_balance = current_balance + ? WHERE name = ? COLLATE NOCASE',
+            'UPDATE suppliers SET current_balance = ROUND(current_balance + ?, 2) WHERE name = ? COLLATE NOCASE',
             [amount, supName],
           );
         }
@@ -14633,20 +14639,20 @@ class PharmacyProvider extends ChangeNotifier {
             final diff = payment.amount - oldAmt;
             if (diff != 0 && payment.supplierName.isNotEmpty) {
               await txn.rawUpdate(
-                'UPDATE suppliers SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
+                'UPDATE suppliers SET current_balance = ROUND(current_balance - ?, 2) WHERE name = ? COLLATE NOCASE',
                 [diff, payment.supplierName],
               );
             }
           } else {
             if (oldSup.isNotEmpty && oldAmt != 0) {
               await txn.rawUpdate(
-                'UPDATE suppliers SET current_balance = current_balance + ? WHERE name = ? COLLATE NOCASE',
+                'UPDATE suppliers SET current_balance = ROUND(current_balance + ?, 2) WHERE name = ? COLLATE NOCASE',
                 [oldAmt, oldSup],
               );
             }
             if (payment.supplierName.isNotEmpty && payment.amount != 0) {
               await txn.rawUpdate(
-                'UPDATE suppliers SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
+                'UPDATE suppliers SET current_balance = ROUND(current_balance - ?, 2) WHERE name = ? COLLATE NOCASE',
                 [payment.amount, payment.supplierName],
               );
             }
@@ -14705,7 +14711,7 @@ class PharmacyProvider extends ChangeNotifier {
 
         // Reduce patient outstanding balance
         final int updatedRows = await txn.rawUpdate(
-            'UPDATE patients SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
+            'UPDATE patients SET current_balance = ROUND(current_balance - ?, 2) WHERE name = ? COLLATE NOCASE',
             [payment.amount, payment.supplierName]
         );
 
@@ -14751,17 +14757,23 @@ class PharmacyProvider extends ChangeNotifier {
         final rows = await txn.query(
           'patient_payments',
           columns: ['patient_name', 'amount'],
-          where: 'id = ?',
+          where: 'id = ? AND IFNULL(is_deleted, 0) = 0',
           whereArgs: [paymentId],
           limit: 1,
         );
         if (rows.isEmpty) return;
         final patName = rows.first['patient_name']?.toString() ?? '';
         final amount = (rows.first['amount'] as num?)?.toDouble() ?? 0.0;
-        await txn.delete('patient_payments', where: 'id = ?', whereArgs: [paymentId]);
+        // Soft delete: keeps the row so the delete syncs to other PCs instead of the payment coming back.
+        await txn.update(
+          'patient_payments',
+          await DbHelper.stampSyncMetadata(txn, 'patient_payments', {'is_deleted': 1}, branchId: ServerConfigService.instance.storeBranchId),
+          where: 'id = ?',
+          whereArgs: [paymentId],
+        );
         if (patName.isNotEmpty && amount != 0) {
           await txn.rawUpdate(
-            'UPDATE patients SET current_balance = current_balance + ? WHERE name = ? COLLATE NOCASE',
+            'UPDATE patients SET current_balance = ROUND(current_balance + ?, 2) WHERE name = ? COLLATE NOCASE',
             [amount, patName],
           );
         }
@@ -14789,20 +14801,20 @@ class PharmacyProvider extends ChangeNotifier {
             final difference = payment.amount - oldAmt;
             if (difference != 0 && payment.supplierName.isNotEmpty) {
               await txn.rawUpdate(
-                'UPDATE patients SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
+                'UPDATE patients SET current_balance = ROUND(current_balance - ?, 2) WHERE name = ? COLLATE NOCASE',
                 [difference, payment.supplierName],
               );
             }
           } else {
             if (oldPat.isNotEmpty && oldAmt != 0) {
               await txn.rawUpdate(
-                'UPDATE patients SET current_balance = current_balance + ? WHERE name = ? COLLATE NOCASE',
+                'UPDATE patients SET current_balance = ROUND(current_balance + ?, 2) WHERE name = ? COLLATE NOCASE',
                 [oldAmt, oldPat],
               );
             }
             if (payment.supplierName.isNotEmpty && payment.amount != 0) {
               await txn.rawUpdate(
-                'UPDATE patients SET current_balance = current_balance - ? WHERE name = ? COLLATE NOCASE',
+                'UPDATE patients SET current_balance = ROUND(current_balance - ?, 2) WHERE name = ? COLLATE NOCASE',
                 [payment.amount, payment.supplierName],
               );
             }
