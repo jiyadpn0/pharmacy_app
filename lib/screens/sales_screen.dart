@@ -8271,7 +8271,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                                   ),
                                   if (_entryTerminalId.trim().isNotEmpty) ...[
                                     const SizedBox(width: 4),
-                                    DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted),
+                                    const SizedBox.shrink() /* PC badge hidden on entry pages; shown in reports */,
                                   ],
                                 ],
                               )),

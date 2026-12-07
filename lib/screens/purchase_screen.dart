@@ -8261,7 +8261,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     ),
     if (_entryTerminalId.trim().isNotEmpty) ...[
       const SizedBox(width: 4),
-      DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted, compact: true),
+      const SizedBox.shrink() /* PC badge hidden on entry pages; shown in reports */,
     ],
     const SizedBox(width: 3),
     FluentNavButton(

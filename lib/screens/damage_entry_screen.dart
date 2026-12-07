@@ -1304,7 +1304,7 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
           ),
           if (_entryTerminalId.isNotEmpty) ...[
             const SizedBox(width: 6),
-            DeletedEntryStyle.terminalBadge(_entryTerminalId, isDeleted: _isDeleted, compact: false),
+            const SizedBox.shrink() /* PC badge hidden on entry pages; shown in reports */,
           ],
           const SizedBox(width: 20),
           _field("Date:", _dateCtrl, width: 100),
