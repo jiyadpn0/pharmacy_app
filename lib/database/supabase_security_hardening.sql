@@ -141,6 +141,19 @@ GRANT ALL ON ALL TABLES    IN SCHEMA public TO authenticated;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated;
 
+-- Update-policy table: everyone may read it (update check), nobody but the owner may write it
+GRANT SELECT ON public.app_versions TO anon;
+REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+
+-- Lockdown marker: the app's embedded setup script and the setup_*.sql bootstrap scripts
+-- check for this table and refuse to re-create "Allow All Access" / GRANT ALL to anon.
+CREATE TABLE IF NOT EXISTS public._security_lockdown (
+  locked_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+INSERT INTO public._security_lockdown SELECT now() WHERE NOT EXISTS (SELECT 1 FROM public._security_lockdown);
+ALTER TABLE public._security_lockdown ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public._security_lockdown FROM anon, authenticated;
+
 COMMIT;
 
 -- After running: rotate the publishable key in Project Settings > API Keys,

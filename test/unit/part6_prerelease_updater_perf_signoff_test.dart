@@ -351,6 +351,7 @@ void main() {
           'v4.9.0',
           httpClient: mockDownloadClient,
           tempDirOverride: updateScratchDir,
+          skipTrustChecks: true,
         );
       });
 

@@ -26,13 +26,13 @@ CREATE POLICY "Allow Read app_versions"
 ON public.app_versions FOR SELECT
 USING (true);
 
+-- SECURITY: app_versions drives the in-app updater, so clients may only READ it.
+-- (It used to be FOR ALL / GRANT ALL to anon, which let anyone push a malicious update.)
 DROP POLICY IF EXISTS "Allow All app_versions" ON public.app_versions;
-CREATE POLICY "Allow All app_versions"
-ON public.app_versions FOR ALL
-USING (true)
-WITH CHECK (true);
 
-GRANT ALL ON public.app_versions TO anon, authenticated, service_role;
+GRANT SELECT ON public.app_versions TO anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+GRANT ALL ON public.app_versions TO service_role;
 
 -- 2. Register / Upsert version 3.4.4
 INSERT INTO public.app_versions (

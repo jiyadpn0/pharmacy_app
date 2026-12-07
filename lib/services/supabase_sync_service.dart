@@ -8850,16 +8850,32 @@ DECLARE
 BEGIN
   FOR t IN SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', t);
-    EXECUTE format('DROP POLICY IF EXISTS "Allow All Access" ON public.%I', t);
-    EXECUTE format('CREATE POLICY "Allow All Access" ON public.%I FOR ALL TO anon, authenticated USING (true) WITH CHECK (true)', t);
+    -- SECURITY: once supabase_security_hardening.sql has created public._security_lockdown,
+    -- this script must never re-open the database to anonymous users.
+    IF to_regclass('public._security_lockdown') IS NULL AND t <> 'app_versions' THEN
+      EXECUTE format('DROP POLICY IF EXISTS "Allow All Access" ON public.%I', t);
+      EXECUTE format('CREATE POLICY "Allow All Access" ON public.%I FOR ALL TO anon, authenticated USING (true) WITH CHECK (true)', t);
+    END IF;
   END LOOP;
 END $$;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
-GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO service_role;
+DO $$
+BEGIN
+  IF to_regclass('public._security_lockdown') IS NULL THEN
+    GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated;
+    GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated;
+  END IF;
+END $$;
+-- app_versions is read-only for clients: update-policy rows are written only by the owner.
+GRANT SELECT ON public.app_versions TO anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO service_role;
 
 NOTIFY pgrst, 'reload schema';
 ''';

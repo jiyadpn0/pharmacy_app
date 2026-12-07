@@ -26,12 +26,10 @@ ON public.app_versions FOR SELECT
 USING (true);
 
 DROP POLICY IF EXISTS "Allow All app_versions" ON public.app_versions;
-CREATE POLICY "Allow All app_versions"
-ON public.app_versions FOR ALL
-USING (true)
-WITH CHECK (true);
-
-GRANT ALL ON public.app_versions TO anon, authenticated, service_role;
+-- SECURITY: read-only for clients (a writable app_versions lets anyone push a malicious update)
+GRANT SELECT ON public.app_versions TO anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.app_versions FROM anon, authenticated;
+GRANT ALL ON public.app_versions TO service_role;
 
 -- 2. Register / Upsert version 4.2.2 as Mandatory with min_supported_version = 4.2.2
 INSERT INTO public.app_versions (

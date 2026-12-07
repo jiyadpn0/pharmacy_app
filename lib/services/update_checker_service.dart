@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
@@ -537,6 +538,55 @@ class UpdateCheckerService {
     );
   }
 
+  static const Set<String> _trustedRedirectHosts = {
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'github-releases.githubusercontent.com',
+  };
+
+  /// Only HTTPS downloads from this project's own GitHub releases (or the
+  /// GitHub CDN hosts they redirect to) may be installed. A URL read from the
+  /// cloud database is never trusted on its own.
+  @visibleForTesting
+  static bool isTrustedUpdateUrl(Uri uri, {bool isRedirectHop = false}) {
+    if (uri.scheme != 'https') return false;
+    final host = uri.host.toLowerCase();
+    if (_trustedRedirectHosts.contains(host)) return isRedirectHop;
+    if (host != 'github.com') return false;
+    return uri.path.toLowerCase().startsWith('/${_defaultRepoOwner.toLowerCase()}/');
+  }
+
+  /// Extracts the 64-hex SHA-256 from a checksum file ("<hash>" or "<hash>  name").
+  @visibleForTesting
+  static String? parseSha256(String text) {
+    final m = RegExp(r'\b([A-Fa-f0-9]{64})\b').firstMatch(text);
+    return m?.group(1)?.toLowerCase();
+  }
+
+  static Future<String> _fetchChecksum(http.Client client, Uri zipUri) async {
+    Uri target = zipUri.replace(path: '${zipUri.path}.sha256', query: '');
+    for (int i = 0; i < 5; i++) {
+      final req = http.Request('GET', target)..headers['User-Agent'] = 'PharmacyERP-Updater';
+      final res = await client.send(req).timeout(const Duration(seconds: 30));
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.containsKey('location')) {
+        await res.stream.drain<void>();
+        target = target.resolve(res.headers['location']!);
+        if (!isTrustedUpdateUrl(target, isRedirectHop: true)) {
+          throw Exception('Update checksum redirected to an untrusted host.');
+        }
+        continue;
+      }
+      if (res.statusCode != 200) {
+        throw Exception('Update checksum file (.sha256) is not published for this release.');
+      }
+      final body = await res.stream.bytesToString();
+      final hash = parseSha256(body);
+      if (hash == null) throw Exception('Update checksum file is malformed.');
+      return hash;
+    }
+    throw Exception('Too many redirects fetching update checksum.');
+  }
+
   /// Performs a direct in-app update by downloading the update package,
   /// updating local version info, and spawning a detached updater process.
   static Future<void> performDirectInAppUpdate(
@@ -545,6 +595,7 @@ class UpdateCheckerService {
     String targetVersion, {
     @visibleForTesting http.Client? httpClient,
     @visibleForTesting Directory? tempDirOverride,
+    @visibleForTesting bool skipTrustChecks = false,
   }) async {
     final progressNotifier = ValueNotifier<double>(0.0);
     final statusNotifier = ValueNotifier<String>("Connecting to update server...");
@@ -634,6 +685,10 @@ class UpdateCheckerService {
 
     try {
       Uri targetUri = Uri.parse(zipUrl);
+      final Uri originalZipUri = targetUri;
+      if (!skipTrustChecks && !isTrustedUpdateUrl(targetUri)) {
+        throw Exception('Refusing to install an update from an untrusted source (${targetUri.host}).');
+      }
       http.StreamedResponse? response;
 
       int redirectCount = 0;
@@ -648,6 +703,9 @@ class UpdateCheckerService {
           final location = response.headers['location']!;
           await response.stream.drain<void>();
           targetUri = targetUri.resolve(location);
+          if (!skipTrustChecks && !isTrustedUpdateUrl(targetUri, isRedirectHop: true)) {
+            throw Exception('Update download redirected to an untrusted host (${targetUri.host}).');
+          }
           redirectCount++;
         } else {
           break;
@@ -689,6 +747,18 @@ class UpdateCheckerService {
 
       if (downloaded == 0) {
         throw Exception("Downloaded update package is empty (0 bytes).");
+      }
+
+      if (!skipTrustChecks) {
+        statusNotifier.value = "Verifying update integrity...";
+        final expected = await _fetchChecksum(client, originalZipUri);
+        final actual = (await crypto.sha256.bind(zipFile.openRead()).first).toString();
+        if (actual != expected) {
+          try {
+            await zipFile.delete();
+          } catch (_) {}
+          throw Exception('Update package failed SHA-256 verification. Installation aborted.');
+        }
       }
 
       statusNotifier.value = "Unpacking update files...";
@@ -749,10 +819,10 @@ class UpdateCheckerService {
       final exeName = appExeFile.uri.pathSegments.last;
 
       if (Platform.isWindows) {
-        // 1. Check if dedicated updater.exe is available in the extracted package or local app directory
+        // 1. Only ever run the updater already installed locally; never an
+        //    executable that arrived inside the downloaded package.
         final localUpdater = File('$appDir${Platform.pathSeparator}updater.exe');
-        final extractedUpdater = File('$sourceFolderPath${Platform.pathSeparator}updater.exe');
-        final updaterToUse = extractedUpdater.existsSync() ? extractedUpdater : (localUpdater.existsSync() ? localUpdater : null);
+        final updaterToUse = localUpdater.existsSync() ? localUpdater : null;
 
         if (updaterToUse != null) {
           // Copy updater to a unique temp path so it is neither in source/target nor locked by an earlier run

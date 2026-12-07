@@ -107,6 +107,11 @@ $ChecksumsPath = Join-Path $DistDir "CHECKSUMS.sha256"
 Set-Content -Path $ChecksumsPath -Value $Checksums -Encoding UTF8
 Write-Host "[4/5] Checksums saved to: $ChecksumsPath" -ForegroundColor Green
 
+# The in-app updater refuses any package without "<zip name>.sha256" published beside it on the GitHub release.
+$ZipShaPath = Join-Path $DistDir "$ZipName.sha256"
+Set-Content -Path $ZipShaPath -Value "$($ZipHash.ToLower())  $ZipName" -Encoding ASCII
+Write-Host "[4/5] Upload this file with the zip to the GitHub release: $ZipShaPath" -ForegroundColor Cyan
+
 # 6. Check for Inno Setup Compiler (ISCC.exe)
 Write-Host "[5/5] Scanning for Inno Setup Compiler (ISCC.exe)..." -ForegroundColor Yellow
 $IsccCandidates = @(
