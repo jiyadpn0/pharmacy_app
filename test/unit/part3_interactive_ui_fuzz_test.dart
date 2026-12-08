@@ -1,4 +1,5 @@
-// These tests make real calls to a live Supabase sandbox; a slow connection must not fail them.
+// Some tests here are slow (UI fuzzing, sandbox flows against a local fake Supabase); allow 3 minutes
+// so a busy machine does not fail them.
 @Timeout(Duration(minutes: 3))
 library;
 
@@ -13,6 +14,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../support/fake_supabase_rest.dart';
 import 'package:pharmacy_app/controllers/sales_controller.dart';
 import 'package:pharmacy_app/database/db_helper.dart';
 import 'package:pharmacy_app/providers/app_provider.dart';
@@ -79,7 +81,8 @@ import 'package:pharmacy_app/widgets/split_order_drawer.dart';
 import 'package:pharmacy_app/widgets/table_dropdown_cell.dart';
 import 'package:pharmacy_app/widgets/text_filter_dialog.dart';
 
-const String _part3SupabaseUrl = 'https://megmcfgqaosmqzvlirbt.supabase.co';
+// Set to the local fake server's address by the test that needs it (no internet, no real project).
+String _part3SupabaseUrl = 'http://127.0.0.1:1';
 const String _part3SupabaseKey = 'sb_publishable_wKR8f4Vlcd5R3o4QCCuA1w_ZsXlVLsS';
 const String _blankSandboxBranch = 'PART3_BLANK_SANDBOX';
 const String _sandboxTerminal = 'POS-03';
@@ -272,6 +275,8 @@ void main() {
       (WidgetTester tester) async {
         final savedHttpOverrides = HttpOverrides.current;
         HttpOverrides.global = null;
+        final fakeSupabase = (await tester.runAsync(() => FakeSupabaseRest.start()))!;
+        _part3SupabaseUrl = fakeSupabase.url;
         final int uniqueInv = 980000000 + (DateTime.now().millisecondsSinceEpoch % 9999999);
         final headers = {
           'apikey': _part3SupabaseKey,
@@ -455,6 +460,7 @@ void main() {
           SupabaseSyncService.instance.stopRealtimeListeners();
           ServerConfigService.instance.resetHttpClient();
           await tester.pump(const Duration(seconds: 25));
+          await tester.runAsync(() => fakeSupabase.close());
           HttpOverrides.global = savedHttpOverrides;
         }
       },

@@ -1,4 +1,5 @@
-// These tests make real calls to a live Supabase sandbox; a slow connection must not fail them.
+// Some tests here are slow (UI fuzzing, sandbox flows against a local fake Supabase); allow 3 minutes
+// so a busy machine does not fail them.
 @Timeout(Duration(minutes: 3))
 library;
 
@@ -18,6 +19,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../support/fake_supabase_rest.dart';
 import 'package:pharmacy_app/database/db_helper.dart';
 import 'package:pharmacy_app/providers/app_provider.dart';
 import 'package:pharmacy_app/providers/pharmacy_convergence_helper.dart';
@@ -36,7 +38,8 @@ import 'package:pharmacy_app/utils/app_logger.dart';
 import 'package:pharmacy_app/utils/security_crypto.dart';
 import 'package:pharmacy_app/widgets/pin_unlock_dialog.dart';
 
-const String _part5SupabaseUrl = 'https://megmcfgqaosmqzvlirbt.supabase.co';
+// Set to the local fake server's address by the test that needs it (no internet, no real project).
+String _part5SupabaseUrl = 'http://127.0.0.1:1';
 const String _part5SupabaseKey = 'sb_publishable_wKR8f4Vlcd5R3o4QCCuA1w_ZsXlVLsS';
 const String _part5BlankBranch = 'PART5_BLANK_SANDBOX';
 
@@ -383,6 +386,8 @@ void main() {
       final db = await openConvergenceSchemaDb();
       DbHelper.instance.setMockDatabase(db);
       HttpServer? mockCloud;
+      final fakeSupabase = await FakeSupabaseRest.start();
+      _part5SupabaseUrl = fakeSupabase.url;
 
       try {
         // 1a. Live Supabase blank sandbox multi-PC test (strictly isolated to PART5_BLANK_SANDBOX + POS-99)
@@ -615,6 +620,7 @@ void main() {
             expect(jsonDecode(checkRes.body), isEmpty);
           }
         } catch (_) {}
+        await fakeSupabase.close();
         DbHelper.instance.setMockDatabase(null);
         await db.close();
         HttpOverrides.global = savedHttpOverrides;

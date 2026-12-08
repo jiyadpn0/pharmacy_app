@@ -1,4 +1,5 @@
-// These tests make real calls to a live Supabase sandbox; a slow connection must not fail them.
+// Some tests here are slow (UI fuzzing, sandbox flows against a local fake Supabase); allow 3 minutes
+// so a busy machine does not fail them.
 @Timeout(Duration(minutes: 3))
 library;
 
@@ -13,6 +14,7 @@ import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import '../support/fake_supabase_rest.dart';
 import 'package:pharmacy_app/database/db_helper.dart';
 import 'package:pharmacy_app/models/erp_models.dart';
 import 'package:pharmacy_app/models/product_ranking.dart';
@@ -35,7 +37,8 @@ import 'package:pharmacy_app/services/stock_outbox_service.dart';
 import 'package:pharmacy_app/services/supabase_sync_service.dart';
 import 'package:pharmacy_app/services/update_checker_service.dart';
 
-const String _part4SupabaseUrl = 'https://megmcfgqaosmqzvlirbt.supabase.co';
+// Set to the local fake server's address by the test that needs it (no internet, no real project).
+String _part4SupabaseUrl = 'http://127.0.0.1:1';
 const String _part4SupabaseKey = 'sb_publishable_wKR8f4Vlcd5R3o4QCCuA1w_ZsXlVLsS';
 const String _part4BlankBranch = 'PART4_BLANK_SANDBOX';
 
@@ -242,6 +245,8 @@ void main() {
       HttpOverrides.global = null;
       final db = await createFullSchemaInMemoryDb();
       DbHelper.instance.setMockDatabase(db);
+      final fakeSupabase = await FakeSupabaseRest.start();
+      _part4SupabaseUrl = fakeSupabase.url;
 
       final prodId = 'P4_PRD_${DateTime.now().microsecondsSinceEpoch}';
       const invNo = '99401';
@@ -360,6 +365,7 @@ void main() {
         try {
           await db.close();
         } catch (_) {}
+        await fakeSupabase.close();
         HttpOverrides.global = savedHttpOverrides;
       }
     });
