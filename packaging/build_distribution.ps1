@@ -7,7 +7,7 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $ReleaseDir = Join-Path $ProjectRoot "build\windows\x64\runner\Release"
 $DistDir = Join-Path $ProjectRoot "dist"
-$Version = "4.6.2"
+$Version = "4.6.3"
 $ZipName = "PharmacyERP_v${Version}_Portable.zip"
 $ZipPath = Join-Path $DistDir $ZipName
 

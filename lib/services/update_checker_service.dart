@@ -34,7 +34,7 @@ class RemoteVersionInfo {
 class UpdateCheckerService {
   static const String _defaultRepoOwner = 'jiyadpn0';
   static const String _defaultRepoName = 'pharmacy_app';
-  static const String defaultCodeVersion = '4.6.2';
+  static const String defaultCodeVersion = '4.6.3';
 
   static String _activeVersion = defaultCodeVersion;
 
