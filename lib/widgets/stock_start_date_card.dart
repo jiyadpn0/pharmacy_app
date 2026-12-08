@@ -3,6 +3,7 @@ import '../database/db_helper.dart';
 import '../providers/pharmacy_provider.dart';
 import '../services/supabase_sync_service.dart';
 import '../utils/theme_constants.dart';
+import 'inventory_baseline_flow.dart';
 import 'pin_unlock_dialog.dart';
 
 /// Owner-only card: sets the date from which entries change stock.
@@ -49,9 +50,9 @@ class _StockStartDateCardState extends State<StockStartDateCard> {
     if (d != null && mounted) setState(() => _picked = d);
   }
 
-  Future<void> _change({required bool clear}) async {
+  Future<void> _change({required bool clear, bool rebuild = false}) async {
     if (_busy) return;
-    final date = clear ? '' : (_picked == null ? null : _fmt(_picked!));
+    final date = clear ? '' : (rebuild ? _current : (_picked == null ? null : _fmt(_picked!)));
     if (date == null) {
       setState(() => _message = 'Pick a date first.');
       return;
@@ -162,6 +163,26 @@ class _StockStartDateCardState extends State<StockStartDateCard> {
               TextButton(
                 onPressed: _busy ? null : () => _change(clear: true),
                 child: const Text('CLEAR', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 11)),
+              ),
+          ]),
+          const SizedBox(height: 12),
+          Wrap(spacing: 12, runSpacing: 8, children: [
+            OutlinedButton(
+              onPressed: _busy
+                  ? null
+                  : () async {
+                      setState(() => _busy = true);
+                      await InventoryBaselineFlow.offer(context, widget.provider, afterImport: false);
+                      if (!mounted) return;
+                      setState(() => _busy = false);
+                      await _loadCurrent();
+                    },
+              child: const Text('USE CURRENT STOCK AS BASELINE', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 11)),
+            ),
+            if (_current.isNotEmpty)
+              OutlinedButton(
+                onPressed: _busy ? null : () => _change(clear: false, rebuild: true),
+                child: const Text('REBUILD STOCK', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 11)),
               ),
           ]),
           if (_message != null) ...[

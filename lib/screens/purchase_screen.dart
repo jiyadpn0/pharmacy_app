@@ -562,6 +562,9 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
   String? _activeFormatName;
   String? _lastUploadedFilePath;
+  /// The owner's answer to "should this imported bill change stock?" ('on' / 'off'); null = follow the rules.
+  String? _importStockEffect;
+  bool _askingImportStockEffect = false;
   DateTime _date = DateTime.now();
   DateTime _supInvDate = DateTime.now();
   DateTime _dueDate = DateTime.now().add(const Duration(days: 30));
@@ -4019,6 +4022,43 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
     );
   }
 
+  /// Asks, once per imported bill, whether it should change stock. The default follows the stock start date.
+  Future<void> _askImportStockEffect() async {
+    if (_importStockEffect != null || _askingImportStockEffect || !mounted) return;
+    _askingImportStockEffect = true;
+    try {
+      final start = SupabaseSyncService.stockStartDate.value;
+      final d = _date;
+      final entry = '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      final olderThanStart = start.isNotEmpty && entry.compareTo(start) < 0;
+      final choice = await showDialog<String>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Imported bill: change stock?'),
+          content: Text(
+            olderThanStart
+                ? 'This bill is dated $entry, before the stock start date ($start). By default it is accounts-only.'
+                : 'Should this imported bill add its quantities to stock?\n\nChoose NO for old bills whose goods are already counted in your stock.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, 'off'),
+              child: Text(olderThanStart ? "NO - ACCOUNTS ONLY (default)" : "NO - ACCOUNTS ONLY"),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, 'on'),
+              child: Text(olderThanStart ? 'YES - ADD TO STOCK' : 'YES - ADD TO STOCK (default)'),
+            ),
+          ],
+        ),
+      );
+      if (mounted) setState(() => _importStockEffect = choice);
+    } finally {
+      _askingImportStockEffect = false;
+    }
+  }
+
   void _resetGridAndInvoiceFieldsForImport() {
     for (var it in _items) {
       it.dispose();
@@ -4032,6 +4072,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
   void _finalizeImportAfterMapping(List<PurchaseItem>? mappedItems, List<PurchaseItem> importedItems, List<PurchaseItem> validItems) {
     final p = Provider.of<PharmacyProvider>(context, listen: false);
+    unawaited(_askImportStockEffect());
     if (mappedItems != null && mappedItems.isNotEmpty) {
       String norm(String s) => s.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
 
@@ -5288,6 +5329,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           isEditMode: isEdit,
           expectedUpdatedAt: _loadedEntryUpdatedAt,
           editReason: _isDeleted ? 'Restored & Edited from Purchase Entry' : 'Edited from Purchase Entry',
+          stockEffect: isEdit ? null : _importStockEffect,
         ).timeout(const Duration(seconds: 25));
         final returnedNo = res['entry_no']?.toString() ?? '';
         if (returnedNo.isNotEmpty) {
@@ -5320,6 +5362,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         return; // Preserve typed form items and draft so user never loses work!
       }
       await p.clearPurchaseDraft();
+      _importStockEffect = null;
 
       // Trigger the native system alert/success sound
       SystemSound.play(SystemSoundType.alert);
@@ -5867,6 +5910,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
   void _populateGridFromImportedRows(List<String> headers, List<List<dynamic>> rows) async {
     if (rows.isEmpty) return;
+    unawaited(_askImportStockEffect());
 
     final p = Provider.of<PharmacyProvider>(context, listen: false);
     final String currentSupplier = _supplierCtrl.text.trim().isNotEmpty
@@ -6553,6 +6597,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           _originalLoadedEntry = null; // Clear audit snapshot
           _entryTerminalId = "";
           _loadedEntryUpdatedAt = "";
+          _importStockEffect = null;
 
           _entryNoCtrl.text = formatSaleDisplayNo(nextNo);
 
@@ -6884,6 +6929,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
           _originalLoadedEntry = null;
           _entryTerminalId = "";
           _loadedEntryUpdatedAt = "";
+          _importStockEffect = null;
 
           String rawEntry = invNo.trim();
           if (rawEntry.contains('_')) {

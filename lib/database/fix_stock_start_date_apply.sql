@@ -79,7 +79,9 @@ BEGIN
     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;
     WITH cmp AS (
         SELECT b.id, b.product_id, b.batch_number, b.current_quantity AS old_q,
-               COALESCE(c.qty, 0)::INT AS new_q
+               CASE WHEN b.id = (SELECT MIN(b2.id) FROM public.stock_batches b2
+                                 WHERE TRIM(b2.product_id) = TRIM(b.product_id) AND LOWER(TRIM(b2.batch_number)) = LOWER(TRIM(b.batch_number)))
+                    THEN COALESCE(c.qty, 0)::INT ELSE 0 END AS new_q
         FROM public.stock_batches b
         LEFT JOIN public.fn_stock_compute(NULLIF(TRIM(COALESCE(p_date, '')), '')::DATE) c
                ON c.product_id = TRIM(b.product_id) AND c.batch_key = LOWER(TRIM(b.batch_number))

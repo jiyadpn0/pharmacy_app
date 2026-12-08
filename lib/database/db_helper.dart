@@ -801,6 +801,9 @@ class DbHelper {
       // Local copy of cloud settings (e.g. stock_start_date); filled by SupabaseSyncService.refreshStockStartDate
       try {
         await db.execute('CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)');
+        // Per-entry "affects stock?" choices and the inventory baseline (copies of the cloud tables)
+        await db.execute('CREATE TABLE IF NOT EXISTS entry_stock_effect (tbl TEXT NOT NULL, entry_key TEXT NOT NULL, effect TEXT NOT NULL, PRIMARY KEY (tbl, entry_key))');
+        await db.execute('CREATE TABLE IF NOT EXISTS stock_baseline (product_id TEXT NOT NULL, batch_key TEXT NOT NULL, qty INTEGER NOT NULL DEFAULT 0, baseline_date TEXT NOT NULL, PRIMARY KEY (product_id, batch_key))');
       } catch (_) {}
 
       await ensureColumnExists(db, 'sales_invoices', 'branch_id', "TEXT DEFAULT 'MAIN_STORE'");

@@ -758,6 +758,7 @@ class PharmacyConvergenceHelper {
     required bool isEditMode,
     String? expectedUpdatedAt,
     String editReason = '',
+    String? stockEffect, // 'on' / 'off' = the owner's explicit "affect stock?" answer; null = use the rules
   }) async {
     const opKey = 'save_purchase';
     if (!await guardOnlineMutation(context, opKey: opKey)) {
@@ -805,6 +806,7 @@ class PharmacyConvergenceHelper {
         'terminal_id': terminalId,
         'is_deleted': 0,
         'is_edit': isEditMode,
+        if (stockEffect == 'on' || stockEffect == 'off') 'stock_effect': stockEffect,
         if (isEditMode && expectedUpdatedAt != null && expectedUpdatedAt.isNotEmpty)
           'expected_updated_at': expectedUpdatedAt,
       };

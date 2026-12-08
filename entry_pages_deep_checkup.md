@@ -551,3 +551,10 @@ Still to do (app side):
 - New local table `app_settings` (db_helper) holds a copy of the date; `SupabaseSyncService.refreshStockStartDate()` reads `fn_stock_start_date` on every background sync cycle and rebuilds stock when the value changes.
 - Verified with both virtual PCs rebuilding with the app's rule (`tools/stock_start_date_check.py`) and the 36-cell simulator, both passing. The Dart code itself was only analyzed, not run in the app.
 - Still to do: owner-only screen to set the date (step 2), "Accounts only" banner on the entry windows (step 3), "affect stock?" question on imports (step 4).
+
+### Part 6 update: per-entry "affect stock?" and inventory baseline (not live until the SQL is run)
+- Priority for every entry: (1) the owner's explicit choice (`entry_stock_effect`), (2) the stock start date, (3) no date set = changes stock.
+- SQL: `fix_stock_start_date_apply.sql`, then `fix_stock_entry_rules.sql`, then `check_stock_entry_rules.sql` (self-check, always rolls back; "SELFTEST OK" = good).
+- App: imported purchase bills (Excel/PDF/Gmail) ask once and send `stock_effect` with the save; bulk history imports (sales, purchases, both returns, damage) ask and record the answer for every entry they added; inventory import offers "use as baseline" (PIN, waits for cloud to match, preview, log); card gains USE CURRENT STOCK AS BASELINE and REBUILD STOCK.
+- Baseline = cloud snapshot of stock at that moment, start date = count date, existing entries on/after it marked accounts-only. The start date is then fixed until cleared.
+- Known limits: choosing YES on a bulk history import changes stock only after a rebuild (docs must reach the cloud first); batches missing from the import file keep their old quantity in the baseline; cloud SQL not yet exercised on the live database.

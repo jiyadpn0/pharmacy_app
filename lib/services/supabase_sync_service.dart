@@ -934,22 +934,125 @@ class SupabaseSyncService extends ChangeNotifier {
       final db = await DbHelper.instance.database;
       final old = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_start_date'");
       final oldV = old.isEmpty ? '' : (old.first['value']?.toString() ?? '');
-      if (old.isNotEmpty && oldV == v) return;
-      await DbHelper.instance.runWriteTransaction((txn) async {
-        await txn.rawInsert(
-          "INSERT INTO app_settings (key, value, updated_at) VALUES ('stock_start_date', ?, ?) "
-          "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-          [v, DateTime.now().toUtc().toIso8601String()],
-        );
-      });
-      stockStartDate.value = v;
-      if (oldV != v) {
-        AppLogger.instance.info('SUPABASE', "Stock start date is now '${v.isEmpty ? 'not set' : v}'; rebuilding stock.");
+      final dateChanged = !(old.isNotEmpty && oldV == v);
+      if (dateChanged) {
+        await DbHelper.instance.runWriteTransaction((txn) async {
+          await txn.rawInsert(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('stock_start_date', ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [v, DateTime.now().toUtc().toIso8601String()],
+          );
+        });
+        stockStartDate.value = v;
+      }
+      // per-entry choices + inventory baseline (only when the cloud says they changed)
+      final rulesChanged = await _pullStockRules(config, cleanUrl);
+      if ((dateChanged && oldV != v) || rulesChanged) {
+        AppLogger.instance.info('SUPABASE', "Stock rules changed (start date '${v.isEmpty ? 'not set' : v}'); rebuilding stock.");
         await recalculateStockFromLedgerDirect(db);
         notifyListeners();
       }
     } catch (e) {
       debugPrint('refreshStockStartDate error: $e');
+    }
+  }
+
+  /// Copies the cloud's per-entry stock choices and inventory baseline into the local tables when the
+  /// cloud's rules version differs from the local one. Returns true when something was replaced.
+  Future<bool> _pullStockRules(ServerConfigService config, String cleanUrl) async {
+    try {
+      final infoRes = await config.httpClient
+          .post(Uri.parse('$cleanUrl/rest/v1/rpc/fn_stock_rules_info'), headers: config.restHeaders, body: '{}')
+          .timeout(const Duration(seconds: 6));
+      if (infoRes.statusCode != 200) return false; // rules not installed in the cloud yet
+      final info = jsonDecode(infoRes.body);
+      final ver = (info is Map ? info['version'] : null)?.toString() ?? '';
+      final db = await DbHelper.instance.database;
+      final lv = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_rules_version'");
+      final localVer = lv.isEmpty ? '' : (lv.first['value']?.toString() ?? '');
+      if (ver == localVer) return false;
+
+      Future<List<Map<String, dynamic>>?> pull(String table, String cols, String order) async {
+        final out = <Map<String, dynamic>>[];
+        for (var offset = 0;; offset += 1000) {
+          final r = await config.httpClient
+              .get(Uri.parse('$cleanUrl/rest/v1/$table?select=$cols&order=$order&limit=1000&offset=$offset'), headers: config.restHeaders)
+              .timeout(const Duration(seconds: 30));
+          if (r.statusCode != 200) return null;
+          final page = (jsonDecode(r.body) as List).cast<Map<String, dynamic>>();
+          out.addAll(page);
+          if (page.length < 1000) break;
+        }
+        return out;
+      }
+
+      final effects = await pull('entry_stock_effect', 'tbl,entry_key,effect', 'tbl,entry_key');
+      final baseline = await pull('stock_baseline', 'product_id,batch_key,qty,baseline_date', 'product_id,batch_key');
+      if (effects == null || baseline == null) return false;
+      await DbHelper.instance.runWriteTransaction((txn) async {
+        await txn.rawDelete('DELETE FROM entry_stock_effect');
+        await txn.rawDelete('DELETE FROM stock_baseline');
+        final b = txn.batch();
+        for (final e in effects) {
+          b.rawInsert('INSERT OR REPLACE INTO entry_stock_effect (tbl, entry_key, effect) VALUES (?, ?, ?)',
+              [e['tbl'], e['entry_key'], e['effect']]);
+        }
+        for (final e in baseline) {
+          b.rawInsert('INSERT OR REPLACE INTO stock_baseline (product_id, batch_key, qty, baseline_date) VALUES (?, ?, ?, ?)',
+              [e['product_id'], e['batch_key'], e['qty'], e['baseline_date']]);
+        }
+        b.rawInsert(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('stock_rules_version', ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            [ver, DateTime.now().toUtc().toIso8601String()]);
+        await b.commit(noResult: true);
+      });
+      return true;
+    } catch (e) {
+      debugPrint('_pullStockRules error: $e');
+      return false;
+    }
+  }
+
+  /// Records the owner's "affect stock?" answer ('on' / 'off') for entries that were bulk-imported,
+  /// then refreshes the local rules (which rebuilds local stock). Returns false if the cloud call failed.
+  Future<bool> setEntryStockEffect(String table, Iterable<String> keys, String effect, {String? by}) async {
+    if (effect != 'on' && effect != 'off') return true;
+    final list = keys.toList();
+    try {
+      for (var i = 0; i < list.length; i += 500) {
+        final chunk = list.sublist(i, i + 500 > list.length ? list.length : i + 500);
+        final rows = [for (final k in chunk) {'tbl': table, 'key': k, 'effect': effect}];
+        final res = await stockStartDateRpcRaw('fn_set_entry_stock_effect', {'p_rows': rows, 'p_by': by ?? 'import'});
+        if (res['success'] != true) return false;
+      }
+      await refreshStockStartDate();
+      return true;
+    } catch (e) {
+      debugPrint('setEntryStockEffect error: $e');
+      return false;
+    }
+  }
+
+  /// Calls a stock-rule RPC with a ready body. Returns the JSON answer or {'success': false, 'error': ...}.
+  Future<Map<String, dynamic>> stockStartDateRpcRaw(String fn, Map<String, dynamic> body) async {
+    try {
+      final config = ServerConfigService.instance;
+      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final res = await config.httpClient
+          .post(Uri.parse('$cleanUrl/rest/v1/rpc/$fn'), headers: config.restHeaders, body: jsonEncode(body))
+          .timeout(const Duration(seconds: 90));
+      if (res.statusCode != 200) {
+        var msg = res.body;
+        try {
+          msg = (jsonDecode(res.body)['message'] ?? res.body).toString();
+        } catch (_) {}
+        return {'success': false, 'error': msg};
+      }
+      final d = jsonDecode(res.body);
+      return d is Map<String, dynamic> ? d : {'success': false, 'error': 'Unexpected answer from server'};
+    } catch (e) {
+      return {'success': false, 'error': e.toString()};
     }
   }
 
@@ -999,9 +1102,13 @@ class SupabaseSyncService extends ChangeNotifier {
         final v = r.isEmpty ? '' : (r.first['value']?.toString().trim() ?? '');
         if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(v)) startDate = v;
       } catch (_) {}
-      String dateOk(String a) => startDate.isEmpty
-          ? '1 = 1'
-          : "(substr($a.date, 1, 10) >= '$startDate' OR $a.date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')";
+      // The owner's explicit choice for an entry (entry_stock_effect) wins; otherwise the date rule applies.
+      String dateOk(String a, String tbl, {String key = 'entry_no'}) {
+        final rule = startDate.isEmpty
+            ? '1 = 1'
+            : "(substr($a.date, 1, 10) >= '$startDate' OR $a.date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')";
+        return "COALESCE((SELECT e.effect = 'on' FROM entry_stock_effect e WHERE e.tbl = '$tbl' AND e.entry_key = CAST($a.$key AS TEXT)), $rule)";
+      }
 
       final List<Map<String, dynamic>> purRows = await db.rawQuery('''
         SELECT 
@@ -1011,7 +1118,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM((IFNULL(pi.qty, 0) + IFNULL(pi.f_qty, 0)) * CASE WHEN IFNULL(pi.packin, 1) > 0 THEN IFNULL(pi.packin, 1) ELSE 1 END) as pur_qty
         FROM purchase_items pi
         JOIN purchase_entries pe ON pi.entry_no = pe.entry_no
-        WHERE IFNULL(pe.is_deleted, 0) = 0 AND ${dateOk('pe')}
+        WHERE IFNULL(pe.is_deleted, 0) = 0 AND ${dateOk('pe', 'purchase_entries')}
         GROUP BY pi.product_id, pi.product_name, LOWER(TRIM(pi.batch))
       ''');
 
@@ -1024,7 +1131,7 @@ class SupabaseSyncService extends ChangeNotifier {
               + (IFNULL(pri.f_qty, 0) * CASE WHEN IFNULL(pri.packin, 1) > 0 THEN IFNULL(pri.packin, 1) ELSE 1 END)) as ret_qty
         FROM purchase_return_items pri
         JOIN purchase_return_entries pre ON pri.entry_no = pre.entry_no
-        WHERE IFNULL(pre.is_deleted, 0) = 0 AND ${dateOk('pre')}
+        WHERE IFNULL(pre.is_deleted, 0) = 0 AND ${dateOk('pre', 'purchase_return_entries')}
         GROUP BY pri.product_name, LOWER(TRIM(pri.batch))
       ''');
 
@@ -1036,7 +1143,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM(IFNULL(si.qty, 0) + IFNULL(si.f_qty, 0)) as sale_qty
         FROM sales_items si
         JOIN sales_invoices s ON (si.invoice_no = s.entry_no OR CAST(si.invoice_no AS TEXT) = CAST(s.entry_no AS TEXT) OR LOWER(TRIM(si.invoice_no)) = LOWER(TRIM(s.entry_no)))
-        WHERE IFNULL(s.is_deleted, 0) = 0 AND IFNULL(si.is_deleted, 0) = 0 AND ${dateOk('s')}
+        WHERE IFNULL(s.is_deleted, 0) = 0 AND IFNULL(si.is_deleted, 0) = 0 AND ${dateOk('s', 'sales_invoices')}
         GROUP BY si.product_id, si.product_name, LOWER(TRIM(si.batch_number))
       ''');
 
@@ -1048,7 +1155,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM(IFNULL(sri.quantity, 0)) as sale_ret_qty
         FROM sales_return_items sri
         JOIN sales_return_invoices sr ON sri.return_no = sr.entry_no
-        WHERE IFNULL(sr.is_deleted, 0) = 0 AND ${dateOk('sr')}
+        WHERE IFNULL(sr.is_deleted, 0) = 0 AND ${dateOk('sr', 'sales_return_invoices')}
         GROUP BY sri.product_id, sri.product_name, LOWER(TRIM(sri.batch_number))
       ''');
 
@@ -1059,7 +1166,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM(IFNULL(sai.qty, 0)) as adj_qty
         FROM stock_adjustment_items sai
         JOIN stock_adjustments sa ON sai.adjustment_no = sa.entry_no
-        WHERE IFNULL(sa.is_deleted, 0) = 0 AND ${dateOk('sa')}
+        WHERE IFNULL(sa.is_deleted, 0) = 0 AND ${dateOk('sa', 'stock_adjustments')}
         GROUP BY sai.product_id, LOWER(TRIM(sai.batch_number))
       ''');
 
@@ -1069,7 +1176,7 @@ class SupabaseSyncService extends ChangeNotifier {
           LOWER(TRIM(swo.batch_number)) as clean_batch,
           SUM(IFNULL(swo.quantity, 0)) as wo_qty
         FROM stock_write_offs swo
-        WHERE IFNULL(swo.is_deleted, 0) = 0 AND ${dateOk('swo')}
+        WHERE IFNULL(swo.is_deleted, 0) = 0 AND ${dateOk('swo', 'stock_write_offs', key: 'id')}
         GROUP BY swo.product_id, LOWER(TRIM(swo.batch_number))
       ''');
 
@@ -1151,6 +1258,17 @@ class SupabaseSyncService extends ChangeNotifier {
         final b = r['clean_batch']?.toString() ?? '';
         final q = (r['wo_qty'] as num?)?.toInt() ?? 0;
         addStock(pid, '', b, -q);
+      }
+
+      // Inventory baseline: the counted shelf stock is the starting point when it belongs to this start date.
+      if (startDate.isNotEmpty) {
+        try {
+          final baseRows = await db.rawQuery(
+              'SELECT product_id, batch_key, qty FROM stock_baseline WHERE baseline_date = ?', [startDate]);
+          for (var r in baseRows) {
+            addStock(r['product_id']?.toString() ?? '', '', r['batch_key']?.toString() ?? '', (r['qty'] as num?)?.toInt() ?? 0);
+          }
+        } catch (_) {}
       }
 
       final List<Map<String, dynamic>> allBatches = await db.rawQuery('''

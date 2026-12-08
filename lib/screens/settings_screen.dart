@@ -12,6 +12,8 @@ import '../utils/theme_constants.dart';
 import '../utils/tax_calculator.dart';
 import '../widgets/draggable_modal.dart';
 import '../widgets/pin_unlock_dialog.dart';
+import '../widgets/stock_effect_prompt.dart';
+import '../widgets/inventory_baseline_flow.dart';
 import '../utils/watchdog_mixin.dart';
 import '../services/update_checker_service.dart';
 import '../services/excel_worker_service.dart';
@@ -832,28 +834,44 @@ class _SettingsScreenState extends State<SettingsScreen> with WatchdogMixin<Sett
           if (isInventory) 'batches',
           if (isProductMaster) 'products',
         };
+        // Imported history: ask whether it should change stock (not for product master / inventory)
+        String? stockChoice;
+        if (isSales || isPurchase || isReturn || isDamage) {
+          final kind = isDamage ? 'damage entries' : (isReturn ? (title.toLowerCase().contains("sales") ? 'sales returns' : 'purchase returns') : (isSales ? 'sales bills' : 'purchase bills'));
+          stockChoice = await StockEffectPrompt.ask(context, kind);
+          if (stockChoice == null || !mounted || !context.mounted) return;
+        }
+        final String? chosenEffect = stockChoice;
+        final String effectTable = isDamage ? 'stock_write_offs' : (isReturn ? (title.toLowerCase().contains("sales") ? 'sales_return_invoices' : 'purchase_return_entries') : (isSales ? 'sales_invoices' : 'purchase_entries'));
+        final String effectKey = isDamage ? 'id' : 'entry_no';
         provider.addSyncTask(
           title: title,
           type: 'Import',
           cachedFilePath: selectedPath,
           taskRunner: (onProgress) async {
+            Future<Map<String, dynamic>> guarded(Future<Map<String, dynamic>> Function() run) => chosenEffect == null
+                ? run()
+                : StockEffectPrompt.withChoice<Map<String, dynamic>>(chosenEffect, effectTable, effectKey, run);
             final Map<String, dynamic> importRes;
             if (isSales) {
-              importRes = await provider.importSalesFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+              importRes = await guarded(() => provider.importSalesFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear));
             } else if (isPurchase) {
-              importRes = await provider.importPurchaseFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+              importRes = await guarded(() => provider.importPurchaseFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear));
             } else if (isReturn) {
               if (title.toLowerCase().contains("sales")) {
-                importRes = await provider.importSalesReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+                importRes = await guarded(() => provider.importSalesReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear));
               } else if (title.toLowerCase().contains("purchase")) {
-                importRes = await provider.importPurchaseReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
+                importRes = await guarded(() => provider.importPurchaseReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear));
               } else {
                 importRes = await provider.importReturnsFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping, financialYear: financialYear);
               }
             } else if (isDamage) {
-              importRes = await provider.importDamageFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
+              importRes = await guarded(() => provider.importDamageFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping));
             } else if (isInventory) {
               importRes = await provider.importInventoryFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
+              if (importRes['success'] == true && importRes['requiresMapping'] != true) {
+                if (mounted && context.mounted) unawaited(InventoryBaselineFlow.offer(context, provider));
+              }
             } else if (isProductMaster) {
               importRes = await provider.importProductMasterFromExcel(selectedPath, onProgress: onProgress, customMapping: customMapping);
             } else {

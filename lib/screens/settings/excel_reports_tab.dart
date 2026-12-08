@@ -6,6 +6,7 @@ import '../../providers/pharmacy_provider.dart';
 import '../../providers/pharmacy_convergence_helper.dart';
 import '../../utils/theme_constants.dart';
 import '../../widgets/pin_unlock_dialog.dart';
+import '../../widgets/stock_effect_prompt.dart';
 
 class ExcelReportsTab extends StatefulWidget {
   final List<String> availableFinancialYears;
@@ -355,6 +356,8 @@ class _ExcelReportsTabState extends State<ExcelReportsTab> {
                   if (!unlocked || !mounted) return;
                 }
 
+                final stockChoice = await StockEffectPrompt.ask(context, 'sales bills');
+                if (stockChoice == null || !mounted) return;
                 FilePickerResult? result = await FilePicker.pickFiles(
                   type: FileType.custom,
                   allowedExtensions: ['xlsx', 'xls', 'csv'],
@@ -367,12 +370,12 @@ class _ExcelReportsTabState extends State<ExcelReportsTab> {
                   final controller = StreamController<double>();
                   widget.showProgressDialog("Importing Sales History...", controller.stream);
 
-                  Map<String, dynamic> res = await provider.importSalesFromExcel(
+                  Map<String, dynamic> res = await StockEffectPrompt.withChoice<Map<String, dynamic>>(stockChoice, 'sales_invoices', 'entry_no', () => provider.importSalesFromExcel(
                     filePath,
                     onProgress: (p, statusText) {
                       if (!controller.isClosed) controller.add(p);
                     },
-                  );
+                  ), onNote: (m, e) => widget.showSnackBar(m, isError: e));
 
                   if (!mounted) return;
                   Navigator.pop(context); // Close progress dialog
