@@ -34,6 +34,7 @@ void main() {
     tempRootDir = await Directory.systemTemp.createTemp('pharmapro_part2_fuzz_');
     await databaseFactory.setDatabasesPath(tempRootDir.path);
     SharedPreferences.setMockInitialValues({
+      'app_sync_mode': 0, // offline: payments must stay local in tests, never call the real cloud
       'is_server_mode': false,
       'is_offline_mode_selected': true,
       'store_branch_id': 'MAIN_STORE',

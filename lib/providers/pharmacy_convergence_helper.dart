@@ -232,6 +232,27 @@ class PharmacyConvergenceHelper {
         : (clean.isNotEmpty ? clean : raw);
   }
 
+  /// True when a purchase line may overwrite the product master rate/MRP/
+  /// pack/HSN: always for a new purchase; for an edit only when no other
+  /// (non-deleted) purchase of the product has a later date.
+  @visibleForTesting
+  static Future<bool> shouldUpdateProductMasterFromPurchase(
+    sql.DatabaseExecutor txn, {
+    required String productId,
+    required String entryNo,
+    required DateTime purchaseDate,
+    required bool isEditMode,
+  }) async {
+    if (!isEditMode) return true;
+    final newer = await txn.rawQuery(
+      'SELECT 1 FROM purchase_items pi JOIN purchase_entries pe ON pe.entry_no = pi.entry_no '
+      'WHERE pi.product_id = ? AND pe.entry_no != ? AND IFNULL(pe.is_deleted, 0) = 0 '
+      'AND pe.date > ? LIMIT 1',
+      [productId, entryNo, purchaseDate.toIso8601String()],
+    );
+    return newer.isEmpty;
+  }
+
   static Future<String> _ensureLocalProductInTxn(
     sql.Transaction txn,
     PharmacyProvider pharmacy, {
@@ -1017,10 +1038,20 @@ class PharmacyConvergenceHelper {
             'terminal_id': terminalId,
           });
 
-          await txn.rawUpdate(
-            'UPDATE product_master SET purchase_rate = ?, mrp = ?, sale_rate = ?, packing = ?, hsn_code = ? WHERE id = ?',
-            [item.pRate, item.mrp, item.sRate, item.packin > 0 ? item.packin : 1, item.hsnCode, pId],
-          );
+          // Bug 3.8: editing an old bill must not pull the product's current
+          // rate/MRP/pack/HSN back to that bill's old values.
+          if (await shouldUpdateProductMasterFromPurchase(
+            txn,
+            productId: pId,
+            entryNo: finalEntryNo,
+            purchaseDate: purchase.date,
+            isEditMode: isEditMode,
+          )) {
+            await txn.rawUpdate(
+              'UPDATE product_master SET purchase_rate = ?, mrp = ?, sale_rate = ?, packing = ?, hsn_code = ? WHERE id = ?',
+              [item.pRate, item.mrp, item.sRate, item.packin > 0 ? item.packin : 1, item.hsnCode, pId],
+            );
+          }
 
           final effPack = item.packin > 0 ? item.packin : 1;
           final int addedUnits = ((item.qty + item.fQty) * effPack) + item.looseQty;

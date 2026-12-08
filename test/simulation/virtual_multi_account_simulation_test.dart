@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pharmacy_app/services/server_config_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:pharmacy_app/database/db_helper.dart';
@@ -17,7 +18,8 @@ void main() {
     late PharmacyProvider provider;
 
     setUp(() async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({'app_sync_mode': 0}); // offline: never call the real cloud
+      await ServerConfigService.instance.init();
 
       // 1. Initialize clean in-memory database with complete production schema
       db = await openDatabase(
