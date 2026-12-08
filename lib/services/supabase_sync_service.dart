@@ -937,6 +937,31 @@ class SupabaseSyncService extends ChangeNotifier {
     }
   }
 
+  /// Owner tools for the stock start date. [date] is 'YYYY-MM-DD', or '' to clear.
+  /// Preview changes nothing; apply sets the date and rebuilds the cloud stock. Returns the server's JSON answer,
+  /// or {'success': false, 'error': ...}.
+  Future<Map<String, dynamic>> stockStartDateRpc(String fn, String date, {String? by}) async {
+    try {
+      final config = ServerConfigService.instance;
+      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final body = fn == 'fn_apply_stock_start_date' ? {'p_date': date, 'p_by': by ?? 'owner'} : {'p_date': date};
+      final res = await config.httpClient
+          .post(Uri.parse('$cleanUrl/rest/v1/rpc/$fn'), headers: config.restHeaders, body: jsonEncode(body))
+          .timeout(const Duration(seconds: 90));
+      if (res.statusCode != 200) {
+        var msg = res.body;
+        try {
+          msg = (jsonDecode(res.body)['message'] ?? res.body).toString();
+        } catch (_) {}
+        return {'success': false, 'error': msg};
+      }
+      final d = jsonDecode(res.body);
+      return d is Map<String, dynamic> ? d : {'success': false, 'error': 'Unexpected answer from server'};
+    } catch (e) {
+      return {'success': false, 'error': e.toString()};
+    }
+  }
+
   /// Direct SQL stock recalculation from purchase and sales ledgers when PharmacyProvider reference is omitted
   /// Reads the documents and rewrites stock in ONE serialized write transaction, so a bill
   /// saved while this runs can never be overwritten by numbers read before it was saved.

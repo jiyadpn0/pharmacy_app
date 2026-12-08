@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../../providers/pharmacy_provider.dart';
 import '../../services/app_notification_service.dart';
 import '../../utils/theme_constants.dart';
+import '../../widgets/stock_start_date_card.dart';
 
 class SecurityPermissionsTab extends StatefulWidget {
   final Function(PharmacyProvider) showPasswordDialog;
@@ -138,6 +139,8 @@ class _SecurityPermissionsTabState extends State<SecurityPermissionsTab> {
             ],
           ),
         ),
+        const SizedBox(height: 24),
+        StockStartDateCard(provider: provider),
         const SizedBox(height: 48),
         _buildSectionHeader("Action Permissions", "Individual toggles for restricted features."),
         const SizedBox(height: 24),
