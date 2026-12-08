@@ -185,17 +185,18 @@ RIG = Rig()
 SCHEMA = """
 create table stock_batches(rowid_ integer primary key autoincrement, product_id text, batch_number text,
   current_stock integer default 0, current_quantity integer default 0);
-create table purchase_entries(entry_no text primary key, is_deleted integer default 0);
+create table purchase_entries(entry_no text primary key, is_deleted integer default 0, date text);
 create table purchase_items(entry_no text, product_id text, product_name text, batch text, qty integer, f_qty integer, packin integer);
-create table purchase_return_entries(entry_no text primary key, is_deleted integer default 0);
+create table purchase_return_entries(entry_no text primary key, is_deleted integer default 0, date text);
 create table purchase_return_items(entry_no text, product_id text, product_name text, batch text, qty integer, loose_qty integer, f_qty integer, packin integer);
-create table sales_invoices(entry_no text primary key, is_deleted integer default 0);
+create table sales_invoices(entry_no text primary key, is_deleted integer default 0, date text);
 create table sales_items(invoice_no text, product_id text, product_name text, batch_number text, qty integer, f_qty integer, is_deleted integer default 0);
-create table sales_return_invoices(entry_no text primary key, is_deleted integer default 0);
+create table sales_return_invoices(entry_no text primary key, is_deleted integer default 0, date text);
 create table sales_return_items(return_no text, product_id text, product_name text, batch_number text, quantity integer);
-create table stock_adjustments(entry_no text primary key, is_deleted integer default 0);
+create table stock_adjustments(entry_no text primary key, is_deleted integer default 0, date text);
 create table stock_adjustment_items(adjustment_no text, product_id text, batch_number text, qty integer);
-create table stock_write_offs(id text primary key, product_id text, batch_number text, quantity integer, is_deleted integer default 0);
+create table stock_write_offs(id text primary key, product_id text, batch_number text, quantity integer, is_deleted integer default 0, date text);
+create table app_settings(key text primary key, value text);
 create table fin(kind text, no text, paise integer);
 """
 # exact trigger SQL from db_helper.dart (_ensurePerformanceIndexes)
@@ -237,32 +238,34 @@ class PC:
         d = self.db
         for t in ("purchase_entries", "purchase_items", "purchase_return_entries", "purchase_return_items",
                   "sales_invoices", "sales_items", "sales_return_invoices", "sales_return_items",
-                  "stock_adjustments", "stock_adjustment_items", "stock_write_offs", "stock_batches", "fin"):
+                  "stock_adjustments", "stock_adjustment_items", "stock_write_offs", "stock_batches", "fin", "app_settings"):
             d.execute(f"delete from {t}")
         like = PFX + "%"
-        cur.execute("select pe.entry_no, coalesce(pe.is_deleted,0) from public.purchase_entries pe where exists "
+        cur.execute("select coalesce(public.fn_stock_start_date()::text, '')")
+        d.execute("insert into app_settings values('stock_start_date', ?)", (cur.fetchone()[0],))
+        cur.execute("select pe.entry_no, coalesce(pe.is_deleted,0), pe.date::text from public.purchase_entries pe where exists "
                     "(select 1 from public.purchase_items i where i.entry_no=pe.entry_no and i.product_id like %s)", (like,))
-        d.executemany("insert into purchase_entries values(?,?)", cur.fetchall())
+        d.executemany("insert into purchase_entries values(?,?,?)", cur.fetchall())
         cur.execute("select entry_no,product_id,product_name,coalesce(batch,batch_number),coalesce(qty,quantity,0),coalesce(f_qty,0),coalesce(packin,packing,1) from public.purchase_items where product_id like %s", (like,))
         d.executemany("insert into purchase_items values(?,?,?,?,?,?,?)", cur.fetchall())
-        cur.execute("select pe.entry_no, coalesce(pe.is_deleted,0) from public.purchase_return_entries pe where exists (select 1 from public.purchase_return_items i where i.entry_no=pe.entry_no and i.product_id like %s)", (like,))
-        d.executemany("insert into purchase_return_entries values(?,?)", cur.fetchall())
+        cur.execute("select pe.entry_no, coalesce(pe.is_deleted,0), pe.date::text from public.purchase_return_entries pe where exists (select 1 from public.purchase_return_items i where i.entry_no=pe.entry_no and i.product_id like %s)", (like,))
+        d.executemany("insert into purchase_return_entries values(?,?,?)", cur.fetchall())
         cur.execute("select entry_no,product_id,product_name,coalesce(batch,batch_number),coalesce(qty,quantity,0),coalesce(loose_qty,0),coalesce(f_qty,0),coalesce(packin,packing,1) from public.purchase_return_items where product_id like %s", (like,))
         d.executemany("insert into purchase_return_items values(?,?,?,?,?,?,?,?)", cur.fetchall())
-        cur.execute("select s.entry_no, coalesce(s.is_deleted,0) from public.sales_invoices s where exists (select 1 from public.sales_items i where i.invoice_no=s.entry_no and i.product_id like %s)", (like,))
-        d.executemany("insert into sales_invoices values(?,?)", cur.fetchall())
+        cur.execute("select s.entry_no, coalesce(s.is_deleted,0), s.date::text from public.sales_invoices s where exists (select 1 from public.sales_items i where i.invoice_no=s.entry_no and i.product_id like %s)", (like,))
+        d.executemany("insert into sales_invoices values(?,?,?)", cur.fetchall())
         cur.execute("select invoice_no,product_id,product_name,batch_number,coalesce(qty,quantity,0),coalesce(f_qty,0),coalesce(is_deleted,0) from public.sales_items where product_id like %s", (like,))
         d.executemany("insert into sales_items values(?,?,?,?,?,?,?)", cur.fetchall())
-        cur.execute("select s.entry_no, coalesce(s.is_deleted,0) from public.sales_return_invoices s where exists (select 1 from public.sales_return_items i where i.return_no=s.entry_no and i.product_id like %s)", (like,))
-        d.executemany("insert into sales_return_invoices values(?,?)", cur.fetchall())
+        cur.execute("select s.entry_no, coalesce(s.is_deleted,0), s.date::text from public.sales_return_invoices s where exists (select 1 from public.sales_return_items i where i.return_no=s.entry_no and i.product_id like %s)", (like,))
+        d.executemany("insert into sales_return_invoices values(?,?,?)", cur.fetchall())
         cur.execute("select return_no,product_id,product_name,batch_number,coalesce(quantity,qty,0) from public.sales_return_items where product_id like %s", (like,))
         d.executemany("insert into sales_return_items values(?,?,?,?,?)", cur.fetchall())
-        cur.execute("select s.entry_no, coalesce(s.is_deleted,0) from public.stock_adjustments s where exists (select 1 from public.stock_adjustment_items i where i.adjustment_no=s.entry_no and i.product_id like %s)", (like,))
-        d.executemany("insert into stock_adjustments values(?,?)", cur.fetchall())
+        cur.execute("select s.entry_no, coalesce(s.is_deleted,0), s.date::text from public.stock_adjustments s where exists (select 1 from public.stock_adjustment_items i where i.adjustment_no=s.entry_no and i.product_id like %s)", (like,))
+        d.executemany("insert into stock_adjustments values(?,?,?)", cur.fetchall())
         cur.execute("select adjustment_no,product_id,batch_number,coalesce(qty,0) from public.stock_adjustment_items where product_id like %s", (like,))
         d.executemany("insert into stock_adjustment_items values(?,?,?,?)", cur.fetchall())
-        cur.execute("select id,product_id,batch_number,coalesce(quantity,0),coalesce(is_deleted,0) from public.stock_write_offs where product_id like %s", (like,))
-        d.executemany("insert into stock_write_offs values(?,?,?,?,?)", cur.fetchall())
+        cur.execute("select id,product_id,batch_number,coalesce(quantity,0),coalesce(is_deleted,0),date::text from public.stock_write_offs where product_id like %s", (like,))
+        d.executemany("insert into stock_write_offs values(?,?,?,?,?,?)", cur.fetchall())
         # the PC starts with stale stock (0) for every batch it knows, then rebuilds from documents
         cur.execute("select product_id, batch_number from public.stock_batches where product_id like %s", (like,))
         for pid, b in cur.fetchall():
@@ -273,7 +276,13 @@ class PC:
     def rebuild(self):
         d = self.db
         calc = {}
+        r = d.execute("select value from app_settings where key='stock_start_date'").fetchone()
+        start = (r[0] if r and r[0] else "")
+        def date_ok(a):
+            return "1=1" if not start else f"(substr({a}.date,1,10) >= '{start}' or {a}.date not glob '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')"
         for sign, sql in REBUILD:
+            for a in ("pe", "pre", "s", "sr", "sa", "swo"):
+                sql = sql.replace(f"ifnull({a}.is_deleted,0)=0", f"ifnull({a}.is_deleted,0)=0 and {date_ok(a)}")
             for pid, b, q in d.execute(sql).fetchall():
                 calc[(pid, b)] = calc.get((pid, b), 0) + (q or 0) * (1 if sign == "+" else -1)
         for rid, pid, b in d.execute("select rowid_, product_id, lower(trim(batch_number)) from stock_batches").fetchall():

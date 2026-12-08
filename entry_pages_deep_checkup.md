@@ -544,3 +544,10 @@ Still to do (app side):
 2. Settings screen: owner-only field for the start date (via `fn_set_stock_start_date`).
 3. "Accounts only - stock will not change" banner on all entry windows when the entry date is before the start date.
 4. Imports (Excel, PDF, Gmail): ask "affect stock?", defaulting from the date; the server rule is the final word.
+
+## Part 6 update: app-side stock rebuild now follows the stock start date (step 1 of 4)
+
+- `recalculateStockFromLedgerDirect` skips documents dated before the stock start date (purchases, purchase returns, sales, sales returns, adjustments, write-offs), same rule as the cloud. Dates it cannot read count as before, so nothing is silently dropped.
+- New local table `app_settings` (db_helper) holds a copy of the date; `SupabaseSyncService.refreshStockStartDate()` reads `fn_stock_start_date` on every background sync cycle and rebuilds stock when the value changes.
+- Verified with both virtual PCs rebuilding with the app's rule (`tools/stock_start_date_check.py`) and the 36-cell simulator, both passing. The Dart code itself was only analyzed, not run in the app.
+- Still to do: owner-only screen to set the date (step 2), "Accounts only" banner on the entry windows (step 3), "affect stock?" question on imports (step 4).

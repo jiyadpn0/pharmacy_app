@@ -901,6 +901,42 @@ class SupabaseSyncService extends ChangeNotifier {
     return syncedCount;
   }
 
+  /// Reads the shop's stock start date from the cloud and keeps a local copy (used by the stock rebuild).
+  /// Entries dated before it are accounts-only. When the value changes, stock is rebuilt right away.
+  Future<void> refreshStockStartDate() async {
+    if (!_isReady) return;
+    try {
+      final config = ServerConfigService.instance;
+      final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
+      final res = await config.httpClient
+          .post(Uri.parse('$cleanUrl/rest/v1/rpc/fn_stock_start_date'), headers: config.restHeaders, body: '{}')
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode != 200) return;
+      var v = res.body.trim();
+      if (v == 'null') v = '';
+      v = v.replaceAll('"', '');
+      if (v.isNotEmpty && !RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(v)) return;
+      final db = await DbHelper.instance.database;
+      final old = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_start_date'");
+      final oldV = old.isEmpty ? '' : (old.first['value']?.toString() ?? '');
+      if (old.isNotEmpty && oldV == v) return;
+      await DbHelper.instance.runWriteTransaction((txn) async {
+        await txn.rawInsert(
+          "INSERT INTO app_settings (key, value, updated_at) VALUES ('stock_start_date', ?, ?) "
+          "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+          [v, DateTime.now().toUtc().toIso8601String()],
+        );
+      });
+      if (oldV != v) {
+        AppLogger.instance.info('SUPABASE', "Stock start date is now '${v.isEmpty ? 'not set' : v}'; rebuilding stock.");
+        await recalculateStockFromLedgerDirect(db);
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('refreshStockStartDate error: $e');
+    }
+  }
+
   /// Direct SQL stock recalculation from purchase and sales ledgers when PharmacyProvider reference is omitted
   /// Reads the documents and rewrites stock in ONE serialized write transaction, so a bill
   /// saved while this runs can never be overwritten by numbers read before it was saved.
@@ -914,6 +950,18 @@ class SupabaseSyncService extends ChangeNotifier {
 
   static Future<void> _recalculateStockInTxn(sql.DatabaseExecutor db) async {
     {
+      // Entries dated before the stock start date are accounts-only: they never count toward stock
+      // (same rule the cloud applies). Empty/unknown start date = every entry counts.
+      String startDate = '';
+      try {
+        final r = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_start_date'");
+        final v = r.isEmpty ? '' : (r.first['value']?.toString().trim() ?? '');
+        if (RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(v)) startDate = v;
+      } catch (_) {}
+      String dateOk(String a) => startDate.isEmpty
+          ? '1 = 1'
+          : "(substr($a.date, 1, 10) >= '$startDate' OR $a.date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')";
+
       final List<Map<String, dynamic>> purRows = await db.rawQuery('''
         SELECT 
           pi.product_id,
@@ -922,7 +970,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM((IFNULL(pi.qty, 0) + IFNULL(pi.f_qty, 0)) * CASE WHEN IFNULL(pi.packin, 1) > 0 THEN IFNULL(pi.packin, 1) ELSE 1 END) as pur_qty
         FROM purchase_items pi
         JOIN purchase_entries pe ON pi.entry_no = pe.entry_no
-        WHERE IFNULL(pe.is_deleted, 0) = 0
+        WHERE IFNULL(pe.is_deleted, 0) = 0 AND ${dateOk('pe')}
         GROUP BY pi.product_id, pi.product_name, LOWER(TRIM(pi.batch))
       ''');
 
@@ -935,7 +983,7 @@ class SupabaseSyncService extends ChangeNotifier {
               + (IFNULL(pri.f_qty, 0) * CASE WHEN IFNULL(pri.packin, 1) > 0 THEN IFNULL(pri.packin, 1) ELSE 1 END)) as ret_qty
         FROM purchase_return_items pri
         JOIN purchase_return_entries pre ON pri.entry_no = pre.entry_no
-        WHERE IFNULL(pre.is_deleted, 0) = 0
+        WHERE IFNULL(pre.is_deleted, 0) = 0 AND ${dateOk('pre')}
         GROUP BY pri.product_name, LOWER(TRIM(pri.batch))
       ''');
 
@@ -947,7 +995,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM(IFNULL(si.qty, 0) + IFNULL(si.f_qty, 0)) as sale_qty
         FROM sales_items si
         JOIN sales_invoices s ON (si.invoice_no = s.entry_no OR CAST(si.invoice_no AS TEXT) = CAST(s.entry_no AS TEXT) OR LOWER(TRIM(si.invoice_no)) = LOWER(TRIM(s.entry_no)))
-        WHERE IFNULL(s.is_deleted, 0) = 0 AND IFNULL(si.is_deleted, 0) = 0
+        WHERE IFNULL(s.is_deleted, 0) = 0 AND IFNULL(si.is_deleted, 0) = 0 AND ${dateOk('s')}
         GROUP BY si.product_id, si.product_name, LOWER(TRIM(si.batch_number))
       ''');
 
@@ -959,7 +1007,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM(IFNULL(sri.quantity, 0)) as sale_ret_qty
         FROM sales_return_items sri
         JOIN sales_return_invoices sr ON sri.return_no = sr.entry_no
-        WHERE IFNULL(sr.is_deleted, 0) = 0
+        WHERE IFNULL(sr.is_deleted, 0) = 0 AND ${dateOk('sr')}
         GROUP BY sri.product_id, sri.product_name, LOWER(TRIM(sri.batch_number))
       ''');
 
@@ -970,7 +1018,7 @@ class SupabaseSyncService extends ChangeNotifier {
           SUM(IFNULL(sai.qty, 0)) as adj_qty
         FROM stock_adjustment_items sai
         JOIN stock_adjustments sa ON sai.adjustment_no = sa.entry_no
-        WHERE IFNULL(sa.is_deleted, 0) = 0
+        WHERE IFNULL(sa.is_deleted, 0) = 0 AND ${dateOk('sa')}
         GROUP BY sai.product_id, LOWER(TRIM(sai.batch_number))
       ''');
 
@@ -980,7 +1028,7 @@ class SupabaseSyncService extends ChangeNotifier {
           LOWER(TRIM(swo.batch_number)) as clean_batch,
           SUM(IFNULL(swo.quantity, 0)) as wo_qty
         FROM stock_write_offs swo
-        WHERE IFNULL(swo.is_deleted, 0) = 0
+        WHERE IFNULL(swo.is_deleted, 0) = 0 AND ${dateOk('swo')}
         GROUP BY swo.product_id, LOWER(TRIM(swo.batch_number))
       ''');
 

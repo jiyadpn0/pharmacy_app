@@ -31,7 +31,17 @@ def is_deleted(cur, module, e):
     return None if r is None else int(r[0])
 
 
+def pcs_match(cur, label):
+    """Both isolated PCs rebuild stock from their pulled documents with the app's rule; must equal the cloud."""
+    want = cloud_stock(cur)
+    for pc in (sim.PC1, sim.PC2):
+        pc.pull(cur)
+        st, q = pc.stock()
+        check(st == want and st == q and pc.columns_equal(), f"{label}: {pc.name} rebuilt stock {st} == cloud {want}")
+
+
 def main():
+    sim.PC1, sim.PC2 = sim.PC("PC_1"), sim.PC("PC_2")
     sim.cleanup(quiet=True)
     c = conn(); cur = c.cursor()
     cur.execute("select value from public.app_settings where key='stock_start_date'")
@@ -57,6 +67,8 @@ def main():
             check(cloud_stock(cur) == before, f"{m}: old-dated entry left stock unchanged")
             check(header_ts(cur, m, e) is not None, f"{m}: old-dated entry is recorded (for accounts)")
             check(ledger_rows(cur, key) == 0, f"{m}: no stock ledger rows for the old-dated entry")
+
+        pcs_match(cur, "with old-dated entries present")
 
         # edit / delete of old-dated entries keep stock unchanged
         for m in MODULES:
@@ -85,11 +97,14 @@ def main():
             r = void(cur, m, "T1", e, None if m == "Damage" else header_ts(cur, m, e))
             check(ok(r) and cloud_stock(cur) == before, f"{m}: new-dated delete restores stock")
 
+        pcs_match(cur, "after old-dated edits/deletes and new-dated entries")
+
         # clearing the date switches the rule off: old-dated entries move stock again
         cur.execute("select public.fn_set_stock_start_date('', 'sim')"); c.commit()
         before = cloud_stock(cur)
         r = save(cur, "Adjustment", "T1", 11, date=OLD)
         check(ok(r) and cloud_stock(cur) == before + 11, "with no start date set, an old-dated entry changes stock as before")
+        pcs_match(cur, "with no start date set")
     finally:
         c.rollback()
         cur.execute("select public.fn_set_stock_start_date(%s,'sim-restore')", (prev,)); c.commit()

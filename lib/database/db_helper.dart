@@ -798,6 +798,10 @@ class DbHelper {
           END;
         ''');
       } catch (_) {}
+      // Local copy of cloud settings (e.g. stock_start_date); filled by SupabaseSyncService.refreshStockStartDate
+      try {
+        await db.execute('CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)');
+      } catch (_) {}
 
       await ensureColumnExists(db, 'sales_invoices', 'branch_id', "TEXT DEFAULT 'MAIN_STORE'");
       await ensureColumnExists(db, 'sales_invoices', 'invoice_date', "TEXT");

@@ -127,6 +127,9 @@ class DeltaSyncService {
       try {
         final prefs = await SharedPreferences.getInstance();
 
+        // Keep the local copy of the stock start date current (cheap call; rebuilds stock only on change)
+        await SupabaseSyncService.instance.refreshStockStartDate();
+
         // 0. Drain durable local outbox first so pending atomic stock mutations reach server
         await StockOutboxService.instance.drainOutbox();
 
