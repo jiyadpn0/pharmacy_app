@@ -1502,6 +1502,8 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
   }
 
   ({Color bg, Color text})? _evalDynamicRuleColor(PharmacyProvider provider, PurchaseItemData item, int col, String text) {
+    // A deleted entry is read-only: no colour warnings on it.
+    if (_isDeleted) return null;
     final rules = provider.getValidationRules("PURCHASE");
     if (rules.isEmpty) return null;
 

@@ -82,6 +82,27 @@ class ValidationRule {
     );
   }
 
+  /// True when [current] is exactly the recommended "Auto" preset for [entryType]
+  /// (same rules, order, colours and on/off state; ids and descriptions are ignored).
+  static bool matchesDefaults(String entryType, List<ValidationRule> current) {
+    final defaults = getDefaultRules(entryType);
+    if (defaults.length != current.length) return false;
+    for (var i = 0; i < defaults.length; i++) {
+      final d = defaults[i];
+      final c = current[i];
+      if (d.enabled != c.enabled ||
+          d.fieldA != c.fieldA ||
+          d.operator != c.operator ||
+          d.isFieldBHeading != c.isFieldBHeading ||
+          d.fieldB.trim() != c.fieldB.trim() ||
+          d.bgColorHex != c.bgColorHex ||
+          d.textColorHex != c.textColorHex) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// Default recommended rule presets per entry type
   static List<ValidationRule> getDefaultRules(String entryType) {
     switch (entryType.toUpperCase()) {

@@ -170,7 +170,9 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      "Configure automatic text & box background highlight rules per entry type.",
+                      ValidationRule.matchesDefaults(_selectedEntryType, rules)
+                          ? "Using the recommended Auto preset. Edit any rule and your changes are saved automatically."
+                          : "Using your saved custom rules (saved automatically). Reset returns to the Auto preset.",
                       style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
                     ),
                   ],
@@ -182,7 +184,7 @@ class _ValidationRuleManagerWidgetState extends State<ValidationRuleManagerWidge
                   provider.resetValidationRulesToDefaults(_selectedEntryType);
                 },
                 icon: const Icon(Icons.restore, size: 16),
-                label: Text("Reset ${_getCategoryLabel()} Defaults"),
+                label: Text("Reset ${_getCategoryLabel()} to Auto Preset"),
               ),
             ],
           ),
