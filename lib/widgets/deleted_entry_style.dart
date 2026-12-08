@@ -3,7 +3,7 @@ import 'package:flutter/material.dart';
 /// Shared visual styling for Soft-Deleted entries across Entry & Report screens.
 /// Guarantees:
 /// - Never zeroes out totals or hides line items.
-/// - Displays a left-to-right red strikethrough line + glowing red text + Deleted badge.
+/// - Displays muted text with a thin red strikethrough + a Deleted badge (no glow).
 /// - Renders PC / Terminal ID in its own separate badge/column (never inside entry_no).
 class DeletedEntryStyle {
   DeletedEntryStyle._();
@@ -13,10 +13,8 @@ class DeletedEntryStyle {
   static const Color glowBg = Color(0xFFFEF2F2);
   static const Color glowBorder = Color(0xFFFCA5A5);
 
-  static const List<Shadow> redTextGlow = [
-    Shadow(color: Color(0x99EF4444), blurRadius: 8),
-    Shadow(color: Color(0x55DC2626), blurRadius: 14),
-  ];
+  /// Deleted rows read as calm grey text; the thin red line carries the "deleted" meaning.
+  static const Color mutedText = Color(0xFF6B7280);
 
   static TextStyle textStyle({
     bool isDeleted = false,
@@ -34,57 +32,22 @@ class DeletedEntryStyle {
     return TextStyle(
       fontSize: fontSize,
       fontWeight: fontWeight,
-      color: redText,
+      color: mutedText,
       decoration: TextDecoration.lineThrough,
       decorationColor: const Color(0xFFEF4444),
-      decorationThickness: 2.0,
-      shadows: redTextGlow,
+      decorationThickness: 1.0,
     );
   }
 
-  /// Wraps a row with a glowing red left-to-right strikethrough line when deleted.
+  /// Wraps a row with a soft tint when deleted (no glow, no extra line: the text itself is struck through).
   static Widget strikethroughRow({
     required Widget child,
     bool isDeleted = false,
   }) {
     if (!isDeleted) return child;
-    return Stack(
-      alignment: Alignment.centerLeft,
-      children: [
-        Container(
-          decoration: BoxDecoration(
-            color: glowBg.withValues(alpha: 0.9),
-            boxShadow: [
-              BoxShadow(
-                color: Colors.red.withValues(alpha: 0.14),
-                blurRadius: 6,
-                spreadRadius: 0.5,
-              ),
-            ],
-          ),
-          child: child,
-        ),
-        Positioned.fill(
-          child: IgnorePointer(
-            child: Center(
-              child: Container(
-                height: 1.5,
-                width: double.infinity,
-                decoration: const BoxDecoration(
-                  color: Color(0xFFEF4444),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Color(0xAAEF4444),
-                      blurRadius: 5,
-                      spreadRadius: 0.5,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
+    return Container(
+      color: const Color(0xFFF9FAFB),
+      child: child,
     );
   }
 
@@ -135,12 +98,6 @@ class DeletedEntryStyle {
       decoration: BoxDecoration(
         color: const Color(0xFF991B1B),
         borderRadius: BorderRadius.circular(4),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.red.withValues(alpha: 0.35),
-            blurRadius: 4,
-          ),
-        ],
       ),
       child: Text(
         'Deleted',
@@ -167,15 +124,8 @@ class DeletedEntryStyle {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-      decoration: BoxDecoration(
-        color: const Color(0xFF7F1D1D),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.red.withValues(alpha: 0.45),
-            blurRadius: 10,
-            offset: const Offset(0, 2),
-          ),
-        ],
+      decoration: const BoxDecoration(
+        color: Color(0xFF7F1D1D),
       ),
       child: Row(
         children: [
@@ -188,9 +138,6 @@ class DeletedEntryStyle {
                 color: Colors.white,
                 fontWeight: FontWeight.bold,
                 fontSize: 12.5,
-                decoration: TextDecoration.lineThrough,
-                decorationColor: Color(0xFFFCA5A5),
-                shadows: redTextGlow,
               ),
             ),
           ),
