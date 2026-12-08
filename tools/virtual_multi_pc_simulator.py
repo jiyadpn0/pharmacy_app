@@ -50,7 +50,7 @@ errors_seen = []      # any raw exception text (23505 etc.)
 
 
 def conn():
-    c = psycopg2.connect(host=HOST, user="postgres", password=PWD, dbname="postgres", port=5432,
+    c = psycopg2.connect(host=HOST, user=os.environ.get("PG_USER", "postgres"), password=PWD, dbname="postgres", port=5432,
                          sslmode="require", connect_timeout=20,
                          options="-c statement_timeout=25000 -c lock_timeout=20000")
     return c
@@ -75,9 +75,9 @@ def _call(cur, fn, jsons, tail):
 
 
 def save(cur, module, term, q, pid=PA, batch=BA, entry_no="", edit=False, key=None, expected=None,
-         inv=None, orig=None, rate=10.0):
+         inv=None, orig=None, rate=10.0, date="2026-12-07"):
     key = key or f"SIM-{module}-{uuid.uuid4()}"
-    base = {"entry_no": entry_no, "date": "2026-12-07", "financial_year": FY, "branch_id": BR,
+    base = {"entry_no": entry_no, "date": date, "financial_year": FY, "branch_id": BR,
             "terminal_id": term, "is_edit": bool(edit)}
     if expected:
         base["expected_updated_at"] = expected
@@ -114,7 +114,7 @@ def save(cur, module, term, q, pid=PA, batch=BA, entry_no="", edit=False, key=No
         i = [{"product_id": pid, "batch_number": batch, "qty": q, "purchase_rate": rate, "total": total}]
         return _call(cur, "fn_process_stock_adjustment_atomic", [h, i], [key])
     if module == "Damage":
-        w = {"id": entry_no or f"SIMWO-{uuid.uuid4()}", "date": "2026-12-07", "product_id": pid,
+        w = {"id": entry_no or f"SIMWO-{uuid.uuid4()}", "date": date, "product_id": pid,
              "batch_number": batch, "quantity": q, "reason": "sim", "loss_value": total, "financial_year": FY,
              "branch_id": BR, "terminal_id": term, "user_id": "SIM"}
         return _call(cur, "fn_process_stock_write_off_atomic", [w], [key])

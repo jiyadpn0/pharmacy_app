@@ -25,7 +25,7 @@ fails = []
 
 
 def conn():
-    return psycopg2.connect(host=HOST, user="postgres", password=PWD, dbname="postgres",
+    return psycopg2.connect(host=HOST, user=os.environ.get("PG_USER", "postgres"), password=PWD, dbname="postgres",
                             port=5432, sslmode="require", connect_timeout=20)
 
 

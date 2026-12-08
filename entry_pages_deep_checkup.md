@@ -525,3 +525,22 @@ Bugs found by the simulator and fixed:
 3. Harness only: the staggered-edit check assumed which PC reaches the server first; it now accepts either winner and requires the loser to be rejected cleanly as stale.
 
 Limits: the Dart screens and providers are not run; the cloud functions and the app's SQL are. The app refuses to save while offline, so "offline" is a queued payload flushed later with its idempotency key and the version stamp it had. Damage "edit" is void + re-enter (no edit function exists). Run time is about 8 minutes.
+
+---
+
+# Part 6: Stock start date (accounts-only entries) — cloud side DONE, app side still to do
+
+Rule: entries dated BEFORE the **stock start date** never change stock; entries on or after it do. One rule for all six entry types, for save, edit and delete. With no date set (current state) nothing changes.
+
+Cloud (`lib/database/fix_stock_start_date.sql`, applied to the live project):
+- Setting `stock_start_date` in new table `app_settings`; `fn_set_stock_start_date(date, by)` writes it (empty = off), `fn_stock_start_date()` reads it, `fn_entry_affects_stock(date)` decides.
+- Each of the 12 entry and void functions sets a transaction-local flag first; triggers on `stock_batches` and `stock_ledger` ignore quantity changes and ledger rows while it is off; availability checks are skipped while it is off (an old bill can be entered even if today's shelf stock is lower).
+- An edit that moves an entry across the start date is refused (`STOCK_START_DATE_CROSSED`): delete it and enter a new one.
+- An accounts-only purchase may leave a batch row at 0 quantity.
+- Tests: `tools/stock_start_date_check.py` (all checks pass: old-dated save/edit/delete leave stock unchanged and write no ledger rows, new-dated entries move stock exactly as before, crossing refused, rule off when no date is set) and the full 36-cell simulator re-run after the change (36/36 pass). The setting was restored afterwards.
+
+Still to do (app side):
+1. Stock rebuild (`recalculateStockFromLedgerDirect`) must skip documents dated before the start date, or it will add old purchases back.
+2. Settings screen: owner-only field for the start date (via `fn_set_stock_start_date`).
+3. "Accounts only - stock will not change" banner on all entry windows when the entry date is before the start date.
+4. Imports (Excel, PDF, Gmail): ask "affect stock?", defaulting from the date; the server rule is the final word.
