@@ -1110,12 +1110,19 @@ class SupabaseSyncService extends ChangeNotifier {
         return "COALESCE((SELECT e.effect = 'on' FROM entry_stock_effect e WHERE e.tbl = '$tbl' AND e.entry_key = CAST($a.$key AS TEXT)), $rule)";
       }
 
+      // Loose units on imported purchase lines count too (the cloud counts them); older databases may lack the column.
+      String purLoose = '';
+      try {
+        final cols = await db.rawQuery('PRAGMA table_info(purchase_items)');
+        if (cols.any((c) => c['name'] == 'loose_qty')) purLoose = ' + IFNULL(pi.loose_qty, 0)';
+      } catch (_) {}
+
       final List<Map<String, dynamic>> purRows = await db.rawQuery('''
         SELECT 
           pi.product_id,
           pi.product_name,
           LOWER(TRIM(pi.batch)) as clean_batch,
-          SUM((IFNULL(pi.qty, 0) + IFNULL(pi.f_qty, 0)) * CASE WHEN IFNULL(pi.packin, 1) > 0 THEN IFNULL(pi.packin, 1) ELSE 1 END) as pur_qty
+          SUM((IFNULL(pi.qty, 0) + IFNULL(pi.f_qty, 0)) * CASE WHEN IFNULL(pi.packin, 1) > 0 THEN IFNULL(pi.packin, 1) ELSE 1 END$purLoose) as pur_qty
         FROM purchase_items pi
         JOIN purchase_entries pe ON pi.entry_no = pe.entry_no
         WHERE IFNULL(pe.is_deleted, 0) = 0 AND ${dateOk('pe', 'purchase_entries')}

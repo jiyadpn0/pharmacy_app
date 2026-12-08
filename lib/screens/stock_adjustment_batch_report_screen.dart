@@ -91,6 +91,15 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
     return adj.items.fold(0, (sum, item) => sum + item.qty);
   }
 
+  /// Damage entries store a positive loss value with negative quantities, stock adjustments store a signed
+  /// value. Show every entry with the sign of its net quantity so the two kinds add up consistently.
+  double _signedTotal(StockAdjustment adj) {
+    final net = _calculateNetQty(adj);
+    if (net < 0) return -adj.grandTotal.abs();
+    if (net > 0) return adj.grandTotal.abs();
+    return adj.grandTotal;
+  }
+
   void _exportCSV() async {
     if (_displayData.isEmpty) return;
     String? outputFile = await FilePicker.saveFile(
@@ -107,7 +116,7 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
       for (var adj in _displayData) {
         String prods = adj.items.map((i) => "${i.product.name} (${cleanBatch(i.product.batch)})").join("; ");
         String statusStr = adj.isDeleted ? "DELETED ENTRY" : "Active";
-        buffer.writeln('"${DateFormat('dd/MM/yyyy').format(adj.date)}","${formatSaleDisplayNo(adj.entryNo)}","${adj.terminalId}","$statusStr","$prods","${adj.reason}","${adj.doneBy}",${_calculateNetQty(adj)},${adj.grandTotal.toStringAsFixed(2)}');
+        buffer.writeln('"${DateFormat('dd/MM/yyyy').format(adj.date)}","${formatSaleDisplayNo(adj.entryNo)}","${adj.terminalId}","$statusStr","$prods","${adj.reason}","${adj.doneBy}",${_calculateNetQty(adj)},${_signedTotal(adj).toStringAsFixed(2)}');
       }
 
       final file = File(outputFile);
@@ -390,8 +399,8 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
                   textColor = qty == 0 ? Colors.grey : (qty > 0 ? Colors.green.shade700 : Colors.red.shade700);
                   break;
                 case 'grandTotal':
-                  text = adj.grandTotal.toStringAsFixed(2);
-                  textColor = adj.grandTotal >= 0 ? Colors.green.shade700 : Colors.red.shade700;
+                  text = _signedTotal(adj).toStringAsFixed(2);
+                  textColor = _signedTotal(adj) >= 0 ? Colors.green.shade700 : Colors.red.shade700;
                   break;
                 case 'product':
                   text = adj.items.map((i) => "${i.product.name} (${cleanBatch(i.product.batch)})").join(", ");
@@ -530,7 +539,7 @@ class _StockAdjustmentBatchReportScreenState extends State<StockAdjustmentBatchR
 
     List<double> values = [];
     for (var adj in activeRows) {
-      if (colKey == 'grandTotal') values.add(adj.grandTotal);
+      if (colKey == 'grandTotal') values.add(_signedTotal(adj));
       if (colKey == 'netQty') values.add(_calculateNetQty(adj).toDouble());
     }
     if (values.isEmpty) return "";

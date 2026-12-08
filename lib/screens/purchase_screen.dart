@@ -318,7 +318,8 @@ class PurchaseItemData {
     bool isGstAmtFocused = false,
     bool isSDiscAmtFocused = false,
   }) {
-    gross = pRate * qty;
+    // Every money figure on the line is held to whole paise so the footer adds up exactly.
+    gross = double.parse((pRate * qty).toStringAsFixed(2));
 
     // 1. Discount Sync
     if (isDiscAmtFocused) {
@@ -331,7 +332,7 @@ class PurchaseItemData {
       discAmt = double.parse((gross * (discPercent / 100.0)).toStringAsFixed(2));
     }
 
-    net = gross - discAmt;
+    net = double.parse((gross - discAmt).toStringAsFixed(2));
     if (net < 0) net = 0.0;
 
     // 2. GST Sync
@@ -349,11 +350,13 @@ class PurchaseItemData {
         cgstAmt = 0.0;
         sgstAmt = 0.0;
       } else {
-        cgstAmt = gstAmt / 2.0;
-        sgstAmt = gstAmt / 2.0;
+        // split in whole paise: CGST + SGST always equals the GST amount
+        final gstPaise = (gstAmt * 100).round();
+        cgstAmt = (gstPaise ~/ 2) / 100.0;
+        sgstAmt = (gstPaise - (gstPaise ~/ 2)) / 100.0;
         igstAmt = 0.0;
       }
-      total = net + gstAmt;
+      total = double.parse((net + gstAmt).toStringAsFixed(2));
     } else {
       gstPercent = 0.0;
       gstAmt = 0.0;

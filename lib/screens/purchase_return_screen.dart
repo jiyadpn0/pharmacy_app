@@ -1499,7 +1499,7 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
           errors.add("Row ${i + 1}: Batch required");
           _markRowError(i);
         }
-        if (it.qty <= 0 && it.looseQty <= 0) {
+        if (it.qty <= 0 && it.looseQty <= 0 && it.fQty <= 0) {
           errors.add("Row ${i + 1}: Return quantity must be greater than 0");
           _markRowError(i);
         }

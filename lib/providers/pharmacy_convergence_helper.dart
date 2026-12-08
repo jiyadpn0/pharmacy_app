@@ -925,7 +925,8 @@ class PharmacyConvergenceHelper {
               final oldBatch = (old['batch'] ?? '').toString().trim().toLowerCase();
               final pack = (old['packin'] as num?)?.toInt() ?? 1;
               final effPack = pack > 0 ? pack : 1;
-              final oldUnits = (((old['qty'] as num?)?.toInt() ?? 0) + ((old['f_qty'] as num?)?.toInt() ?? 0)) * effPack;
+              final oldUnits = (((old['qty'] as num?)?.toInt() ?? 0) + ((old['f_qty'] as num?)?.toInt() ?? 0)) * effPack +
+                  ((old['loose_qty'] as num?)?.toInt() ?? 0);
               if (oldPId.isNotEmpty && oldUnits > 0) {
                 final key = '$oldPId|$oldBatch';
                 netDeltaMap[key] = (netDeltaMap[key] ?? 0) - oldUnits;
@@ -998,6 +999,7 @@ class PharmacyConvergenceHelper {
             'packin': item.packin > 0 ? item.packin : 1,
             'qty': item.qty,
             'f_qty': item.fQty,
+            if (item.looseQty != 0) 'loose_qty': item.looseQty,
             'mrp': item.mrp.asCurrency,
             'p_rate': item.pRate.asCurrency,
             'gross': item.gross.asCurrency,
@@ -2247,7 +2249,8 @@ class PharmacyConvergenceHelper {
         final bNo = item['batch']?.toString() ?? '';
         final pack = (item['packin'] as num?)?.toInt() ?? 1;
         final effPack = pack > 0 ? pack : 1;
-        final q = (((item['qty'] as num?)?.toInt() ?? 0) + ((item['f_qty'] as num?)?.toInt() ?? 0)) * effPack;
+        final q = (((item['qty'] as num?)?.toInt() ?? 0) + ((item['f_qty'] as num?)?.toInt() ?? 0)) * effPack +
+            ((item['loose_qty'] as num?)?.toInt() ?? 0);
         if (pId.isNotEmpty && q > 0) {
           await _adjustLocalBatchDeltaInTxn(txn, productId: pId, batchNumber: bNo, delta: -q);
           await DbHelper.instance.recordStockLedgerEntryInTxn(

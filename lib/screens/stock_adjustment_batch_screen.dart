@@ -466,6 +466,46 @@ class _StockAdjustmentBatchScreenState extends State<StockAdjustmentBatchScreen>
 
       if (!mounted) return;
 
+      // One row per batch: two rows for the same batch would each be worked out against the same
+      // system stock and then added together, giving a result that matches neither count.
+      final seenBatchRows = <String, int>{};
+      for (final row in _rows) {
+        if (row.selectedBatch == null || row.physicalCtrl.text.trim().isEmpty) continue;
+        final key = '${row.selectedBatch!.id.trim()}|${row.selectedBatch!.batch.trim().toLowerCase()}';
+        seenBatchRows[key] = (seenBatchRows[key] ?? 0) + 1;
+      }
+      if (seenBatchRows.values.any((n) => n > 1)) {
+        _showDialog("Duplicate Batch", "The same product batch is entered on more than one row. Keep one row per batch with the final counted quantity.");
+        return;
+      }
+
+      // Stock may have moved (a sale on another counter) since the row was picked. The variance is
+      // physical - system stock, so it must be worked out against the stock as it is now.
+      final movedRows = <String>[];
+      try {
+        final dbNow = await DbHelper.instance.database;
+        for (final row in _rows) {
+          final b = row.selectedBatch;
+          if (b == null || row.physicalCtrl.text.trim().isEmpty) continue;
+          final live = await dbNow.rawQuery(
+            'SELECT IFNULL(SUM(current_stock), 0) AS s FROM stock_batches WHERE product_id = ? AND LOWER(TRIM(batch_number)) = ?',
+            [b.id.trim(), b.batch.trim().toLowerCase()],
+          );
+          final liveStock = (live.first['s'] as num?)?.toInt() ?? b.stock;
+          if (liveStock != b.stock) {
+            movedRows.add("${b.name} (${b.batch}): was ${b.stock}, now $liveStock");
+            b.stock = liveStock;
+          }
+        }
+      } catch (e) {
+        debugPrint('Stock adjustment: live stock check skipped: $e');
+      }
+      if (!mounted) return;
+      if (movedRows.isNotEmpty) {
+        _showDialog("Stock Changed", "Stock changed on another counter while you were counting:\n\n${movedRows.join('\n')}\n\nThe system stock has been refreshed. Check your counted quantities and press Save again.");
+        return;
+      }
+
       List<StockAdjustmentItem> adjustmentItems = [];
 
       for (var row in _rows) {

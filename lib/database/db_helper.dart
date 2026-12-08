@@ -777,6 +777,7 @@ class DbHelper {
       // Ensure columns exist for composite performance indexes
       await ensureColumnExists(db, 'stock_batches', 'branch_id', "TEXT DEFAULT 'MAIN_STORE'");
       await ensureColumnExists(db, 'stock_batches', 'current_quantity', "INTEGER DEFAULT 0");
+      await ensureColumnExists(db, 'purchase_items', 'loose_qty', "INTEGER DEFAULT 0");
       try {
         // current_stock is the app's column; current_quantity is the cloud's name.
         // Keep them identical: fix existing rows, then mirror every future write.
