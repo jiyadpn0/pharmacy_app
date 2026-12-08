@@ -1701,7 +1701,7 @@ BEGIN
         FOR v_old_item IN
             SELECT
                 COALESCE(NULLIF(TRIM(pri.product_id), ''),
-                    (SELECT pm.id FROM public.product_master pm WHERE LOWER(TRIM(pm.name)) = LOWER(TRIM(pri.product_name)) LIMIT 1),
+                    (SELECT pm.id FROM public.product_master pm WHERE LOWER(TRIM(pm.product_name)) = LOWER(TRIM(pri.product_name)) LIMIT 1),
                     '') AS resolved_prod_id,
                 LOWER(TRIM(COALESCE(pri.batch, pri.batch_number, ''))) AS b_norm,
                 (COALESCE(pri.qty, pri.quantity, 0) * COALESCE(NULLIF(pri.packin, 0), NULLIF(pri.packing, 0), 1))
@@ -2971,7 +2971,7 @@ BEGIN
     FOR v_item IN
         SELECT
             COALESCE(NULLIF(TRIM(pri.product_id), ''),
-                (SELECT pm.id FROM public.product_master pm WHERE LOWER(TRIM(pm.name)) = LOWER(TRIM(pri.product_name)) LIMIT 1),
+                (SELECT pm.id FROM public.product_master pm WHERE LOWER(TRIM(pm.product_name)) = LOWER(TRIM(pri.product_name)) LIMIT 1),
                 '') AS resolved_prod_id,
             COALESCE(pri.batch, pri.batch_number, '') AS b_raw,
             COALESCE(pri.expiry, pri.expiry_date, '') AS exp_raw,

@@ -510,3 +510,18 @@ In `pharmacy_provider.dart` (`addSupplierPayment` … `updatePatientPayment`):
 - **Same batch, different expiry** (`purchase_screen.dart`): on a NEW purchase, if stock already holds that product+batch with a different expiry month, a warning offers "Go back" or "Save anyway". Formats it cannot read (not MM/YY, MM/YYYY or YYYY-MM) give no warning. Edits are not checked, so typo corrections still work.
 - **Duplicate supplier invoice**: kept as a hard block (enforced on the server).
 - **Sales free units**: left as is until a field to enter them exists.
+
+---
+
+# Part 5: Two-counter virtual simulator (`tools/virtual_multi_pc_simulator.py`)
+
+Two virtual PCs (T1, T2) call the real cloud functions at the same instant (barrier), or staggered / "offline queue then flush twice". Each PC has its own SQLite file, pulls the cloud documents, runs a port of the app's stock rebuild SQL and the two stock-column triggers, and is compared with the cloud and an independent arithmetic model. All data is `SIM_TEST_`-prefixed and removed at the end; voucher counters are reset to the real maxima (sales 4, purchases 17, others 0).
+
+Final run: **36 / 36 matrix cells PASS** (6 modules x Save/Edit/Delete x Simultaneous/Staggered-Offline) and 7 / 7 guard checks PASS: last-10-strips oversell (one accepted, stock 0, clean reject), 6+6 split over-return (one accepted), sequential over-return rejected, duplicate supplier invoice simultaneous and sequential (one accepted), 0-paise drift on a 233.33 / 3-per-pack line, final stock equal on cloud, PC_1 and PC_2. No 23505 / pkey errors. `current_quantity == current_stock` on every PC row.
+
+Bugs found by the simulator and fixed:
+1. **Purchase return edit and delete failed on the server** ("column pm.name does not exist"; the column is `product_name`). Patched live with `lib/database/fix_purchase_return_product_name.sql` and corrected `stock_convergence_master.sql`. Run it on any other Supabase project.
+2. **Stock rebuild subtracted voided damage entries**, so every PC showed less stock than the cloud after a damage delete or edit. Added `IFNULL(swo.is_deleted, 0) = 0` in `recalculateStockFromLedgerDirect` (`supabase_sync_service.dart`).
+3. Harness only: the staggered-edit check assumed which PC reaches the server first; it now accepts either winner and requires the loser to be rejected cleanly as stale.
+
+Limits: the Dart screens and providers are not run; the cloud functions and the app's SQL are. The app refuses to save while offline, so "offline" is a queued payload flushed later with its idempotency key and the version stamp it had. Damage "edit" is void + re-enter (no edit function exists). Run time is about 8 minutes.

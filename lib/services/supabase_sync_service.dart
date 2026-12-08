@@ -980,6 +980,7 @@ class SupabaseSyncService extends ChangeNotifier {
           LOWER(TRIM(swo.batch_number)) as clean_batch,
           SUM(IFNULL(swo.quantity, 0)) as wo_qty
         FROM stock_write_offs swo
+        WHERE IFNULL(swo.is_deleted, 0) = 0
         GROUP BY swo.product_id, LOWER(TRIM(swo.batch_number))
       ''');
 
