@@ -1,3 +1,7 @@
+// These tests make real calls to a live Supabase sandbox; a slow connection must not fail them.
+@Timeout(Duration(minutes: 3))
+library;
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -1086,7 +1090,18 @@ void main() {
         await tester.enterText(find.widgetWithText(TextFormField, 'e.g. Rahul Sharma'), 'Dr. Meera');
         await tester.tap(find.text('SAVE STAFF'));
         await tester.pump();
-        await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 120)));
+        // Wait until the save has really finished (row written and list updated), not a fixed delay:
+        // a busy machine during the full suite made 120 ms too short and the write landed after the
+        // test closed its database.
+        await tester.runAsync(() async {
+          final deadline = DateTime.now().add(const Duration(seconds: 10));
+          while (DateTime.now().isBefore(deadline)) {
+            final rows = await db.query('staff', where: 'name = ?', whereArgs: ['Dr. Meera']);
+            if (rows.isNotEmpty && pharmacy.staffMaster.any((s) => s.name == 'Dr. Meera')) break;
+            await Future.delayed(const Duration(milliseconds: 25));
+          }
+          await Future.delayed(const Duration(milliseconds: 200)); // let any trailing write finish
+        });
         await tester.pumpAndSettle();
         expect(pharmacy.staffMaster.any((s) => s.name == 'Dr. Meera'), isTrue);
         expect(tester.takeException(), isNull);

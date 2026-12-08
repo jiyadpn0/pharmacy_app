@@ -721,6 +721,13 @@ class SupabaseSyncService extends ChangeNotifier {
     }
   }
 
+  /// First 300 characters of a server reply, for log lines (the reason a request was refused).
+  @visibleForTesting
+  static String shortServerReply(String body) {
+    final t = body.trim().replaceAll(RegExp(r'\s+'), ' ');
+    return t.length <= 300 ? t : '${t.substring(0, 300)}…';
+  }
+
   /// Helper function to sanitize sales invoices independently:
   Map<String, dynamic> sanitizeSalesInvoiceRow(Map<String, dynamic> raw) {
     final map = Map<String, dynamic>.from(raw);
@@ -886,6 +893,8 @@ class SupabaseSyncService extends ChangeNotifier {
                 if (tableCols.isNotEmpty) {
                   insertRow.removeWhere((k, _) => !tableCols.contains(k));
                 }
+                // A row that came from the cloud is already there: never push it back.
+                if (tableCols.contains('is_cloud_synced')) insertRow['is_cloud_synced'] = 1;
 
                 // Fetch line items from cloud BEFORE opening local transaction
                 List<Map<String, dynamic>> fetchedItems = [];
@@ -4068,7 +4077,7 @@ class SupabaseSyncService extends ChangeNotifier {
 
     if (invRes.statusCode < 200 || invRes.statusCode >= 300) {
       if (invRes.statusCode == 400 || invRes.statusCode == 404 || invRes.statusCode == 403 || invRes.body.contains('quota') || invRes.body.contains('42883')) {
-        AppLogger.instance.info('SUPABASE', "Cloud Sync deferred (Quota/Restricted mode): Invoice $entryNo queued for background outbox");
+        AppLogger.instance.info('SUPABASE', "Cloud Sync deferred (HTTP ${invRes.statusCode}): Invoice $entryNo queued for background outbox", details: shortServerReply(invRes.body));
       } else {
         AppLogger.instance.error('SUPABASE', "Cloud Sync HTTP ${invRes.statusCode} for $entryNo", details: invRes.body);
       }
@@ -4292,7 +4301,7 @@ class SupabaseSyncService extends ChangeNotifier {
         return true;
       } else {
         if (res.statusCode == 400 || res.statusCode == 404 || res.statusCode == 403 || res.body.contains('quota') || res.body.contains('42883')) {
-          AppLogger.instance.info('SUPABASE', "Cloud Sync deferred (Quota/Restricted mode): Purchase entry $entryNoVal queued for background outbox");
+          AppLogger.instance.info('SUPABASE', "Cloud Sync deferred (HTTP ${res.statusCode}): Purchase entry $entryNoVal queued for background outbox", details: shortServerReply(res.body));
         } else {
           AppLogger.instance.error('SUPABASE', "Cloud Sync HTTP ${res.statusCode} for purchase $entryNoVal", details: res.body);
         }
@@ -6891,6 +6900,10 @@ class SupabaseSyncService extends ChangeNotifier {
                   'order_type': _toInt(item['order_type'], 0),
                   'financial_year': fyStr,
                   'is_synced': 1,
+                  // Keep who created it and when, and mark it as already on the server (not to be pushed back).
+                  'terminal_id': item['terminal_id']?.toString() ?? '',
+                  'updated_at': item['updated_at']?.toString(),
+                  'is_cloud_synced': 1,
                 }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
               }
             }
@@ -7273,6 +7286,10 @@ class SupabaseSyncService extends ChangeNotifier {
                   'tax_type': item['tax_type']?.toString() ?? 'Gst',
                   'financial_year': fyStr,
                   'is_synced': 1,
+                  // Keep who created it and when, and mark it as already on the server (not to be pushed back).
+                  'terminal_id': item['terminal_id']?.toString() ?? '',
+                  'updated_at': item['updated_at']?.toString(),
+                  'is_cloud_synced': 1,
                 }, conflictAlgorithm: sql.ConflictAlgorithm.replace);
               }
             }

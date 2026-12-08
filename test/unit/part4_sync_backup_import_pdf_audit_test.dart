@@ -1,3 +1,7 @@
+// These tests make real calls to a live Supabase sandbox; a slow connection must not fail them.
+@Timeout(Duration(minutes: 3))
+library;
+
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
