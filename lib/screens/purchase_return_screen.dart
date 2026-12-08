@@ -23,6 +23,7 @@ import '../utils/printer_service.dart';
 import '../utils/app_formatters.dart';
 import '../utils/tax_calculator.dart';
 import '../widgets/app_date_picker.dart';
+import '../widgets/stock_start_banner.dart';
 import '../widgets/deleted_entry_style.dart';
 import '../widgets/erp_tooltip.dart';
 import '../widgets/fluent_nav_button.dart';
@@ -2411,6 +2412,10 @@ class _PurchaseReturnScreenState extends State<PurchaseReturnScreen> implements 
   );
 
   Widget _buildHeader() {
+    return Column(mainAxisSize: MainAxisSize.min, children: [StockStartBanner(date: _date), _buildHeaderCore()]);
+  }
+
+  Widget _buildHeaderCore() {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),

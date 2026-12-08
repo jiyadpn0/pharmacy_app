@@ -20,6 +20,7 @@ import '../services/pure_cloud_service.dart';
 import '../services/blocking_dependency_service.dart';
 import '../services/product_history_cache.dart';
 import '../widgets/deleted_entry_style.dart';
+import '../widgets/stock_start_banner.dart';
 import '../providers/mdi_controller.dart';
 import '../utils/app_dialogs.dart';
 import '../widgets/import_widgets.dart';
@@ -7430,6 +7431,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                     terminalId: _entryTerminalId,
                     onEditRestore: () => _promptSave(forceEdit: true),
                   ),
+                StockStartBanner(date: _date),
                 PurchaseHeader(
                   entryNo: _entryNoCtrl.text,
                   entryNavBox: _entryNavBox(),

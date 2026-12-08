@@ -39,6 +39,7 @@ import '../utils/app_formatters.dart';
 import '../utils/app_validators.dart';
 import '../utils/app_logger.dart';
 import '../widgets/app_date_picker.dart';
+import '../widgets/stock_start_banner.dart';
 import '../widgets/erp_tooltip.dart';
 import '../widgets/fluent_nav_button.dart';
 import '../utils/app_sounds.dart';
@@ -8364,6 +8365,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
+                        StockStartBanner(date: _date),
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [

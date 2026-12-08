@@ -20,6 +20,7 @@ import '../utils/app_formatters.dart';
 import '../utils/search_debouncer.dart';
 import '../utils/tax_calculator.dart';
 import '../widgets/app_date_picker.dart';
+import '../widgets/stock_start_banner.dart';
 import '../widgets/deleted_entry_style.dart';
 import '../widgets/pin_unlock_dialog.dart';
 import '../widgets/erp_tooltip.dart';
@@ -2298,6 +2299,10 @@ class _SalesReturnScreenState extends State<SalesReturnScreen> implements Unsave
   }
 
   Widget _buildHeader() {
+    return Column(mainAxisSize: MainAxisSize.min, children: [StockStartBanner(date: _date), _buildHeaderCore()]);
+  }
+
+  Widget _buildHeaderCore() {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       decoration: BoxDecoration(color: const Color(0xFFE9EEF4), border: Border(bottom: BorderSide(color: Colors.grey.shade300))),

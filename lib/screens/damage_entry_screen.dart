@@ -11,6 +11,7 @@ import '../services/blocking_dependency_service.dart';
 
 import '../utils/app_dialogs.dart';
 import '../widgets/pin_unlock_dialog.dart';
+import '../widgets/stock_start_banner.dart';
 import '../widgets/deleted_entry_style.dart';
 import '../utils/app_formatters.dart';
 import '../utils/search_debouncer.dart';
@@ -1255,6 +1256,16 @@ class _DamageEntryScreenState extends State<DamageEntryScreen> implements Unsave
   );
 
   Widget _buildHeaderFields() {
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      ValueListenableBuilder<TextEditingValue>(
+        valueListenable: _dateCtrl,
+        builder: (_, v, __) => StockStartBanner(date: DateFormat('dd/MM/yyyy').tryParse(v.text.trim()) ?? DateTime.now()),
+      ),
+      _buildHeaderFieldsCore(),
+    ]);
+  }
+
+  Widget _buildHeaderFieldsCore() {
     return Container(
       padding: const EdgeInsets.all(16),
       color: _isDeleted ? DeletedEntryStyle.glowBg : const Color(0xFFE8EAF6),

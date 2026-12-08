@@ -903,7 +903,22 @@ class SupabaseSyncService extends ChangeNotifier {
 
   /// Reads the shop's stock start date from the cloud and keeps a local copy (used by the stock rebuild).
   /// Entries dated before it are accounts-only. When the value changes, stock is rebuilt right away.
+  /// Current stock start date ('YYYY-MM-DD' or '' when not set), kept in step with the local copy.
+  /// Entry screens listen to it to show the "accounts only" banner.
+  static final ValueNotifier<String> stockStartDate = ValueNotifier<String>('');
+
+  /// Reads the local copy into [stockStartDate] (no network).
+  static Future<void> loadStockStartDateLocal() async {
+    try {
+      final db = await DbHelper.instance.database;
+      final r = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_start_date'");
+      final v = r.isEmpty ? '' : (r.first['value']?.toString().trim() ?? '');
+      stockStartDate.value = RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(v) ? v : '';
+    } catch (_) {}
+  }
+
   Future<void> refreshStockStartDate() async {
+    await loadStockStartDateLocal();
     if (!_isReady) return;
     try {
       final config = ServerConfigService.instance;
@@ -927,6 +942,7 @@ class SupabaseSyncService extends ChangeNotifier {
           [v, DateTime.now().toUtc().toIso8601String()],
         );
       });
+      stockStartDate.value = v;
       if (oldV != v) {
         AppLogger.instance.info('SUPABASE', "Stock start date is now '${v.isEmpty ? 'not set' : v}'; rebuilding stock.");
         await recalculateStockFromLedgerDirect(db);
