@@ -3859,10 +3859,16 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
         }
 
         if (recent.isEmpty) {
-          return const Center(
-            child: Text(
-              "No Recent Entries",
-              style: TextStyle(fontSize: 10, color: Colors.grey, fontStyle: FontStyle.italic),
+          // A fresh counter downloads products first; recent entries arrive after that.
+          return Center(
+            child: ValueListenableBuilder<double>(
+              valueListenable: SupabaseSyncService.instance.syncProgressNotifier,
+              builder: (_, __, ___) => Text(
+                SupabaseSyncService.instance.isSyncing
+                    ? "Syncing from cloud... recent entries will appear here"
+                    : "No Recent Entries",
+                style: const TextStyle(fontSize: 10, color: Colors.grey, fontStyle: FontStyle.italic),
+              ),
             ),
           );
         }

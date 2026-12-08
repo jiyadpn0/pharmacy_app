@@ -17,6 +17,7 @@ import '../services/supabase_sync_service.dart';
 import '../services/lan_sync_service.dart';
 import '../services/app_notification_service.dart';
 import '../services/invoice_recovery_service.dart';
+import '../widgets/advanced_recovery_gate.dart';
 import '../widgets/server_discrepancy_dialog.dart';
 import '../widgets/lan_terminal_discovery_dialog.dart';
 import '../utils/app_dialogs.dart';
@@ -301,6 +302,40 @@ class ServerSettingsScreen extends StatefulWidget {
 }
 
 class ServerSettingsScreenState extends State<ServerSettingsScreen> {
+  /// Before a full manual export: warn when this PC looks far smaller than the cloud, and log the export.
+  Future<bool> _confirmSafeExport(SupabaseSyncService syncService, Set<String> selected) async {
+    final pharmacy = Provider.of<PharmacyProvider>(context, listen: false);
+    final warning = await syncService.exportSafetyProblem(selected);
+    if (!mounted) return false;
+    if (warning != null) {
+      final go = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Row(children: [
+            Icon(Icons.warning_amber_rounded, color: Colors.red),
+            SizedBox(width: 8),
+            Text('Export looks unsafe'),
+          ]),
+          content: Text(warning),
+          actions: [
+            ElevatedButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('CANCEL (RECOMMENDED)')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('EXPORT ANYWAY', style: TextStyle(color: Colors.red)),
+            ),
+          ],
+        ),
+      );
+      if (go != true) {
+        unawaited(pharmacy.logAudit('FULL_EXPORT_CANCELLED', 'Manual export of ${selected.join(', ')} cancelled after safety warning'));
+        return false;
+      }
+    }
+    unawaited(pharmacy.logAudit('FULL_EXPORT', 'Manual full export to cloud: ${selected.join(', ')}${warning != null ? ' (confirmed despite safety warning)' : ''}'));
+    return true;
+  }
+
   final TextEditingController _urlCtrl = TextEditingController();
   final TextEditingController _keyCtrl = TextEditingController();
   final TextEditingController _branchCtrl = TextEditingController();
@@ -1711,6 +1746,7 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                                 onPressed: () async {
                                   final selected = await _showCategorySelectionDialog(isExport: true);
                                   if (selected == null || selected.isEmpty) return;
+                                  if (!await _confirmSafeExport(syncService, selected)) return;
                                   await syncService.forcePushAllData(selectedCategories: selected);
                                   if (!context.mounted) return;
                                   _showSyncCompletionNotification(context, syncService, isExport: true);
@@ -1767,7 +1803,7 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                   return _buildLiveTransferMonitorCard(syncService, c);
                 }
 
-                return Container(
+                return AdvancedRecoveryGate(child: Container(
                   margin: const EdgeInsets.only(bottom: 14),
                   padding: const EdgeInsets.all(18),
                   decoration: BoxDecoration(
@@ -1859,7 +1895,8 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                                       final selected = await _showCategorySelectionDialog(isExport: true);
                                       if (selected == null || selected.isEmpty) return;
 
-                                      await syncService.forcePushAllData(selectedCategories: selected);
+                                      if (!await _confirmSafeExport(syncService, selected)) return;
+                                  await syncService.forcePushAllData(selectedCategories: selected);
                                       if (!context.mounted) return;
                                       _showSyncCompletionNotification(context, syncService, isExport: true);
                                     },
@@ -2006,7 +2043,7 @@ class ServerSettingsScreenState extends State<ServerSettingsScreen> {
                       ),
                     ],
                   ),
-                );
+                ));
               },
             ),
 

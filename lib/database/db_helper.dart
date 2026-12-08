@@ -301,6 +301,33 @@ class DbHelper {
     }
   }
 
+  DateTime? _lastPreImportBackup;
+
+  /// Safety copy taken automatically when a bulk import starts (at most once every 30 minutes).
+  /// Named backup_preimport_*.db so the normal tiered retention prunes old ones.
+  Future<void> backupBeforeBulkImport() async {
+    try {
+      if (kIsWeb) return;
+      final last = _lastPreImportBackup;
+      if (last != null && DateTime.now().difference(last) < const Duration(minutes: 30)) return;
+      _lastPreImportBackup = DateTime.now();
+      final dbPath = await getDatabasesPath();
+      if (!await File(join(dbPath, 'pharmacy.db')).exists()) return;
+      final docsDir = await getApplicationDocumentsDirectory();
+      final backupDir = Directory(join(docsDir.path, 'backups'));
+      if (!await backupDir.exists()) await backupDir.create(recursive: true);
+      final n = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      final stamp = '${n.year}${two(n.month)}${two(n.day)}_${two(n.hour)}${two(n.minute)}${two(n.second)}';
+      final file = File(join(backupDir.path, 'backup_preimport_$stamp.db'));
+      final ok = await _createAtomicVerifiedSnapshot(file);
+      debugPrint(ok ? 'Pre-import safety backup created: ${file.path}' : 'Pre-import safety backup FAILED');
+      await pruneAutomaticBackups(backupDir);
+    } catch (e) {
+      debugPrint('Pre-import backup note: $e');
+    }
+  }
+
   /// Automatically creates a timestamped database backup on application close using atomic WAL-safe snapshots.
   /// Tiered retention for the app's OWN automatic backups only (backup_*.db and
   /// pharmacy_backup_*.db): keep the newest 10, the newest one of each of the last

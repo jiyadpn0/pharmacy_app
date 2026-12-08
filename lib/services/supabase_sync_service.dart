@@ -87,7 +87,53 @@ class SupabaseSyncService extends ChangeNotifier {
   int get activePushSalesInvoiceCount => _activePushSalesInvoiceCount;
 
   /// Explicitly pause background sync for heavy bulk import operations without auto-healing timeout
+  /// Export safety rule: a full export is suspicious when this PC holds far fewer rows than the cloud
+  /// (for example a fresh, restored-old or test database). Returns a warning text, or null when fine.
+  static String? exportSafetyMessage(Map<String, int> local, Map<String, int> remote) {
+    final problems = <String>[];
+    for (final e in remote.entries) {
+      final r = e.value;
+      final l = local[e.key] ?? 0;
+      if (r >= 20 && l * 2 < r) problems.add('${e.key}: this PC has $l, the cloud has $r');
+    }
+    if (problems.isEmpty) return null;
+    return 'This PC holds far fewer records than the cloud:\n${problems.join('\n')}\n\n'
+        'Exporting from a database that is fresh, restored from an old backup, or used for testing can overwrite newer cloud data.';
+  }
+
+  /// Counts local and cloud rows for the categories about to be exported and applies [exportSafetyMessage].
+  Future<String?> exportSafetyProblem(Set<String> categories) async {
+    try {
+      const tableFor = {
+        'products': 'product_master',
+        'batches': 'stock_batches',
+        'sales': 'sales_invoices',
+        'purchases': 'purchase_entries',
+      };
+      final db = await DbHelper.instance.database;
+      final local = <String, int>{};
+      final remote = <String, int>{};
+      for (final cat in categories) {
+        final table = tableFor[cat];
+        if (table == null) continue;
+        final cols = await db.rawQuery('PRAGMA table_info($table)');
+        final hasDeleted = cols.any((c) => c['name'] == 'is_deleted');
+        final rows = await db.rawQuery('SELECT COUNT(*) AS c FROM $table${hasDeleted ? ' WHERE IFNULL(is_deleted, 0) = 0' : ''}');
+        local[table] = (rows.first['c'] as num?)?.toInt() ?? 0;
+        remote[table] = await fetchRemoteCount(table);
+      }
+      return exportSafetyMessage(local, remote);
+    } catch (e) {
+      debugPrint('exportSafetyProblem could not compare counts: $e');
+      return null; // cannot tell: do not block
+    }
+  }
+
   void setBulkImportActive(bool active) {
+    // A big import is about to change many rows: keep a safety copy first.
+    if (active && !_isBulkImportActive) {
+      unawaited(DbHelper.instance.backupBeforeBulkImport());
+    }
     _isBulkImportActive = active;
     if (active) {
       _isRecoveryLocked = true;
@@ -727,8 +773,36 @@ class SupabaseSyncService extends ChangeNotifier {
 
   /// Pulls all missing cloud records (and updates changed deleted/versioned rows) across ALL transaction endpoints
   /// directly into local SQLite database on PC 2, resolving any local vs cloud discrepancies automatically.
-  Future<int> syncAllPendingCloudRecords({PharmacyProvider? pharmacy}) async {
-    if (!_isReady || _isWiping || _isSyncing || _isManualTransfer || _syncPaused || _isRecoveryLocked) return 0;
+  /// True when the latest-documents pull must not run. [allowWhileSyncing] lets the small "latest N
+  /// documents first" pull run during the big first download, so recent entries show straight away.
+  @visibleForTesting
+  static bool shouldSkipDocumentPull({
+    required bool isReady,
+    required bool isWiping,
+    required bool isSyncing,
+    required bool isManualTransfer,
+    required bool syncPaused,
+    required bool recoveryLocked,
+    bool allowWhileSyncing = false,
+  }) {
+    if (!isReady || isWiping || isManualTransfer || syncPaused || recoveryLocked) return true;
+    return isSyncing && !allowWhileSyncing;
+  }
+
+  /// Pulls the latest [limit] documents (sales, purchases, returns, adjustments) with their items.
+  /// Only rows that are missing locally or newer in the cloud are written.
+  Future<int> syncAllPendingCloudRecords({PharmacyProvider? pharmacy, int limit = 500, bool allowWhileSyncing = false}) async {
+    if (shouldSkipDocumentPull(
+      isReady: _isReady,
+      isWiping: _isWiping,
+      isSyncing: _isSyncing,
+      isManualTransfer: _isManualTransfer,
+      syncPaused: _syncPaused,
+      recoveryLocked: _isRecoveryLocked,
+      allowWhileSyncing: allowWhileSyncing,
+    )) {
+      return 0;
+    }
     int syncedCount = 0;
     try {
       final config = ServerConfigService.instance;
@@ -751,7 +825,7 @@ class SupabaseSyncService extends ChangeNotifier {
         final itemsTable = ep['items']!;
         final fkCol = ep['fk']!;
 
-        final remoteUri = Uri.parse('$cleanUrl/rest/v1/$table?select=*&order=updated_at.desc.nullslast,created_at.desc&limit=500');
+        final remoteUri = Uri.parse('$cleanUrl/rest/v1/$table?select=*&order=updated_at.desc.nullslast,created_at.desc&limit=$limit');
         final res = await http.get(remoteUri, headers: headers).timeout(const Duration(seconds: 20));
 
         if (res.statusCode == 200) {
@@ -878,6 +952,10 @@ class SupabaseSyncService extends ChangeNotifier {
                 AppLogger.instance.error('SUPABASE_SYNC', 'Error syncing single cloud record ($table)', error: e);
               }
             }
+
+            // Tell open screens (recent entries lists, next-number preview) that rows changed.
+            SyncEventBus.instance.notifyTableChanged(table);
+            SyncEventBus.instance.notifyTableChanged(itemsTable);
 
             if (pharmacy != null) {
               await pharmacy.recalculateTodayStatsFromDb();
@@ -6472,6 +6550,14 @@ class SupabaseSyncService extends ChangeNotifier {
     bool pulledNewData = false;
     try {
       final db = await DbHelper.instance.database;
+
+      // Latest documents first: recent entry lists and the next-number preview must not wait
+      // for the big product/stock download below.
+      try {
+        await syncAllPendingCloudRecords(limit: 30, allowWhileSyncing: true);
+      } catch (e) {
+        debugPrint('Latest-documents-first pull skipped: $e');
+      }
 
       final String timeFilter = (!forceFull && _lastSyncTime != null)
           ? '&or=(created_at.gt.${_lastSyncTime!.toUtc().toIso8601String()},updated_at.gt.${_lastSyncTime!.toUtc().toIso8601String()})'
