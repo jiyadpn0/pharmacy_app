@@ -8354,6 +8354,8 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
 
             const SizedBox(height: 4),
 
+            StockStartBanner(date: _date),
+
             // ROW 2: Date & Time, Doctor, ORDER
             LayoutBuilder(
               builder: (context, constraints) {
@@ -8365,7 +8367,6 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        StockStartBanner(date: _date),
                         Row(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
@@ -10920,7 +10921,7 @@ class _SalesScreenState extends State<SalesScreen> implements UnsavedHandler {
                               ),
                               if (inv.isDeleted) ...[
                                 const SizedBox(width: 2),
-                                DeletedEntryStyle.deletedBadge(),
+                                Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: DeletedEntryStyle.deletedBadge())),
                               ],
                             ],
                           ),

@@ -33,11 +33,15 @@ class _StockStartDateCardState extends State<StockStartDateCard> {
       '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 
   Future<void> _loadCurrent() async {
-    await SupabaseSyncService.instance.refreshStockStartDate();
-    final db = await DbHelper.instance.database;
-    final rows = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_start_date'");
-    if (!mounted) return;
-    setState(() => _current = rows.isEmpty ? '' : (rows.first['value']?.toString().trim() ?? ''));
+    try {
+      await SupabaseSyncService.instance.refreshStockStartDate();
+      final db = await DbHelper.instance.database;
+      final rows = await db.rawQuery("SELECT value FROM app_settings WHERE key = 'stock_start_date'");
+      if (!mounted) return;
+      setState(() => _current = rows.isEmpty ? '' : (rows.first['value']?.toString().trim() ?? ''));
+    } catch (e) {
+      debugPrint('Stock start date card: could not read the setting: $e');
+    }
   }
 
   Future<void> _pick() async {

@@ -9080,11 +9080,11 @@ class PharmacyProvider extends ChangeNotifier {
           Map<String, int> newImpact = {};
 
           for (var old in existingOldItems) {
-            int looseQty = (old['qty'] as num).toInt(); 
+            int looseQty = (old['qty'] as num).toInt() + ((old['f_qty'] as num?)?.toInt() ?? 0); // free units leave stock too
             oldImpact["${old['product_id']}|${old['batch_number']}"] = (oldImpact["${old['product_id']}|${old['batch_number']}"] ?? 0) - looseQty; 
           }
           for (var item in sale.items) {
-            int looseQty = item.qty; // Safely using item.qty
+            int looseQty = item.qty + item.fQty; // free units leave stock too
             newImpact["${item.product.id}|${item.product.batch}"] = (newImpact["${item.product.id}|${item.product.batch}"] ?? 0) - looseQty; 
           }
           await _checkStockIntegrityBeforeEdit(txn: txn, oldImpact: oldImpact, newImpact: newImpact);
@@ -9094,7 +9094,7 @@ class PharmacyProvider extends ChangeNotifier {
             for (var oldItem in existingOldItems) {
               final pId = oldItem['product_id']?.toString() ?? '';
               final pBatch = oldItem['batch_number']?.toString() ?? '';
-              final pQty = (oldItem['qty'] as num?)?.toInt() ?? 0;
+              final pQty = ((oldItem['qty'] as num?)?.toInt() ?? 0) + ((oldItem['f_qty'] as num?)?.toInt() ?? 0);
 
               if (pId.isNotEmpty && pQty > 0) {
                 await _restoreBatchStockInTxn(txn, pId, pBatch, pQty);
@@ -9236,6 +9236,7 @@ class PharmacyProvider extends ChangeNotifier {
               'expiry_date': item.product.expiry,
               'qty': item.qty,
               'quantity': item.qty,
+              'f_qty': item.fQty,
               'packin': item.packin,
               'mrp': item.product.mrp.asCurrency, 
               'purchase_rate': item.purchaseRate,
@@ -9256,7 +9257,7 @@ class PharmacyProvider extends ChangeNotifier {
               'supplier_name': item.supplier,
             });
 
-            int remainingQtyToDeduct = item.qty;
+            int remainingQtyToDeduct = item.qty + item.fQty;
 
             // Fetch all physical matching rows for this product + batch ordered by rowid/rate
             final List<Map<String, dynamic>> matchingBatches = await txn.rawQuery('''
@@ -9342,7 +9343,7 @@ class PharmacyProvider extends ChangeNotifier {
       for (var old in existingOldItems) {
         String pId = old['product_id'].toString();
         String pBatch = old['batch_number'].toString();
-        int q = (old['qty'] as num).toInt();
+        int q = (old['qty'] as num).toInt() + ((old['f_qty'] as num?)?.toInt() ?? 0);
 
         int pIdx = _products.indexWhere((p) => p.id == pId && p.batch == pBatch);
         if (pIdx != -1) _products[pIdx].stock += q;
@@ -9355,14 +9356,14 @@ class PharmacyProvider extends ChangeNotifier {
       for (var item in sale.items) {
         int pIdx = _products.indexWhere((p) => p.id == item.product.id && p.batch == item.product.batch);
         if (pIdx != -1) {
-          _products[pIdx].stock -= item.qty;
+          _products[pIdx].stock -= (item.qty + item.fQty);
         } else {
-          item.product.stock -= item.qty;
+          item.product.stock -= (item.qty + item.fQty);
         }
 
         int mIdx = _productMaster.indexWhere((p) => p.id == item.product.id);
         if (mIdx != -1) {
-          _productMaster[mIdx].stock -= item.qty;
+          _productMaster[mIdx].stock -= (item.qty + item.fQty);
         }
       }
 
@@ -9449,7 +9450,7 @@ class PharmacyProvider extends ChangeNotifier {
         final deductions = sale.items.map((item) => {
           'batch_id': item.product.batch,
           'product_id': item.product.id,
-          'quantity_deducted': item.qty,
+          'quantity_deducted': item.qty + item.fQty,
         }).toList();
 
         LanSyncService.instance.broadcastEvent('SALE_SAVED', {
@@ -9478,7 +9479,7 @@ class PharmacyProvider extends ChangeNotifier {
             'expiry_date': it.product.expiry,
             'quantity': it.qty,
             'qty': it.qty,
-            'f_qty': 0,
+            'f_qty': it.fQty,
             'packing': it.packin,
             'packin': it.packin,
             'mrp': it.product.mrp,

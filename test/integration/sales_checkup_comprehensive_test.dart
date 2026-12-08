@@ -120,6 +120,7 @@ void main() {
               batch_number TEXT,
               expiry_date TEXT,
               qty INTEGER,
+              f_qty INTEGER DEFAULT 0,
               quantity INTEGER,
               packin INTEGER,
               packing INTEGER,

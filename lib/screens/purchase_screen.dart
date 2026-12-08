@@ -3896,7 +3896,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
                           ),
                           if (e.isDeleted) ...[
                             const SizedBox(width: 2),
-                            DeletedEntryStyle.deletedBadge(),
+                            Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: DeletedEntryStyle.deletedBadge())),
                           ],
                         ],
                       ),

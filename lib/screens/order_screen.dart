@@ -113,8 +113,9 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
   void showDifferences() {}
 
   late TabController _tabController;
-  final ScrollController _horizontalCtrl = ScrollController();
-  final ScrollController _verticalCtrl = ScrollController();
+  // One pair of scroll controllers per grid: tabs that are built side by side must not share a controller.
+  final Map<bool, ScrollController> _horizontalCtrls = {false: ScrollController(), true: ScrollController()};
+  final Map<bool, ScrollController> _verticalCtrls = {false: ScrollController(), true: ScrollController()};
 
   List<AdvancedProductMovement> _fullList = [];
   bool _isLoading = true;
@@ -144,8 +145,12 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
   void dispose() {
     UnsavedChangesRegistry.unregister("STOCK ADJUSTMENT / ORDERS");
     _tabController.dispose();
-    _horizontalCtrl.dispose();
-    _verticalCtrl.dispose();
+    for (final c in _horizontalCtrls.values) {
+      c.dispose();
+    }
+    for (final c in _verticalCtrls.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
@@ -417,14 +422,16 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
 
   Widget _buildGrid(List<AdvancedProductMovement> items, {bool isHealthTab = false}) {
     double totalWidth = _colWidths.values.fold(0, (sum, w) => sum + w);
+    final horizontalCtrl = _horizontalCtrls[isHealthTab]!;
+    final verticalCtrl = _verticalCtrls[isHealthTab]!;
     return LayoutBuilder(
       builder: (context, constraints) {
         return Scrollbar(
-          controller: _horizontalCtrl,
+          controller: horizontalCtrl,
           thumbVisibility: true,
           child: SingleChildScrollView(
             scrollDirection: Axis.horizontal,
-            controller: _horizontalCtrl,
+            controller: horizontalCtrl,
             child: SizedBox(
               width: totalWidth,
               height: constraints.maxHeight,
@@ -433,7 +440,7 @@ class _OrderScreenState extends State<OrderScreen> with SingleTickerProviderStat
                   _buildGridHeader(),
                   Expanded(
                     child: ListView.builder(
-                      controller: _verticalCtrl,
+                      controller: verticalCtrl,
                       itemExtent: 35.0,
                       itemCount: items.length,
                       itemBuilder: (ctx, i) => _buildGridRow(items[i], isHealthTab),
