@@ -106,6 +106,25 @@ class TaxCalculator {
     return (rate * qty * 100).round();
   }
 
+  /// Purchase-entry footer totals in integer paise, so a total that is exactly 123.50 is never
+  /// 123.49999999999999 and rounded down. Grand total = (sub - discount + other charge - credit note),
+  /// not below zero, rounded half-up to a whole rupee; [roundOffPaise] is what that rounding added.
+  static ({int subPaise, int roundOffPaise, int grandPaise}) purchaseFooterPaise({
+    required Iterable<double> lineTotals,
+    required double discount,
+    required double otherCharge,
+    required double lessCreditNote,
+  }) {
+    int sub = 0;
+    for (final double t in lineTotals) {
+      sub += toPaise(t);
+    }
+    int finalPaise = sub - toPaise(discount) + toPaise(otherCharge) - toPaise(lessCreditNote);
+    if (finalPaise < 0) finalPaise = 0;
+    final int grand = ((finalPaise + 50) ~/ 100) * 100;
+    return (subPaise: sub, roundOffPaise: grand - finalPaise, grandPaise: grand);
+  }
+
   /// Converts paise to rupees string with fixed 2 decimal places
   static String toRupeesString(int paise) => (paise / 100.0).toStringAsFixed(2);
 

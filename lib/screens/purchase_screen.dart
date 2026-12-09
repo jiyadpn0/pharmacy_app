@@ -1999,12 +1999,17 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
       double otherAmt = double.tryParse(_otherChargeAmtCtrl.text) ?? 0;
       double lessCr = double.tryParse(_lessCrNoteCtrl.text) ?? 0;
 
-      double finalVal = sub - footerDiscAmt + otherAmt - lessCr;
-      if (finalVal < 0) finalVal = 0.0;
-      double rounded = finalVal.roundToDouble();
+      // Money in integer paise (never summed as floating point), see TaxCalculator.purchaseFooterPaise.
+      final footer = TaxCalculator.purchaseFooterPaise(
+        lineTotals: _items.map((i) => i.total),
+        discount: footerDiscAmt,
+        otherCharge: otherAmt,
+        lessCreditNote: lessCr,
+      );
+      final double rounded = footer.grandPaise / 100.0;
 
-      _subTotalCtrl.text = _fmt(sub);
-      _roundOffCtrl.text = _fmt(rounded - finalVal);
+      _subTotalCtrl.text = _fmt(footer.subPaise / 100.0);
+      _roundOffCtrl.text = _fmt(footer.roundOffPaise / 100.0);
       _grandTotalCtrl.text = _fmt(rounded);
       _grandTotalNotifier.value = rounded;
       _summaryNotifier.value++;

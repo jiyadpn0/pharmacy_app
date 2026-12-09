@@ -1,4 +1,4 @@
-# Two-PC acceptance test, all modules (4.6.2 build of 2026-12-08)
+# Two-PC acceptance test, all modules (4.6.4 build)
 
 Run on two real counters, PC1 = POS-01 and PC2 = POS-02. Do ONE group at a time, then report.
 Use obvious test items (`TEST ITEM A`, `TEST ITEM B`, supplier `TEST SUPPLIER`, customer `TEST CUSTOMER`) and delete or void the test bills afterwards. Do NOT set the real stock start date until group J says so.
@@ -145,3 +145,11 @@ Write down: which PC, the step ID, the entry numbers, the time. Do not delete th
 
 To repeat the automatic cloud stress test any time:
 `python tools/concurrency_check.py` (needs `PG_HOST` and `PG_PASSWORD`, see the file header).
+
+---
+
+## Reference: what the 4.6.4 build does (for testers)
+- Pure Cloud Live: saving needs the server. The app checks the connection first, saves to Supabase, then to local storage. "Saved" appears only after the server confirms; otherwise "Not saved" and nothing is half-saved.
+- The server assigns the entry number, so a bill previewed as #7 can be saved as #8 if the other counter saved first. This is expected.
+- Recent entries (latest 30 per type) load on every counter and refresh live.
+- Edits to an entry another counter changed are refused by the server (stale-edit check). An on-screen "this entry changed" banner is not built yet; report anything confusing.

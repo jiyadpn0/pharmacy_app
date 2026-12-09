@@ -1,10 +1,21 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import '../support/fake_supabase_rest.dart';
 import 'package:http/http.dart' as http;
 
 void main() {
-  const supabaseUrl = 'https://awnfbjvvvtdzcluekwjl.supabase.co';
-  const apiKey = 'sb_publishable_VVg6DhhXbaRjytujA0dkEw_BBg7BYWS';
+  // Runs against a local fake Supabase (the old live project is retired).
+  late FakeSupabaseRest fake;
+  late String supabaseUrl;
+  const apiKey = 'test-key';
+
+  setUpAll(() async {
+    HttpOverrides.global = null; // flutter_test blocks real HTTP; this one is loopback only
+    fake = await FakeSupabaseRest.start();
+    supabaseUrl = fake.url;
+  });
+  tearDownAll(() async => fake.close());
 
   test('Simulate 2 PCs saving Purchase Entry simultaneously against Supabase REST', () async {
     final headers = {
