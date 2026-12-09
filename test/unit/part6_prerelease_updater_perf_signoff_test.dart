@@ -143,7 +143,7 @@ void main() {
           jsonEncode([
             {
               'version': '4.7.0',
-              'min_supported_version': '4.6.5',
+              'min_supported_version': '99.0.0',
               'release_name': 'Critical Patch v4.7.0',
               'release_notes': 'Fixes multi-PC sync',
               'download_url': 'https://example.com/update.zip',
@@ -157,8 +157,8 @@ void main() {
       final policy = await UpdateCheckerService.fetchSupabaseVersionPolicy(httpClient: validClient);
       expect(policy, isNotNull);
       expect(policy!.latestVersion, equals('4.7.0'));
-      expect(policy.minSupportedVersion, equals('4.6.5'));
-      expect(policy.isMandatory, isTrue, reason: 'minSupportedVersion 4.6.5 > 4.6.1 must force mandatory');
+      expect(policy.minSupportedVersion, equals('99.0.0'));
+      expect(policy.isMandatory, isTrue, reason: 'minSupportedVersion 99.0.0 > the installed version must force mandatory');
 
       // Malformed non-list JSON on 200 must return null cleanly without throwing
       final malformedClient = MockClient((_) async {
