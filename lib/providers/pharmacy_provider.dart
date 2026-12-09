@@ -2704,7 +2704,7 @@ class PharmacyProvider extends ChangeNotifier {
         final remoteVal = await SupabaseSyncService.instance.fetchRemoteNextEntryNo(
           table,
           fy,
-        ).timeout(const Duration(milliseconds: 1500));
+        ).timeout(const Duration(seconds: 5));
         if (remoteVal != null && remoteVal.isNotEmpty) {
           final remoteSeq = parseSequenceNumber(remoteVal);
           if (remoteSeq > effectiveLast) {

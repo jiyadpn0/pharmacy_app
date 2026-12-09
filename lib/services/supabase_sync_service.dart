@@ -1668,33 +1668,61 @@ class SupabaseSyncService extends ChangeNotifier {
   }
 
   /// Direct fast cloud query for the latest max entry number on the server (Online-First with Atomic Collision Protection)
-  Future<String?> fetchRemoteNextEntryNo(String table, String fy, {String? prefix}) async {
+  /// Highest numeric entry number among [rows] (each row's [column] value). Entry numbers are
+  /// stored as TEXT on the server, so ordering by the column would put "99" above "100";
+  /// the number is therefore compared as an integer here. Returns null when no row has a number.
+  @visibleForTesting
+  static String? highestEntryNo(List<dynamic> rows, String column) {
+    int best = -1;
+    String? bestRaw;
+    for (final row in rows) {
+      if (row is! Map) continue;
+      final raw = row[column]?.toString() ?? '';
+      final match = RegExp(r'(\d+)$').firstMatch(raw.trim());
+      if (match == null) continue;
+      final n = int.tryParse(match.group(1)!) ?? -1;
+      if (n >= 1000000) continue; // legacy timestamp-style numbers are not sequence numbers
+      if (n > best) {
+        best = n;
+        bestRaw = raw;
+      }
+    }
+    return bestRaw;
+  }
+
+  Future<String?> fetchRemoteNextEntryNo(String table, String fy, {String? prefix, Duration timeout = const Duration(seconds: 4)}) async {
     if (!_isReady) return null;
     try {
       final config = ServerConfigService.instance;
       final cleanUrl = ServerConfigService.cleanServerUrl(config.supabaseUrl);
-      
+
       final column = (table == 'prescriptions' || table == 'stock_write_offs') ? 'id' : 'entry_no';
       // entry_no continues across financial years, so only id-keyed tables are year-filtered.
+      // entry_no is TEXT on the server: take the newest rows and compare the numbers here.
       String query = column == 'entry_no'
-          ? '$cleanUrl/rest/v1/$table?select=$column'
-          : '$cleanUrl/rest/v1/$table?select=$column&financial_year=eq.${Uri.encodeComponent(fy)}';
+          ? '$cleanUrl/rest/v1/$table?select=$column&order=created_at.desc&limit=50'
+          : '$cleanUrl/rest/v1/$table?select=$column&financial_year=eq.${Uri.encodeComponent(fy)}&order=$column.desc&limit=1';
       if (prefix != null && prefix.trim().isNotEmpty) {
         final cleanPrefix = prefix.trim();
         query += '&$column=like.${Uri.encodeComponent('%$cleanPrefix%')}';
       }
-      query += '&order=$column.desc&limit=1';
 
-      final uri = Uri.parse(query);
-      final res = await http.get(uri, headers: config.restHeaders).timeout(const Duration(milliseconds: 1500));
+      var res = await http.get(Uri.parse(query), headers: config.restHeaders).timeout(timeout);
+      if (res.statusCode != 200 && column == 'entry_no') {
+        // A table without created_at: fall back to ordering by the number itself.
+        final plain = query.replaceFirst('order=created_at.desc&limit=50', 'order=entry_no.desc&limit=50');
+        res = await http.get(Uri.parse(plain), headers: config.restHeaders).timeout(timeout);
+      }
       if (res.statusCode == 200) {
         final List<dynamic> data = await _safeParseJsonList(res.body);
         if (data.isNotEmpty) {
-          final rawVal = data.first[column]?.toString() ?? '';
-          return rawVal;
+          if (column == 'entry_no') return highestEntryNo(data, column);
+          return data.first[column]?.toString() ?? '';
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      AppLogger.instance.sequence('SEQ_PEEK', "Could not read the server's last number for '$table' (${e.runtimeType}); using this PC's last known number.");
+    }
     return null;
   }
 

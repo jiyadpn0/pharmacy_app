@@ -6590,7 +6590,7 @@ class _LocalPurchaseScreenState extends State<LocalPurchaseScreen> implements Un
 
       String nextNo = "";
       try {
-        final freshNext = await p.getNextPurchaseEntryNo().timeout(const Duration(milliseconds: 1500), onTimeout: () => "");
+        final freshNext = await p.getNextPurchaseEntryNo().timeout(const Duration(seconds: 5), onTimeout: () => "");
         nextNo = cleanEntryNo(freshNext.isNotEmpty ? freshNext : p.getNextPurchaseEntryNoSync());
       } catch (_) {
         nextNo = cleanEntryNo(p.getNextPurchaseEntryNoSync());
