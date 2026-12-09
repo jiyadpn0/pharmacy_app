@@ -63,6 +63,8 @@ import 'package:pharmacy_app/services/clinical_interaction_service.dart';
 import 'package:pharmacy_app/services/lan_sync_service.dart';
 import 'package:pharmacy_app/services/server_config_service.dart';
 import 'package:pharmacy_app/services/supabase_sync_service.dart';
+import 'package:pharmacy_app/services/delta_sync_service.dart';
+import 'package:pharmacy_app/services/supabase_realtime_service.dart';
 import 'package:pharmacy_app/models/filter_models.dart';
 import 'package:pharmacy_app/models/pharmacy_email_account.dart';
 import 'package:pharmacy_app/widgets/advanced_filter_dialog.dart';
@@ -441,6 +443,24 @@ void main() {
             },
           );
         } finally {
+          // The discrepancy dialog starts a cloud sync whose HTTP calls carry a 20 s timeout timer.
+          // Wait until the fake server has been quiet for 1.5 s so no such timer is still pending
+          // when the test ends (this was the cause of the intermittent "Timer is still pending").
+          await tester.runAsync(() async {
+            var lastCount = -1;
+            var quietSince = DateTime.now();
+            for (var i = 0; i < 60; i++) {
+              await Future.delayed(const Duration(milliseconds: 250));
+              final n = fakeSupabase.requestLog.length;
+              if (n != lastCount) {
+                lastCount = n;
+                quietSince = DateTime.now();
+              } else if (DateTime.now().difference(quietSince) > const Duration(milliseconds: 1500)) {
+                break;
+              }
+            }
+          });
+          await tester.pump(const Duration(milliseconds: 200));
           // Clean up blank sandbox test row and return to offline mode for deterministic widget fuzzing
           await tester.runAsync(() async {
             try {
@@ -460,6 +480,11 @@ void main() {
           SupabaseSyncService.instance.stopRealtimeListeners();
           ServerConfigService.instance.resetHttpClient();
           await tester.pump(const Duration(seconds: 25));
+          // A sync that was already running can re-arm its next-run timer (90-120 s) after the
+          // pump above; let it finish, then cancel the timers so none is left pending at test end.
+          await tester.runAsync(() => Future.delayed(const Duration(milliseconds: 500)));
+          DeltaSyncService.instance.stopPeriodicSync();
+          SupabaseRealtimeService.instance.disposeAll();
           await tester.runAsync(() => fakeSupabase.close());
           HttpOverrides.global = savedHttpOverrides;
         }
